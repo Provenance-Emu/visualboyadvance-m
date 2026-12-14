@@ -2,6 +2,8 @@
 
 CMAKE=cmake
 ENABLE_FFMPEG=1
+ENABLE_OPENAL=1
+vcpkg_only=
 
 main() {
     cd "$(dirname $0)"
@@ -11,6 +13,10 @@ main() {
     mktmp
 
     check_os
+
+    if [ -n "$vcpkg_only" -a "$os" != linux ]; then
+        error '--vcpkg is only supported on Fedora, RHEL and its rebuilds, and OpenSUSE at the moment'
+    fi
 
     ${os}_installdeps
 
@@ -26,6 +32,14 @@ check_command_line_args() {
                 ;;
             --no-ffmpeg)
                 ENABLE_FFMPEG=
+                shift
+                ;;
+            --no-openal)
+                ENABLE_OPENAL=
+                shift
+                ;;
+            --vcpkg)
+                vcpkg_only=1
                 shift
                 ;;
             *)
@@ -81,7 +95,7 @@ Try to install the dependencies needed for this project appropriately on the hos
 
 This program may require [1;35msudo[0m.
 
-A cross-compile target may be specified as the only parameter, of either [1;35mm32[0m which targets the host in 32 bit mode (e.g. x86 on an amd64 host) or [1;35mwin32[0m, [1;35mMinGW-w64-i686[0m or [1;35mMinGW-w64-x86_64[0m.  [1;35mwin32[0m is an alias for [1;35mMinGW-w64-i686[0m to target Windows via MinGW.  Cross compiling for Windows is only supported on Debian/Ubuntu, Fedora, Arch Linux and MSYS2.
+A cross-compile target may be specified as the only parameter, of either [1;35mm32[0m which targets the host in 32 bit mode (e.g. x86 on an amd64 host) or [1;35mwin32[0m, [1;35mMinGW-w64-i686[0m or [1;35mMinGW-w64-x86_64[0m.  [1;35mwin32[0m is an alias for [1;35mMinGW-w64-i686[0m to target Windows via MinGW.  Cross compiling for Windows is only supported on Debian/Ubuntu, Fedora, RHEL, Arch Linux and MSYS2.
 
 On MSYS2 the [1;35mMinGW-w64-clang-x86_64[0m target for CLANG64 and the [1;35mMinGW-w64-clang-i686[0m target for CLANG32 are also supported, as well as [1;35mMinGW-w64-ucrt-x86_64[0m for UCRT64.
 
@@ -90,6 +104,7 @@ On MSYS2 dependencies are installed for 32 or 64 bit native Windows targets base
   [1m-h, --help, --usage[0m                Show this help screen and exit.
   [1m--no-openal[0m                        Do not install OpenAL dependencies.
   [1m--no-ffmpeg[0m                        Do not install ffmpeg dependencies.
+  [1m--vcpkg[0m                            Install only the host tools needed to build the dependencies with vcpkg, and none of the library packages a system build uses (Fedora, RHEL and OpenSUSE only).
 
 Examples:
   [32m./installdeps[0m                        # install dependencies for a host build
@@ -154,12 +169,32 @@ linux_installdeps() {
             ;;
     esac
 
+    if [ -n "$vcpkg_only" ]; then
+        vcpkg_distro=
+        if [ -f /etc/fedora-release ] || [ -f /etc/redhat-release ] || [ -f /etc/centos-release ]; then
+            vcpkg_distro=1
+        elif [ -f /etc/os-release ]; then
+            case "$(. /etc/os-release; echo "${ID_LIKE:-$ID}")" in
+                *suse*)
+                    vcpkg_distro=1
+                    ;;
+            esac
+        fi
+
+        if [ -z "$vcpkg_distro" ]; then
+            error '--vcpkg is only supported on Fedora, RHEL and its rebuilds, and OpenSUSE at the moment'
+        fi
+    fi
+
     if [ -f /etc/debian_version ]; then
         debian_installdeps
     elif [ -f /etc/fedora-release ]; then
         fedora_installdeps
     elif [ -f /etc/redhat-release ] || [ -f /etc/centos-release ]; then
-        rhel_installdeps
+        # RHEL and its rebuilds differ from Fedora only in the repos they need
+        # and a couple of package names, so they share fedora_installdeps.
+        rhel=1
+        fedora_installdeps
     elif [ -f /etc/solus-release ]; then
         solus_installdeps
     elif [ -f /etc/gentoo-release ]; then
@@ -191,9 +226,20 @@ freebsd_installdeps() {
 
     check sudo pkg update
 
-    pkgs="llvm-devel cmake ccache nasm ffmpeg gettext-tools gettext pkgconf sdl3 wx31-gtk3 iconv zip ninja"
+    wx_pkg=$(pkg search wx | grep gtk3 | grep '^wx' | sed -E 's/-[0-9].*//' | sort -Vr | head -1)
+
+    # glslang for glslangValidator, which the build runs to compile the DLSS NR
+    # shaders; it answers the vcpkg glslang[tools] feature.  shaderc is for
+    # glslc, the other shader compiler CMake's FindVulkan looks for.
+    # wayland-protocols carries the color-management XML that wayland-scanner
+    # turns into the HDR client glue, and wayland carries the scanner itself
+    # and libwayland-client.  Without them Wayland HDR is configured out.
+    # No openssl package: OpenSSL and its headers are part of the base system,
+    # and the curl package is built against it.
+    pkgs="llvm-devel cmake ccache nasm FAudio-sdl3 gettext-tools gettext pkgconf sdl3 $wx_pkg iconv zip ninja curl expat glslang shaderc wayland wayland-protocols vulkan-headers vulkan-loader"
 
     [ -n "$ENABLE_FFMPEG" ] && pkgs="$pkgs ffmpeg"
+    [ -n "$ENABLE_OPENAL" ] && pkgs="$pkgs openal-soft"
 
     # currently the wx30 and wx31 packages produce GTK errors on CURRENT (as of 04/2019)
     check sudo pkg install -y $pkgs
@@ -269,7 +315,7 @@ check_cross() {
     case "$target" in
         win32|win64|mingw*)
             if [ -z "$arch_linux" -a -z "$msys2" -a -z "$debian" -a -z "$fedora" ]; then
-                error 'win32 cross compiling targets are only supported on Debian/Ubuntu, Fedora, Arch and MSYS2 at the moment'
+                error 'win32 cross compiling targets are only supported on Debian/Ubuntu, Fedora, RHEL, Arch and MSYS2 at the moment'
             fi
 
             case "$target" in
@@ -289,7 +335,7 @@ check_cross() {
         m32|-m32)
             target=m32
             if [ -z "$msys2" -a -z "$fedora" -a -z "$arch_linux" -a -z "$solus" -a -z "$suse" ]; then
-                error '32 bit builds are only supported on Fedora, OpenSUSE, Arch, Solus and MSYS2 at the moment'
+                error '32 bit builds are only supported on Fedora, RHEL, OpenSUSE, Arch, Solus and MSYS2 at the moment'
             fi
 
             if [ -n "$msys2" ]; then
@@ -345,9 +391,20 @@ debian_installdeps() {
         sdl_lib=$(apt-cache search libsdl3-dev | grep libsdl3-dev | awk '{ print $1 }')
         [ -z "$sdl_lib" ] && sdl_lib=libsdl2-dev
 
-        pkgs="build-essential g++ nasm cmake ccache gettext zlib1g-dev libgl1-mesa-dev libgettextpo-dev $sdl_lib libglu1-mesa-dev libglu1-mesa libgles2-mesa-dev $glew_lib $wx_libs libgtk2.0-dev libgtk-3-dev ccache zip ninja-build libopenal-dev"
+        faudio_lib=$(apt-cache search libfaudio-dev | grep libfaudio-dev | awk '{ print $1 }')
+
+        # glslang-tools, not glslang: Debian keeps glslangValidator there, and
+        # the build runs it to compile the DLSS NR shaders.  glslc, the other
+        # shader compiler FindVulkan looks for, is its own package rather than
+        # shaderc.
+        # wayland-protocols has no -dev suffix: it is architecture-independent
+        # XML.  Debian keeps wayland-scanner out of the headers package, in
+        # libwayland-bin, but libwayland-dev depends on it, so naming the -dev
+        # package brings the scanner along.
+        pkgs="build-essential g++ nasm cmake ccache gettext zlib1g-dev libgl1-mesa-dev libgettextpo-dev $sdl_lib libglu1-mesa-dev libglu1-mesa libgles2-mesa-dev $glew_lib $wx_libs libcurl4-openssl-dev libssl-dev libexpat1-dev libgtk2.0-dev libgtk-3-dev ccache zip ninja-build $faudio_lib glslang-tools glslc libwayland-dev wayland-protocols libvulkan-dev"
 
         [ -n "$ENABLE_FFMPEG" ] && pkgs="$pkgs libavcodec-dev libavformat-dev libswscale-dev libavutil-dev $libswresample_dev libx264-dev libx265-dev"
+        [ -n "$ENABLE_OPENAL" ] && pkgs="$pkgs libopenal-dev"
 
         check sudo apt-get -qy install $pkgs
     else
@@ -396,8 +453,9 @@ debian_installdeps() {
             fi
         fi
 
-        deps="gcc zlib ffmpeg gettext sdl3 openal wxwidgets openal"
+        deps="gcc zlib ffmpeg gettext sdl3 wxwidgets curl openssl"
         [ -n "$ENABLE_FFMPEG" ] && deps="$deps ffmpeg"
+        [ -n "$ENABLE_OPENAL" ] && deps="$deps openal"
 
         set --
         for dep in $deps; do
@@ -423,33 +481,159 @@ debian_installdeps() {
     build_instructions
 }
 
+# Returns success if a package named $1 exists in the enabled repos.  Matching
+# on the name rather than on provides matters because the callers append an
+# architecture suffix, which dnf only accepts on a real package name.
+fedora_have_pkg() {
+    [ -n "$(dnf -q repoquery --qf '%{name}\n' "$1" 2>/dev/null)" ]
+}
+
+# Same for zypper, which exits 104 when nothing matches.
+suse_have_pkg() {
+    zypper -q --no-refresh se -x -t package "$1" >/dev/null 2>&1
+}
+
+# Sets $vcpkg_deps to those of $2.. that the distro actually has, warning about
+# the rest.  $1 names the have-pkg predicate to filter with.
+#
+# What the vcpkg ports need from the system when the dependencies are built from
+# source rather than taken from it (any VCPKG_TARGET_TRIPLET build, cross
+# targets included):
+#
+#   - the autotools for the ports that run a configure script, and flex and
+#     bison for the ones with a generated lexer or parser;
+#   - the perl modules OpenSSL's Configure and build scripts use (IPC::Cmd,
+#     FindBin, Time::Piece).  Fedora splits these into their own packages;
+#     openSUSE ships them in perl/perl-base;
+#   - the xcb, X11, xkbcommon and GL -devel packages qtbase asks for by their
+#     Ubuntu names in the warning its portfile prints.  Both distros keep the
+#     whole libxcb family in libxcb-devel, so only the xcb-util ports that
+#     Ubuntu splits out need naming individually.  An Android build wants these
+#     too: it builds a host Qt to run moc and androiddeployqt;
+#   - libSM and libICE, which that warning leaves out.  The portfile forces
+#     FEATURE_xcb_sm=ON, whose condition needs X11_SM_FOUND from CMake's
+#     FindX11, and that wants both X11/SM/SM.h and libSM.so (which in turn links
+#     against libICE).  Without them the configure fails outright with
+#     'Feature "xcb_sm": Forcing to "ON" breaks its condition'.
+#
+# The tools are noarch or host-only and the libraries are for the host Qt, so
+# none of them take an architecture suffix.
+build_vcpkg_deps() {
+    have_pkg=$1
+    shift
+
+    vcpkg_deps=
+
+    for pkg in "$@"; do
+        if "$have_pkg" "$pkg"; then
+            vcpkg_deps="$vcpkg_deps $pkg"
+        else
+            warning "no $pkg package found, building dependencies with vcpkg may fail without it"
+        fi
+    done
+}
+
+# dnf5 (Fedora 41 and newer) only accepts --allowerasing and --skip-broken
+# after the subcommand, while dnf4 accepts them anywhere, so wrap the two
+# invocations that need them.  $dnf_install_opts holds extra subcommand
+# options for a single call.
+fedora_dnf_install() {
+    if [ -n "$dnf5" ]; then
+        sudo dnf -y --best install --allowerasing $dnf_install_opts "$@"
+    else
+        sudo dnf -y --best --allowerasing $dnf_install_opts install "$@"
+    fi
+}
+
+fedora_dnf_download() {
+    if [ -n "$dnf5" ]; then
+        sudo dnf -y download --skip-unavailable "$@"
+    else
+        sudo dnf -y --best download "$@"
+    fi
+}
+
 fedora_installdeps() {
     fedora=1
-    ffmpeg=ffmpeg-devel
+    ffmpeg=
+    ffmpeg_codecs=
+    no_codecs=
     rpms_installed=
+    dnf_install_opts=
+
+    # dnf5 is the default from Fedora 41 on and differs from dnf4 in option
+    # placement and in dropping `repoquery --deplist`.
+    dnf5=
+    case "$(dnf --version 2>/dev/null | head -1)" in
+        dnf5*)
+            dnf5=1
+            ;;
+    esac
 
     check_cross
     installing
 
     warning=
 
-    if [ -n "$ENABLE_FFMPEG" ]; then
-        # using --nogpgcheck with dnf because keys can be a problem on rawhide
+    # See build_vcpkg_deps() for what these are and why.  None of them take the
+    # architecture suffix the multiarch list further down appends.
+    build_vcpkg_deps fedora_have_pkg \
+        autoconf autoconf-archive automake libtool bison flex \
+        perl-IPC-Cmd perl-FindBin perl-Time-Piece \
+        libxcb-devel xcb-util-devel xcb-util-image-devel \
+        xcb-util-keysyms-devel xcb-util-renderutil-devel \
+        xcb-util-wm-devel xcb-util-cursor-devel libX11-devel \
+        libXrender-devel libXi-devel libxkbcommon-devel \
+        libxkbcommon-x11-devel libSM-devel libICE-devel \
+        mesa-libGLU-devel mesa-libEGL-devel
 
-        fedora_release=$(rpm -E %fedora)
+    # --vcpkg wants nothing else: vcpkg builds the libraries itself, so the
+    # -devel packages below would only shadow what it installs, and the
+    # rpmfusion repo setup for ffmpeg is wasted work.
+    if [ -n "$vcpkg_only" ]; then
+        # PowerShell runs on .NET, which only loads OpenSSL 3 or 1.1, so it
+        # aborts on any crypto with "No usable version of libssl was found"
+        # on Fedora 46 and newer, where openssl-libs is OpenSSL 4.  Those
+        # releases ship OpenSSL 3 as openssl3-libs; older ones have no such
+        # package and need none, so it is not worth a warning there.
+        fedora_have_pkg openssl3-libs && vcpkg_deps="$vcpkg_deps openssl3-libs"
+
+        [ -n "$vcpkg_deps" ] && check fedora_dnf_install $vcpkg_deps
+        return 0
+    fi
+
+    # the mingw cross builds get no ffmpeg, so only look for it for host builds
+    if [ -n "$ENABLE_FFMPEG" ] && [ -z "$target" -o "$target" = m32 ]; then
+        if [ -n "$rhel" ]; then
+            fusion_dist=el
+            fedora_release=$(rpm -E %rhel)
+        else
+            fusion_dist=fedora
+            fedora_release=$(rpm -E %fedora)
+        fi
+
+        # rpm -E leaves the macro unexpanded when the distro does not define
+        # it, and the loop below does arithmetic on this.
+        case "$fedora_release" in
+            ''|*[!0-9]*)
+                fedora_release=
+                ;;
+        esac
+
         tries=3
+        [ -z "$fedora_release" ] && tries=0
         curdir=$(pwd)
 
-        # make sure rpmfusion is installed for ffmpeg
+        # make sure rpmfusion is installed for the full ffmpeg
         while [ $tries -gt 0 ]; do
             mkdir -p "${tmp}/fusion"
             cd "${tmp}/fusion"
-            if ! curl -fLO https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-${fedora_release}.noarch.rpm; then
+            if ! curl -fLO https://download1.rpmfusion.org/free/${fusion_dist}/rpmfusion-free-release-${fedora_release}.noarch.rpm; then
                 fedora_release=$((fedora_release - 1))
                 tries=$((tries - 1))
                 continue
             fi
-            if ! curl -fLO https://download1.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${fedora_release}.noarch.rpm; then
+            if ! curl -fLO https://download1.rpmfusion.org/nonfree/${fusion_dist}/rpmfusion-nonfree-release-${fedora_release}.noarch.rpm; then
                 tries=0
                 break
             fi
@@ -458,6 +642,25 @@ fedora_installdeps() {
                 info_msg 'rpmfusion already installed, good'
                 break
             fi
+            # rpm will not install a package whose signature it cannot check,
+            # and the RPM Fusion signing key ships in the release packages
+            # themselves, so unpack it and import it before installing them.
+            # Older releases keep the keys in /etc/pki/rpm-gpg, newer ones in
+            # /usr/share/pki/rpm-gpg, so unpack everything and search for them.
+            rm -rf ./unpacked
+            mkdir ./unpacked
+            for fusion_rpm in ./rpmfusion-*.rpm; do
+                rpm2archive - < "$fusion_rpm" | tar -C ./unpacked -xzf -
+            done
+
+            # -type f skips the per-release symlinks to the one real key
+            fusion_keys=$(find ./unpacked -path '*/pki/rpm-gpg/RPM-GPG-KEY-*' -type f 2>/dev/null)
+
+            if [ -z "$fusion_keys" ] || ! sudo rpm --import $fusion_keys; then
+                tries=0
+                break
+            fi
+
             # otherwise try to install
             if ! sudo rpm --nodeps -Uvh ./rpmfusion-*.rpm; then
                 tries=0
@@ -466,39 +669,107 @@ fedora_installdeps() {
             break
         done
         cd "$curdir"
-        if [ $tries -eq 0 ]; then
-            warning 'installing rpmfusion repos failed, continuing without ffmpeg'
-            no_ffmpeg=1
-        fi
-    fi
+        [ $tries -eq 0 ] && warning 'installing rpmfusion repos failed, falling back to the Fedora ffmpeg build'
 
-    # non-multiarch packages first
-    check sudo dnf -y --nogpgcheck --best --allowerasing install gcc gcc-c++ make cmake ccache git nasm redhat-rpm-config pkgconfig ccache ninja-build
-
-    # try to install multiarch libgcc, glibc-devel and pkgconfig if available
-    if [ -n "$amd64" ]; then
-        for pkg in pkgconfig libgcc glibc-devel; do
-            if [ "$target" = m32 ]; then
-                sudo dnf -y --nogpgcheck --best --allowerasing install "$pkg".i686
-            else
-                sudo dnf -y --nogpgcheck --best --allowerasing install "$pkg".x86_64
+        # ffmpeg-devel is the rpmfusion build, ffmpeg-free-devel the Fedora one.
+        for pkg in ffmpeg-devel ffmpeg-free-devel; do
+            if fedora_have_pkg "$pkg"; then
+                ffmpeg=$pkg
+                break
             fi
         done
+
+        # cmake/Options.cmake asks FindFFmpeg for X264 and X265, and every
+        # requested component is a required var there, so ffmpeg is unusable
+        # to us without them. Fedora cannot ship either: they come from
+        # rpmfusion along with the full ffmpeg. Install nothing rather than
+        # pull in an ffmpeg the build will then refuse to link.
+        for pkg in x264-devel x265-devel; do
+            if fedora_have_pkg "$pkg"; then
+                ffmpeg_codecs="$ffmpeg_codecs $pkg"
+            else
+                no_codecs=1
+            fi
+        done
+
+        if [ -n "$no_codecs" ]; then
+            ffmpeg=
+            ffmpeg_codecs=
+            warning='x264 and x265 are rpmfusion-only and the build requires them for ffmpeg, skipping ffmpeg'
+        elif [ -z "$ffmpeg" ]; then
+            warning='no ffmpeg development package found, continuing without ffmpeg'
+        fi
+
+        # Nothing was installed to record with, so tell the build not to look.
+        # Otherwise the configure reports ffmpeg as missing, which reads like
+        # something went wrong rather than a dependency we deliberately left
+        # out. Only for a host build we actually tried: --no-ffmpeg and the
+        # mingw targets are left to decide for themselves.
+        [ -z "$ffmpeg" ] && cmake_flags="$cmake_flags -DENABLE_FFMPEG=NO"
     fi
+
+    # EPEL carries the mingw packages, nasm and ninja-build on RHEL. Install it
+    # before anything below queries the repos.
+    if [ -n "$rhel" ]; then
+        check fedora_dnf_install epel-release
+    fi
+
+    # RHEL 7 and its rebuilds ship CMake 3 as cmake3, alongside a cmake that is
+    # too old. Newer releases have no cmake3 package and a new enough cmake.
+    cmake_pkg=cmake
+    if [ -n "$rhel" ] && fedora_have_pkg cmake3; then
+        cmake_pkg=cmake3
+        CMAKE=cmake3
+    fi
+
+    # pkgconfig is only a virtual provide on current Fedora and so cannot take
+    # the architecture suffix the multiarch installs below append
+    pkgconfig=pkgconfig
+    fedora_have_pkg "$pkgconfig" || pkgconfig=pkgconf-pkg-config
+
+    # zlib-devel was replaced by zlib-ng-compat-devel
+    zlib=zlib-devel
+    fedora_have_pkg "$zlib" || zlib=zlib-ng-compat-devel
+
+    # wxGTK is wxWidgets 3 on current Fedora, wxGTK3 on older releases
+    wx=wxGTK-devel
+    fedora_have_pkg "$wx" || wx=wxGTK3-devel
+
+    openal=
+    [ -n "$ENABLE_OPENAL" ] && openal=openal-soft-devel
+
+    # non-multiarch packages first
+    # vulkan-headers is noarch and so cannot take the architecture suffix the
+    # list further down appends.
+    # $vcpkg_deps is unquoted on purpose: it is a space-separated list built
+    # above, and it is installed by default because a vcpkg build is one flag
+    # away from a system one.
+    check fedora_dnf_install gcc gcc-c++ make "$cmake_pkg" ccache git nasm redhat-rpm-config "$pkgconfig" ninja-build vulkan-headers glslang glslc wayland-devel wayland-protocols-devel $vcpkg_deps
+
+    # try to install multiarch libgcc, libstdc++, glibc-devel and pkgconfig if
+    # available.  libstdc++-devel carries the libstdc++.so the linker resolves
+    # -lstdc++ against, and libstdc++-static the libstdc++.a the libretro core
+    # needs for its -static-libstdc++; nothing else pulls either one in.
+    # Other hosts (aarch64) need them too, only without the multiarch suffix.
+    for pkg in "$pkgconfig" libgcc libstdc++-devel libstdc++-static glibc-devel; do
+        if [ -z "$amd64" ]; then
+            fedora_dnf_install "$pkg"
+        elif [ "$target" = m32 ]; then
+            fedora_dnf_install "$pkg".i686
+        else
+            fedora_dnf_install "$pkg".x86_64
+        fi
+    done
 
     set --
     if [ -z "$target" -o "$target" = m32 ]; then
         # try to install both 64 bit and 32 bit versions on 64 bit hosts (see below)
-        if [ -n "$amd64" ]; then
-            # this is sometimes necessary for rawhide
-            set -- --exclude='glibc32*'
-        fi
-        for pkg in zlib-devel mesa-libGL-devel ffmpeg-devel gettext-devel SDL3-devel openal-soft-devel wxGTK-devel gtk3-devel; do
-            case $pkg in
-                *ffmpeg*)
-                    [ -z "$ENABLE_FFMPEG" ] && continue
-                    ;;
-            esac
+        for pkg in "$zlib" mesa-libGL-devel "$ffmpeg" $ffmpeg_codecs lua-devel \
+                   vulkan-loader-devel gettext-devel SDL3-devel "$openal" libcurl-devel openssl-devel expat-devel \
+                   "$wx" gtk3-devel; do
+            # $ffmpeg is empty when ffmpeg is disabled or unavailable, $openal
+            # when --no-openal was passed
+            [ -z "$pkg" ] && continue
 
             pkg_arch=
             if [ -n "$amd64" ]; then
@@ -509,13 +780,6 @@ fedora_installdeps() {
                 fi
             fi
 
-            # Check which is newer, wxGTK or wxGTK3.
-            if [ "$pkg" = wxGTK-devel ]; then
-                pkg=$(dnf -q --releasever=$(rpm -E %fedora) --showduplicates list wxGTK-devel wxGTK3-devel 2>/dev/null | awk '{ print $1 "\t" $2 }' | grep -Ev '^(Installed|Available)' | sort -rVu -k 2,2 | head -1 | awk '{ print $1 }' | sed -E 's/\.[^.]+//')
-
-                [ -z "$pkg" ] && pkg=wxGTK3-devel
-            fi
-
             set -- "$@" "${pkg}${pkg_arch}"
         done
 
@@ -523,16 +787,27 @@ fedora_installdeps() {
         # this hack adds them to the list
         if [ -n "$amd64" -a "$target" = m32 ]; then
             info_msg 'Calculating dependencies, this will take a while..'
-            curdeps=
-            newdeps=$@
-            while [ "$curdeps" != "$newdeps" ]; do
-                curdeps=$newdeps
-                set -- $(echo "$@" $(sudo dnf -y --nogpgcheck repoquery --deplist "$@" 2>/dev/null | sed -n 's/\.x86_64$/.i686/; s/^ *provider: *\([^ ]*-devel-.*\)$/\1/p' | sort -u) | sed 's/  */\n/g' | sort -u)
-                newdeps=$@
-                printf '%s' .
-            done
 
-            echo
+            if [ -n "$dnf5" ]; then
+                # dnf5 dropped `repoquery --deplist` but resolves the whole
+                # tree in a single query
+                set -- $(printf '%s\n' "$@" $(dnf -q repoquery --qf '%{name}.%{arch}\n' --providers-of=requires --recursive "$@" 2>/dev/null | sed -n 's/\.x86_64$/.i686/; /-devel\.i686$/p') | sort -u)
+            else
+                # `dnf download` is a plugin on dnf4
+                check fedora_dnf_install dnf-plugins-core
+
+                curdeps=
+                newdeps=$@
+                while [ "$curdeps" != "$newdeps" ]; do
+                    curdeps=$newdeps
+                    set -- $(echo "$@" $(sudo dnf -y repoquery --deplist "$@" 2>/dev/null | sed -n 's/\.x86_64$/.i686/; s/^ *provider: *\([^ ]*-devel-.*\)$/\1/p' | sort -u) | sed 's/  */\n/g' | sort -u)
+                    newdeps=$@
+                    printf '%s' .
+                done
+
+                echo
+            fi
+
             info_msg 'Done'
 
             ## install the RPMs with rpm --force get around file conflicts
@@ -540,16 +815,18 @@ fedora_installdeps() {
             host_rpms=$(echo "$@" | sed 's/\.i686//g')
 
             # first update the host arch versions to reduce chances of conflicts
-            check sudo dnf -y --nogpgcheck --allowerasing --best install $host_rpms
+            check fedora_dnf_install $host_rpms
 
             oldcwd=$PWD
             mkdir "$tmp/rpms"
             cd "$tmp/rpms"
 
-            check sudo dnf -y --nogpgcheck --allowerasing --best download "$@"
+            check fedora_dnf_download "$@"
 
             # first try installing with dnf to pull in deps
-            check sudo dnf -y --nogpgcheck --allowerasing --best --skip-broken install *.rpm
+            dnf_install_opts=--skip-broken
+            check fedora_dnf_install *.rpm
+            dnf_install_opts=
 
             # follow up with rpm --force to ignore conflicts
             check sudo rpm -Uvh --force *.rpm
@@ -557,21 +834,23 @@ fedora_installdeps() {
             rm -f *.rpm
 
             # reinstall the host rpms to make sure any overwritten files are the host version
-            check sudo dnf -y --nogpgcheck --allowerasing --best download $host_rpms
+            check fedora_dnf_download $host_rpms
 
-            check sudo dnf -y --nogpgcheck --allowerasing --best --skip-broken install *.rpm
+            dnf_install_opts=--skip-broken
+            check fedora_dnf_install *.rpm
+            dnf_install_opts=
 
             check sudo rpm -Uvh --force *.rpm
 
             cd "$oldcwd"
             rm -rf "$tmp/rpms"
 
-            ffmpeg=ffmpeg-devel.i686
+            [ -n "$ffmpeg" ] && ffmpeg="${ffmpeg}.i686"
 
             rpms_installed=1
         fi
     else # mingw build
-        set -- "$@" pkgconfig
+        set -- "$@" "$pkgconfig"
         case "$target" in
             mingw-w64-i686)
                 target=mingw32
@@ -585,194 +864,24 @@ fedora_installdeps() {
                 error 'unknown cross target (this should not happen)'
                 ;;
         esac
-        # install static deps
-        for pkg in zlib gettext SDL3 wxWidgets3 openal-soft; do
+        # install the cross toolchain
+        set -- "$@" "${target}-gcc" "${target}-gcc-c++"
+        # install static deps; wxWidgets pulls in expat, jpeg, png and tiff and
+        # a static wx needs the static builds of them.  curl is the online
+        # updater's transport, and a static curl needs a static openssl.
+        for pkg in zlib gettext SDL3 wxWidgets3 expat libjpeg-turbo libpng libtiff curl openssl; do
             set -- "$@" "${target}-${pkg}-static"
         done
+        # fedora has no static build of openal-soft
+        [ -n "$ENABLE_OPENAL" ] && set -- "$@" "${target}-openal-soft"
 
         # get the necessary win32 headers
         git submodule update --init --remote --recursive
     fi
 
-    [ -z "$rpms_installed" ] && check sudo dnf -y --nogpgcheck --best --allowerasing install "$@"
+    [ -z "$rpms_installed" ] && check fedora_dnf_install "$@"
 
-    if [ -n "$ENABLE_FFMPEG" ] && ! rpm -q $ffmpeg >/dev/null 2>&1; then
-        warning 'ffmpeg failed to install (probably due to conflicts)'
-    fi
-
-    [ -n "$warning" ] && warning "$warning"
-
-    build_instructions
-}
-
-rhel_installdeps() {
-    rhel=1
-    ffmpeg=ffmpeg-devel
-    rpms_installed=
-
-    check_cross
-    installing
-
-    warning=
-
-    rhel_release=$(rpm -E %rhel)
-    tries=3
-    curdir=$(pwd)
-
-    # this source is necessary for mingw packages on rhel, and may be for other things in the future
-    check sudo yum -y install epel-release
-
-    # make sure rpmfusion is installed for ffmpeg
-    if [ -n "$ENABLE_FFMPEG" ]; then
-        while [ $tries -gt 0 ]; do
-            mkdir -p "${tmp}/fusion"
-            cd "${tmp}/fusion"
-            if ! curl -fLO https://download1.rpmfusion.org/free/el/rpmfusion-free-release-${rhel_release}.noarch.rpm; then
-                rhel_release=$((rhel_release - 1))
-                tries=$((tries - 1))
-                continue
-            fi
-            if ! curl -fLO https://download1.rpmfusion.org/nonfree/el/rpmfusion-nonfree-release-${rhel_release}.noarch.rpm; then
-                tries=0
-                break
-            fi
-            # check if already installed
-            if rpm -q rpmfusion-free-release-${rhel_release} >/dev/null 2>&1 && rpm -q rpmfusion-nonfree-release-${rhel_release} >/dev/null 2>&1; then
-                info_msg 'rpmfusion already installed, good'
-                break
-            fi
-            # otherwise try to install
-            if ! sudo rpm --nodeps -Uvh ./rpmfusion-*.rpm; then
-                tries=0
-                break
-            fi
-            break
-        done
-        cd "$curdir"
-        if [ $tries -eq 0 ]; then
-            warning 'installing rpmfusion repos failed, continuing without ffmpeg'
-        fi
-    fi
-
-    # non-multiarch packages first
-    CMAKE=cmake3
-    check sudo yum -y install gcc gcc-c++ make cmake3 ccache git nasm redhat-rpm-config pkgconfig ccache ninja-build
-
-    # try to install multiarch libgcc, glibc-devel and pkgconfig if available
-    if [ -n "$amd64" ]; then
-        for pkg in pkgconfig libgcc glibc-devel; do
-            if [ "$target" = m32 ]; then
-                sudo yum -y install "$pkg".i686
-            else
-                sudo yum -y install "$pkg".x86_64
-            fi
-        done
-    fi
-
-    set --
-    if [ -z "$target" -o "$target" = m32 ]; then
-        # try to install both 64 bit and 32 bit versions on 64 bit hosts (see below)
-        if [ -n "$amd64" ]; then
-            # this is sometimes necessary for rawhide
-            set -- --exclude='glibc32*'
-        fi
-
-        for pkg in zlib-devel mesa-libGL-devel ffmpeg-devel gettext-devel SDL3-devel openal-soft-devel wxGTK3-devel gtk3-devel; do
-            case $pkg in
-                *ffmpeg*)
-                    [ -z "$ENABLE_FFMPEG" ] && continue
-                    ;;
-            esac
-
-            if [ -n "$amd64" ]; then
-                if [ "$target" = m32 ]; then
-                    set -- "$@" "${pkg}.i686"
-                else
-                    set -- "$@" "${pkg}.x86_64"
-                fi
-            else
-                set -- "$@" "$pkg"
-            fi
-        done
-
-        # redhat has a bug where all necessary -devel packages are not pulled in for 32 bit direct -devel deps
-        # this hack adds them to the list
-        if [ -n "$amd64" -a "$target" = m32 ]; then
-            info_msg 'Calculating dependencies, this will take a while..'
-            curdeps=
-            newdeps=$@
-            while [ "$curdeps" != "$newdeps" ]; do
-                curdeps=$newdeps
-                set -- $(echo "$@" $(repoquery --deplist "$@" 2>/dev/null | sed -n 's/\.x86_64$/.i686/; s/^ *provider: *\([^ ]*-devel-.*\)$/\1/p' | sort -u) | sed 's/  */\n/g' | sort -u)
-                newdeps=$@
-                printf '%s' .
-            done
-
-            echo
-            info_msg 'Done'
-
-            ## install the RPMs with rpm --force get around file conflicts
-
-            host_rpms=$(echo "$@" | sed 's/\.i686//g')
-
-            # first update the host arch versions to reduce chances of conflicts
-            check sudo yum -y install $host_rpms
-
-            oldcwd=$PWD
-            mkdir "$tmp/rpms"
-            cd "$tmp/rpms"
-
-            check sudo yum -y download "$@"
-
-            # first try installing with yum to pull in deps
-            check sudo yum -y --skip-broken install *.rpm
-
-            # follow up with rpm --force to ignore conflicts
-            check sudo rpm -Uvh --force *.rpm
-
-            rm -f *.rpm
-
-            # reinstall the host rpms to make sure any overwritten files are the host version
-            check sudo yum -y download $host_rpms
-
-            check sudo yum -y --skip-broken install *.rpm
-
-            check sudo rpm -Uvh --force *.rpm
-
-            cd "$oldcwd"
-            rm -rf "$tmp/rpms"
-
-            ffmpeg=ffmpeg-devel.i686
-
-            rpms_installed=1
-        fi
-    else # mingw build
-        set -- "$@" pkgconfig
-        case "$target" in
-            mingw-w64-i686)
-                target=mingw32
-                cmake_flags="$cmake_flags -DCMAKE_TOOLCHAIN_FILE=../cmake/Toolchain-cross-MinGW-w64-i686.cmake"
-                ;;
-            mingw-w64-x86_64)
-                target=mingw64
-                cmake_flags="$cmake_flags -DCMAKE_TOOLCHAIN_FILE=../cmake/Toolchain-cross-MinGW-w64-x86_64.cmake"
-                ;;
-            *)
-                error 'unknown cross target (this should not happen)'
-                ;;
-        esac
-        # install static deps
-        for pkg in zlib gettext SDL3 wxWidgets openal-soft; do
-            set -- "$@" "${target}-${pkg}-static"
-        done
-
-        # get the necessary win32 headers
-        git submodule update --init --remote --recursive
-    fi
-
-    [ -z "$rpms_installed" ] && check sudo yum -y install "$@"
-
-    if [ -n "$ENABLE_FFMPEG" ] && ! rpm -q $ffmpeg >/dev/null 2>&1; then
+    if [ -n "$ENABLE_FFMPEG" ] && [ -n "$ffmpeg" ] && ! rpm -q "$ffmpeg" >/dev/null 2>&1; then
         warning 'ffmpeg failed to install (probably due to conflicts)'
     fi
 
@@ -786,15 +895,46 @@ suse_installdeps() {
     check_cross
     installing
 
-    tools="make cmake ccache nasm gettext-tools pkg-config ccache zip ninja"
+    # glslang-devel, not glslang: openSUSE ships %_bindir/gls* in the devel
+    # subpackage, and the build runs glslangValidator for the DLSS NR shaders.
+    # shaderc keeps %_bindir/glslc in its main package, so that one is plain.
+    # wayland-protocols-devel is the color-management XML that wayland-scanner
+    # turns into the HDR client glue, and wayland-devel carries the scanner
+    # itself and libwayland-client.  Without them Wayland HDR is configured out.
+    tools="make cmake ccache nasm gettext-tools pkg-config ccache zip ninja glslang-devel shaderc wayland-devel wayland-protocols-devel"
 
-    libs="gcc gcc-c++ SDL3-devel wxGTK3-3_2-devel openal-soft-devel ffmpeg-7-libavcodec-devel ffmpeg-7-libavdevice-devel ffmpeg-7-libavfilter-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libpostproc-devel ffmpeg-7-libswresample-devel ffmpeg-7-libswscale-devel"
+    libs="gcc gcc-c++ SDL3-devel wxGTK3-3_2-devel vulkan-headers vulkan-devel libcurl-devel libopenssl-devel libexpat-devel"
+
+    # See build_vcpkg_deps().  openSUSE differs from Fedora in three names: GLU
+    # is glu-devel, EGL is Mesa-libEGL-devel (capital M), and IPC::Cmd, FindBin
+    # and Time::Piece come with perl itself instead of in packages of their own.
+    build_vcpkg_deps suse_have_pkg \
+        autoconf autoconf-archive automake libtool bison flex \
+        perl \
+        libxcb-devel xcb-util-devel xcb-util-image-devel \
+        xcb-util-keysyms-devel xcb-util-renderutil-devel \
+        xcb-util-wm-devel xcb-util-cursor-devel libX11-devel \
+        libXrender-devel libXi-devel libxkbcommon-devel \
+        libxkbcommon-x11-devel libSM-devel libICE-devel \
+        glu-devel Mesa-libEGL-devel
+
+    # --vcpkg wants nothing else: vcpkg builds the libraries itself, so the
+    # -devel packages above would only shadow what it installs.
+    if [ -n "$vcpkg_only" ]; then
+        [ -n "$vcpkg_deps" ] && check sudo zypper in -y $vcpkg_deps
+        return 0
+    fi
+
+    # openSUSE splits ffmpeg into one -devel package per library, all under a
+    # versioned prefix.
+    [ -n "$ENABLE_FFMPEG" ] && libs="$libs ffmpeg-7-libavcodec-devel ffmpeg-7-libavdevice-devel ffmpeg-7-libavfilter-devel ffmpeg-7-libavformat-devel ffmpeg-7-libavutil-devel ffmpeg-7-libpostproc-devel ffmpeg-7-libswresample-devel ffmpeg-7-libswscale-devel"
+    [ -n "$ENABLE_OPENAL" ] && libs="$libs openal-soft-devel"
 
     if [ "$target" = m32 ]; then
         error '32 bit cross builds are no longer supported on OpenSUSE'
     fi
 
-    check sudo zypper in -y $tools $libs
+    check sudo zypper in -y $tools $libs $vcpkg_deps
 
     build_instructions
 }
@@ -849,15 +989,16 @@ archlinux_installdeps() {
 
     # common needed dev packages
     # not using the base-devel group because it can break gcc-multilib
-    check $pacman --noconfirm --needed -S binutils file grep gawk gzip libtool make patch sed util-linux nasm cmake ccache pkg-config git ccache zip ninja
+    check $pacman --noconfirm --needed -S binutils file grep gawk gzip libtool make patch sed util-linux nasm cmake ccache pkg-config git ccache zip ninja glslang shaderc wayland wayland-protocols
 
     gtk=gtk3
 
     $pacman -Q gtk3-classic >/dev/null 2>&1 && gtk=gtk3-classic
 
-    libs="zlib mesa gettext sdl3 wxgtk3 $gtk openal"
+    libs="zlib mesa gettext sdl3 wxgtk3 $gtk vulkan-headers vulkan-icd-loader curl openssl expat"
 
     [ -n "$ENABLE_FFMPEG" ] && libs="$libs ffmpeg"
+    [ -n "$ENABLE_OPENAL" ] && libs="$libs openal"
 
     if [ -z "$target" -o "$target" = m32 ]; then
         if [ -z "$target" -o -z "$amd64" ]; then
@@ -951,7 +1092,8 @@ EOF
           fi
         done
 
-        deps="zlib gettext pkg-config sdl3 wxmsw openal"
+        deps="zlib gettext pkg-config sdl3 wxmsw curl openssl"
+        [ -n "$ENABLE_OPENAL" ] && deps="$deps openal"
 
         # and the actual deps
         for p in $deps; do
@@ -980,7 +1122,9 @@ solus_installdeps() {
     check sudo eopkg -y install -c system.devel
     check sudo eopkg -y install git ccache ninja
 
-    set -- sdl3-devel wxwidgets-devel libgtk-2-devel libgtk-3-devel libglu-devel openal-soft-devel
+    set -- sdl3-devel wxwidgets-devel libgtk-2-devel libgtk-3-devel libglu-devel glslang shaderc wayland-devel wayland-protocols-devel vulkan-devel curl-devel openssl-devel
+
+    [ -n "$ENABLE_OPENAL" ] && set -- "$@" openal-soft-devel
 
     if [ -n "$amd64" -a "$target" = m32 ]; then
         info_msg 'Calculating dependencies, this will take a while..'
@@ -1027,7 +1171,7 @@ solus_installdeps() {
         done
     else
         # no 32bit versions of these
-        set -- "$@" ffmpeg-devel
+        [ -n "$ENABLE_FFMPEG" ] && set -- "$@" ffmpeg-devel
     fi
 
     check sudo eopkg -y install "$@"
@@ -1054,14 +1198,23 @@ gentoo_installdeps() {
       dev-util/ccache \
       sys-devel/binutils \
       media-libs/libsdl3 \
-      media-libs/openal \
       x11-libs/wxGTK:$wx_slot \
+      net-misc/curl \
+      dev-libs/openssl \
+      dev-libs/expat \
       sys-libs/zlib \
       dev-util/pkgconf \
       dev-lang/nasm \
+      dev-util/glslang \
+      media-libs/shaderc \
+      dev-libs/wayland \
+      dev-libs/wayland-protocols \
+      dev-util/vulkan-headers \
+      media-libs/vulkan-loader \
       dev-build/ninja"
 
     [ -n "$ENABLE_FFMPEG" ] && ebuilds="$ebuilds media-video/ffmpeg"
+    [ -n "$ENABLE_OPENAL" ] && ebuilds="$ebuilds media-libs/openal"
 
     check sudo emerge -vna $ebuilds
 
@@ -1071,7 +1224,7 @@ gentoo_installdeps() {
 alpine_installdeps() {
     installing
 
-    check sudo apk add cmake ninja g++ ccache nasm gettext-dev zlib-dev mesa-dev sdl3-dev glu-dev wxwidgets-dev gtk+3.0-dev zip
+    check sudo apk add cmake ninja g++ ccache nasm gettext-dev zlib-dev mesa-dev sdl3-dev glu-dev wxwidgets-dev gtk+3.0-dev zip glslang shaderc wayland-dev wayland-protocols vulkan-headers vulkan-loader-dev curl-dev openssl-dev
 
     build_instructions
 }
@@ -1106,7 +1259,9 @@ windows_installdeps() {
             ;;
     esac
 
-    pkgs="$pkgs SDL3 wxWidgets3.2 zlib binutils cmake crt-git headers-git make pkgconf tools-git windows-default-manifest libmangle-git ninja gdb ccache openal"
+    pkgs="$pkgs sdl3 wxwidgets3.2-msw wxwidgets3.2-msw-libs wxwidgets3.2-common zlib curl openssl expat binutils cmake crt-git headers-git make pkgconf tools-git windows-default-manifest libmangle-git ninja gdb ccache glslang shaderc vulkan-headers vulkan-loader"
+
+    [ -n "$ENABLE_OPENAL" ] && pkgs="$pkgs openal"
 
     case "$target" in
         *x86_64)
@@ -1173,25 +1328,27 @@ mac_installdeps() {
 }
 
 brew_installdeps() {
+    export HOMEBREW_NO_ASK=1
+
     check_cross
     installing
 
     check brew -v update
 
-    brews="nasm cmake ccache gettext libtiff pkg-config sdl3 wxwidgets faudio ccache ninja zlib bzip2"
+    # pkg-config is now only an alias for pkgconf.  Unlike the MacPorts one,
+    # the Homebrew faudio is built against SDL 3 and so works with our build.
+    brews="nasm cmake ccache gettext libtiff pkgconf ninja zlib bzip2 sdl3 wxwidgets lua faudio molten-vk vulkan-loader vulkan-headers glslang shaderc curl openssl"
 
     [ -n "$ENABLE_FFMPEG" ] && brews="$brews ffmpeg"
+    [ -n "$ENABLE_OPENAL" ] && brews="$brews openal-soft"
 
     # This is necessary for the GitHub Actions CI:
-    brew -v install python
-    brew link --overwrite python
+    if [ -n "$CI" ]; then
+        brew -v install python
+        brew link --overwrite python
+    fi
 
     check brew -v install -f $brews
-
-    for brew in gettext wxwidgets; do
-        brew unlink $brew
-        brew link   $brew --force
-    done
 
     brew -v cleanup
 
@@ -1204,12 +1361,25 @@ macports_installdeps() {
 
     check sudo port -v selfupdate
 
-    ports="cmake ccache nasm gettext pkgconfig libsdl3 wxWidgets-3.0 libiconv ninja"
+    # MacPorts calls SDL 3 SDL3, and wxWidgets-3.2 is the newest wx it ships.
+    # zlib, bzip2 and tiff arrive as wxWidgets dependencies, but the build
+    # looks for them itself, so ask for them by name.  There is no FAudio in
+    # the list: the faudio port is built against SDL 2 and so cannot be used
+    # with our SDL 3 build, and the wx port has other sound backends.  pkgconfig
+    # rather than pkgconf: the two conflict, and pkgconfig is what MacPorts
+    # installs by default for the path:bin/pkg-config:pkgconfig dependency that
+    # glib2, cairo and friends declare, so it is the one already on the system.
+    ports="cmake ccache nasm gettext pkgconfig ninja zlib bzip2 tiff libiconv SDL3 wxWidgets-3.2 lua54 MoltenVK vulkan-loader vulkan-headers glslang shaderc curl openssl"
 
     [ -n "$ENABLE_FFMPEG" ] && ports="$ports ffmpeg"
+    [ -n "$ENABLE_OPENAL" ] && ports="$ports openal-soft"
 
-    check sudo port -v install $ports
-    check sudo port select wxWidgets wxWidgets-3.0
+    # -N runs without prompting.  It answers no to the prompts that default to
+    # no, so a port that cannot be installed cleanly fails here instead of
+    # being forced through.  Piping 'yes' in would not answer them either:
+    # port registers its question handlers only when stdin is a tty.
+    check sudo port -N -v install $ports
+    check sudo port select wxWidgets wxWidgets-3.2
 
     build_instructions
 }
@@ -1220,7 +1390,7 @@ fink_installdeps() {
 
     check sudo fink -vy selfupdate
 
-    pkgs="cmake ccache nasm libgettext8-dev gettext-tools pkgconfig sdl3 wxwidgets300-osxcocoa libiconv-dev ccache ninja"
+    pkgs="cmake ccache nasm libgettext8-dev gettext-tools pkgconfig sdl3 wxwidgets300-osxcocoa libiconv-dev ccache ninja libcurl4 openssl300-dev"
 
     [ -n "$ENABLE_FFMPEG" ] && pkgs="$pkgs ffmpeg"
 

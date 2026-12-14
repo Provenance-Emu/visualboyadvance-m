@@ -57,15 +57,14 @@ endmacro()
 # include directories.
 #
 macro(find_component _component _pkgconfig _library _header)
-
-  if (NOT WIN32)
-     # use pkg-config to get the directories and then use these values
-     # in the FIND_PATH() and FIND_LIBRARY() calls
-     find_package(PkgConfig)
-     if (PKG_CONFIG_FOUND)
-       pkg_check_modules(PC_${_component} ${_pkgconfig})
-     endif ()
- endif (NOT WIN32)
+  # use pkg-config to get the directories and then use these values
+  # in the FIND_PATH() and FIND_LIBRARY() calls
+  find_package(PkgConfig QUIET)
+  if (PKG_CONFIG_FOUND)
+    # QUIET: this runs once per component, and the per-component chatter says
+    # nothing the FPHSA summary at the bottom does not.
+    pkg_check_modules(PC_${_component} QUIET ${_pkgconfig})
+  endif ()
 
   find_path(${_component}_INCLUDE_DIRS ${_header}
     HINTS
@@ -91,7 +90,6 @@ macro(find_component _component _pkgconfig _library _header)
     ${_component}_LIBRARIES
     ${_component}_DEFINITIONS
     ${_component}_VERSION)
-
 endmacro()
 
 
@@ -99,7 +97,7 @@ endmacro()
 if (NOT FFMPEG_LIBRARIES)
   set(x265_lib "x265")
 
-  if(CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg" AND FFMPEG_STATIC)
+  if(MSVC AND CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg" AND FFMPEG_STATIC)
     set(x265_lib "x265-static")
   endif()
 
@@ -149,7 +147,9 @@ foreach (_component AVCODEC AVDEVICE AVFORMAT AVUTIL POSTPROCESS SWSCALE)
 endforeach ()
 
 # Compile the list of required vars
-set(_FFmpeg_REQUIRED_VARS FFMPEG_LIBRARIES FFMPEG_INCLUDE_DIRS)
+# The first variable is what the "Found FFmpeg" line prints: one path
+# rather than every library.
+set(_FFmpeg_REQUIRED_VARS FFMPEG_INCLUDE_DIRS FFMPEG_LIBRARIES)
 foreach (_component ${FFmpeg_FIND_COMPONENTS})
   list(APPEND _FFmpeg_REQUIRED_VARS ${_component}_LIBRARIES ${_component}_INCLUDE_DIRS)
 endforeach ()

@@ -31,7 +31,9 @@ target_sources(vbam-core-base
     internal/file_util_internal.h
     internal/memgzio.c
     internal/memgzio.h
+    null_sound_driver.cpp
     patch.cpp
+    script_hooks.cpp
     version.cpp
 
     PUBLIC
@@ -40,9 +42,11 @@ target_sources(vbam-core-base
     file_util.h
     image_util.h
     message.h
+    null_sound_driver.h
     patch.h
     port.h
     ringbuffer.h
+    script_hooks.h
     sizes.h
     sound_driver.h
     system.h
@@ -60,5 +64,24 @@ target_link_libraries(vbam-core-base
     PRIVATE vbam-fex stb-image nonstd-lib
     PUBLIC ${ZLIB_LIBRARY}
 )
+
+if(VBAM_RETRO68_PTHREADS)
+    target_link_libraries(vbam-core-base PUBLIC pthreads-retro68::pthread)
+endif()
+
+# Accelerometer/gyro support built on SDL, used by the wx and SDL ports. The
+# libretro core gets motion state from the frontend instead, so this target is
+# skipped (along with the SDL dependency) when neither port is being built.
+if(VBAM_NEED_SDL)
+    add_library(vbam-sdl-motion STATIC)
+    target_sources(vbam-sdl-motion
+        PRIVATE
+        sdl_motion.cpp
+
+        PUBLIC
+        sdl_motion.h
+    )
+    target_link_libraries(vbam-sdl-motion PUBLIC ${VBAM_SDL_LIBS})
+endif()
 
 add_subdirectory(test)

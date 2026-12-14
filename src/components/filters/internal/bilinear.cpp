@@ -4,411 +4,265 @@
  **	Written: 6/14/00 - JSF
  **/
 
+// 2x bilinear and "bilinear plus", 16 and 32 bits per pixel.
+//
+// Every source pixel a becomes a 2x2 quad from a, its right neighbour b, its
+// lower neighbour c and the diagonal d (the last column and row repeat
+// themselves):
+//
+//     a            (a + b) / 2
+//     (a + c) / 2  (a + b + c + d) / 4
+//
+// "Plus" replaces the top-left pixel with (10a + 2b + 2c) / 16, a slight blur.
+//
+// 16-bit pixels are handled on their 5-bit channels, laid out by the
+// systemRed/Green/BlueShift globals (RGB555 or RGB565). 32-bit pixels are
+// averaged byte by byte, which is independent of the byte order and keeps the
+// full 8-bit precision; the SSE2 path has always done it this way.
+//
+// One vector kernel per depth (SSE2 / NEON, see simd128.h) and a scalar
+// kernel for the other targets; the test suite checks that the two agree.
+
+#include <cstdint>
+
+#include "../simd128.h"
 #include "core/base/system.h"
 
-#define RGB(r,g,b) ((r)>>3) << systemRedShift |\
-  ((g) >> 3) << systemGreenShift |\
-  ((b) >> 3) << systemBlueShift\
+namespace {
 
-static void fill_rgb_row_16(uint16_t *from, int src_width, uint8_t *row, int width)
-{
-  uint8_t *copy_start = row + src_width*3;
-  uint8_t *all_stop = row + width*3;
-  while (row < copy_start) {
-    uint16_t color = *from++;
-    *row++ = ((color >> systemRedShift) & 0x1f) << 3;
-    *row++ = ((color >> systemGreenShift) & 0x1f) << 3;
-    *row++ = ((color >> systemBlueShift) & 0x1f) << 3;
-  }
-  // any remaining elements to be written to 'row' are a replica of the
-  // preceding pixel
-  uint8_t *p = row-3;
-  while (row < all_stop) {
-    // we're guaranteed three elements per pixel; could unroll the loop
-    // further, especially with a Duff's Device, but the gains would be
-    // probably limited (judging by profiler output)
-    *row++ = *p++;
-    *row++ = *p++;
-    *row++ = *p++;
-  }
+using namespace vbam_simd;
+
+// ---------------------------------------------------------------------------
+// 32-bit: byte-wise, rounding averages (SSE2 pavgb semantics)
+// ---------------------------------------------------------------------------
+
+VBAM_SIMD_INLINE uint32_t Avg32(uint32_t p, uint32_t q) {
+    const uint32_t rb = ((p & 0x00ff00ffu) + (q & 0x00ff00ffu) + 0x00010001u) >> 1;
+    const uint32_t ga = ((p >> 8 & 0x00ff00ffu) + (q >> 8 & 0x00ff00ffu) + 0x00010001u) >> 1;
+    return (rb & 0x00ff00ffu) | ((ga & 0x00ff00ffu) << 8);
 }
 
-static void fill_rgb_row_32(uint32_t *from, int src_width, uint8_t *row, int width)
-{
-  uint8_t *copy_start = row + src_width*3;
-  uint8_t *all_stop = row + width*3;
-  while (row < copy_start) {
-    uint32_t color = *from++;
-    *row++ = ((color >> systemRedShift) & 0x1f) << 3;
-    *row++ = ((color >> systemGreenShift) & 0x1f) << 3;
-    *row++ = ((color >> systemBlueShift) & 0x1f) << 3;
-  }
-  // any remaining elements to be written to 'row' are a replica of the
-  // preceding pixel
-  uint8_t *p = row-3;
-  while (row < all_stop) {
-    // we're guaranteed three elements per pixel; could unroll the loop
-    // further, especially with a Duff's Device, but the gains would be
-    // probably limited (judging by profiler output)
-    *row++ = *p++;
-    *row++ = *p++;
-    *row++ = *p++;
-  }
-}
-
-void Bilinear(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
-              uint8_t *dstPtr, uint32_t dstPitch, int width, int height)
-{
-  uint8_t row_cur[3*322];
-  uint8_t row_next[3*322];
-  uint8_t *rgb_row_cur = row_cur;
-  uint8_t *rgb_row_next = row_next;
-
-  uint16_t *to = (uint16_t *)dstPtr;
-  uint16_t *to_odd = (uint16_t *)(dstPtr + dstPitch);
-
-  int from_width = width;
-  uint16_t *from = (uint16_t *)srcPtr;
-  fill_rgb_row_16(from, from_width, rgb_row_cur, width+1);
-
-  for(int y = 0; y < height; y++) {
-    uint16_t *from_orig = from;
-    uint16_t *to_orig = to;
-
-    if (y+1 < height)
-      fill_rgb_row_16(from+width+2, from_width, rgb_row_next,
-                   width+1);
-    else
-      fill_rgb_row_16(from, from_width, rgb_row_next, width+1);
-
-    // every pixel in the src region, is extended to 4 pixels in the
-    // destination, arranged in a square 'quad'; if the current src
-    // pixel is 'a', then in what follows 'b' is the src pixel to the
-    // right, 'c' is the src pixel below, and 'd' is the src pixel to
-    // the right and down
-    uint8_t *cur_row  = rgb_row_cur;
-    uint8_t *next_row = rgb_row_next;
-    uint8_t *ar = cur_row++;
-    uint8_t *ag = cur_row++;
-    uint8_t *ab = cur_row++;
-    uint8_t *cr = next_row++;
-    uint8_t *cg = next_row++;
-    uint8_t *cb = next_row++;
-    for(int x=0; x < width; x++) {
-      uint8_t *br = cur_row++;
-      uint8_t *bg = cur_row++;
-      uint8_t *bb = cur_row++;
-      uint8_t *dr = next_row++;
-      uint8_t *dg = next_row++;
-      uint8_t *db = next_row++;
-
-      // upper left pixel in quad: just copy it in
-      *to++ = RGB(*ar, *ag, *ab);
-
-      // upper right
-      *to++ = RGB((*ar+*br)>>1, (*ag+*bg)>>1, (*ab+*bb)>>1);
-
-      // lower left
-      *to_odd++ = RGB((*ar+*cr)>>1, (*ag+*cg)>>1, (*ab+*cb)>>1);
-
-      // lower right
-      *to_odd++ = RGB((*ar+*br+*cr+*dr)>>2,
-                      (*ag+*bg+*cg+*dg)>>2,
-                      (*ab+*bb+*cb+*db)>>2);
-
-      // 'b' becomes 'a', 'd' becomes 'c'
-      ar = br;
-      ag = bg;
-      ab = bb;
-      cr = dr;
-      cg = dg;
-      cb = db;
+// (10a + 2b + 2c) / 16 per byte
+VBAM_SIMD_INLINE uint32_t Plus32(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        const uint32_t v = (10 * ((a >> shift) & 0xff) + 2 * ((b >> shift) & 0xff) + 2 * ((c >> shift) & 0xff)) >> 4;
+        out |= v << shift;
     }
-
-    // the "next" rgb row becomes the current; the old current rgb row is
-    // recycled and serves as the new "next" row
-    uint8_t *temp;
-    temp = rgb_row_cur;
-    rgb_row_cur = rgb_row_next;
-    rgb_row_next = temp;
-
-    // update the pointers for start of next pair of lines
-    from = (uint16_t *)((uint8_t *)from_orig + srcPitch);
-    to = (uint16_t *)((uint8_t *)to_orig + (dstPitch << 1));
-    to_odd = (uint16_t *)((uint8_t *)to + dstPitch);
-  }
+    return out;
 }
 
-void BilinearPlus(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
-                  uint8_t *dstPtr, uint32_t dstPitch, int width, int height)
-{
-  uint8_t row_cur[3*322];
-  uint8_t row_next[3*322];
-  uint8_t *rgb_row_cur = row_cur;
-  uint8_t *rgb_row_next = row_next;
-
-  uint16_t *to = (uint16_t *)dstPtr;
-  uint16_t *to_odd = (uint16_t *)(dstPtr + dstPitch);
-
-  int from_width = width;
-  uint16_t *from = (uint16_t *)srcPtr;
-  fill_rgb_row_16(from, from_width, rgb_row_cur, width+1);
-
-  for(int y = 0; y < height; y++) {
-    uint16_t *from_orig = from;
-    uint16_t *to_orig = to;
-
-    if (y+1 < height)
-      fill_rgb_row_16(from+width+2, from_width, rgb_row_next,
-                   width+1);
-    else
-      fill_rgb_row_16(from, from_width, rgb_row_next, width+1);
-
-    // every pixel in the src region, is extended to 4 pixels in the
-    // destination, arranged in a square 'quad'; if the current src
-    // pixel is 'a', then in what follows 'b' is the src pixel to the
-    // right, 'c' is the src pixel below, and 'd' is the src pixel to
-    // the right and down
-    uint8_t *cur_row  = rgb_row_cur;
-    uint8_t *next_row = rgb_row_next;
-    uint8_t *ar = cur_row++;
-    uint8_t *ag = cur_row++;
-    uint8_t *ab = cur_row++;
-    uint8_t *cr = next_row++;
-    uint8_t *cg = next_row++;
-    uint8_t *cb = next_row++;
-    for(int x=0; x < width; x++) {
-      uint8_t *br = cur_row++;
-      uint8_t *bg = cur_row++;
-      uint8_t *bb = cur_row++;
-      uint8_t *dr = next_row++;
-      uint8_t *dg = next_row++;
-      uint8_t *db = next_row++;
-
-      // upper left pixel in quad: just copy it in
-      //*to++ = manip.rgb(*ar, *ag, *ab);
-#ifdef USE_ORIGINAL_BILINEAR_PLUS
-      *to++ = RGB(
-                  (((*ar)<<2) +((*ar)) + (*cr+*br+*br) )>> 3,
-                  (((*ag)<<2) +((*ag)) + (*cg+*bg+*bg) )>> 3,
-                  (((*ab)<<2) +((*ab)) + (*cb+*bb+*bb) )>> 3);
-#else
-      *to++ = RGB(
-                  (((*ar)<<3) +((*ar)<<1) + (*cr+*br+*br+*cr) )>> 4,
-                  (((*ag)<<3) +((*ag)<<1) + (*cg+*bg+*bg+*cg) )>> 4,
-                  (((*ab)<<3) +((*ab)<<1) + (*cb+*bb+*bb+*cb) )>> 4);
-#endif
-
-      // upper right
-      *to++ = RGB((*ar+*br)>>1, (*ag+*bg)>>1, (*ab+*bb)>>1);
-
-      // lower left
-      *to_odd++ = RGB((*ar+*cr)>>1, (*ag+*cg)>>1, (*ab+*cb)>>1);
-
-      // lower right
-      *to_odd++ = RGB((*ar+*br+*cr+*dr)>>2,
-                      (*ag+*bg+*cg+*dg)>>2,
-                      (*ab+*bb+*cb+*db)>>2);
-
-      // 'b' becomes 'a', 'd' becomes 'c'
-      ar = br;
-      ag = bg;
-      ab = bb;
-      cr = dr;
-      cg = dg;
-      cb = db;
+template <bool kPlus>
+void Bilinear32Scalar(const uint8_t* srcPtr, uint32_t srcPitch, uint8_t* dstPtr, uint32_t dstPitch, int width,
+                      int height) {
+    for (int y = 0; y < height; y++) {
+        const uint32_t* src0 = reinterpret_cast<const uint32_t*>(srcPtr + y * srcPitch);
+        const uint32_t* src1 = (y + 1 < height) ? reinterpret_cast<const uint32_t*>(srcPtr + (y + 1) * srcPitch) : src0;
+        uint32_t* dst0 = reinterpret_cast<uint32_t*>(dstPtr + (y * 2) * dstPitch);
+        uint32_t* dst1 = reinterpret_cast<uint32_t*>(dstPtr + (y * 2 + 1) * dstPitch);
+        for (int x = 0; x < width; x++) {
+            const uint32_t a = src0[x];
+            const uint32_t b = (x + 1 < width) ? src0[x + 1] : a;
+            const uint32_t c = src1[x];
+            const uint32_t d = (x + 1 < width) ? src1[x + 1] : c;
+            const uint32_t ab = Avg32(a, b);
+            dst0[x * 2] = kPlus ? Plus32(a, b, c) : a;
+            dst0[x * 2 + 1] = ab;
+            dst1[x * 2] = Avg32(a, c);
+            dst1[x * 2 + 1] = Avg32(ab, Avg32(c, d));
+        }
     }
-
-    // the "next" rgb row becomes the current; the old current rgb row is
-    // recycled and serves as the new "next" row
-    uint8_t *temp;
-    temp = rgb_row_cur;
-    rgb_row_cur = rgb_row_next;
-    rgb_row_next = temp;
-
-    // update the pointers for start of next pair of lines
-    from = (uint16_t *)((uint8_t *)from_orig + srcPitch);
-    to = (uint16_t *)((uint8_t *)to_orig + (dstPitch << 1));
-    to_odd = (uint16_t *)((uint8_t *)to + dstPitch);
-  }
 }
 
-void Bilinear32(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
-                uint8_t *dstPtr, uint32_t dstPitch, int width, int height)
-{
-  uint8_t row_cur[3*322];
-  uint8_t row_next[3*322];
-  uint8_t *rgb_row_cur = row_cur;
-  uint8_t *rgb_row_next = row_next;
+// (10a + 2b + 2c) / 16 per byte, on 16-bit lanes
+VBAM_SIMD_INLINE V Plus32Vec(V a, V b, V c) {
+    const V z = zero();
+    const V ten = set1_u16(10), two = set1_u16(2);
+    auto half = [&](V al, V bl, V cl) {
+        const V sum = add_u16(add_u16(mullo_u16(al, ten), mullo_u16(bl, two)), mullo_u16(cl, two));
+        return srl_u16<4>(sum);
+    };
+    const V lo = half(unpacklo_u8(a, z), unpacklo_u8(b, z), unpacklo_u8(c, z));
+    const V hi = half(unpackhi_u8(a, z), unpackhi_u8(b, z), unpackhi_u8(c, z));
+    return packus_s16_u8(lo, hi);
+}
 
-  uint32_t *to = (uint32_t *)dstPtr;
-  uint32_t *to_odd = (uint32_t *)(dstPtr + dstPitch);
+template <bool kPlus>
+void Bilinear32Vector(const uint8_t* srcPtr, uint32_t srcPitch, uint8_t* dstPtr, uint32_t dstPitch, int width,
+                      int height) {
+    for (int y = 0; y < height; y++) {
+        const uint32_t* src0 = reinterpret_cast<const uint32_t*>(srcPtr + y * srcPitch);
+        const uint32_t* src1 = (y + 1 < height) ? reinterpret_cast<const uint32_t*>(srcPtr + (y + 1) * srcPitch) : src0;
+        uint32_t* dst0 = reinterpret_cast<uint32_t*>(dstPtr + (y * 2) * dstPitch);
+        uint32_t* dst1 = reinterpret_cast<uint32_t*>(dstPtr + (y * 2 + 1) * dstPitch);
 
-  int from_width = width;
-
-  uint32_t *from = (uint32_t *)srcPtr;
-  fill_rgb_row_32(from, from_width, rgb_row_cur, width+1);
-
-  for(int y = 0; y < height; y++) {
-    uint32_t *from_orig = from;
-    uint32_t *to_orig = to;
-
-    if (y+1 < height)
-      fill_rgb_row_32(from+width+1, from_width, rgb_row_next,
-                   width+1);
-    else
-      fill_rgb_row_32(from, from_width, rgb_row_next, width+1);
-
-    // every pixel in the src region, is extended to 4 pixels in the
-    // destination, arranged in a square 'quad'; if the current src
-    // pixel is 'a', then in what follows 'b' is the src pixel to the
-    // right, 'c' is the src pixel below, and 'd' is the src pixel to
-    // the right and down
-    uint8_t *cur_row  = rgb_row_cur;
-    uint8_t *next_row = rgb_row_next;
-    uint8_t *ar = cur_row++;
-    uint8_t *ag = cur_row++;
-    uint8_t *ab = cur_row++;
-    uint8_t *cr = next_row++;
-    uint8_t *cg = next_row++;
-    uint8_t *cb = next_row++;
-    for(int x=0; x < width; x++) {
-      uint8_t *br = cur_row++;
-      uint8_t *bg = cur_row++;
-      uint8_t *bb = cur_row++;
-      uint8_t *dr = next_row++;
-      uint8_t *dg = next_row++;
-      uint8_t *db = next_row++;
-
-      // upper left pixel in quad: just copy it in
-      *to++ = RGB(*ar, *ag, *ab);
-
-      // upper right
-      *to++ = RGB((*ar+*br)>>1, (*ag+*bg)>>1, (*ab+*bb)>>1);
-
-      // lower left
-      *to_odd++ = RGB((*ar+*cr)>>1, (*ag+*cg)>>1, (*ab+*cb)>>1);
-
-      // lower right
-      *to_odd++ = RGB((*ar+*br+*cr+*dr)>>2,
-                      (*ag+*bg+*cg+*dg)>>2,
-                      (*ab+*bb+*cb+*db)>>2);
-
-      // 'b' becomes 'a', 'd' becomes 'c'
-      ar = br;
-      ag = bg;
-      ab = bb;
-      cr = dr;
-      cg = dg;
-      cb = db;
+        int x = 0;
+        for (; x + 4 <= width; x += 4) {
+            const V a = load(src0 + x);
+            const V c = load(src1 + x);
+            V b, d;
+            if (x + 4 < width) {
+                b = load(src0 + x + 1);
+                d = load(src1 + x + 1);
+            } else {
+                // last group: shift down one pixel and repeat the last one
+                b = or_(bsrl<4>(a), bsll<12>(dup_u32<3>(a)));
+                d = or_(bsrl<4>(c), bsll<12>(dup_u32<3>(c)));
+            }
+            const V ab = avg_u8(a, b);
+            const V ac = avg_u8(a, c);
+            const V abcd = avg_u8(ab, avg_u8(c, d));
+            const V tl = kPlus ? Plus32Vec(a, b, c) : a;
+            store2_u32(dst0 + x * 2, tl, ab);
+            store2_u32(dst1 + x * 2, ac, abcd);
+        }
+        for (; x < width; x++) {
+            const uint32_t a = src0[x];
+            const uint32_t b = (x + 1 < width) ? src0[x + 1] : a;
+            const uint32_t c = src1[x];
+            const uint32_t d = (x + 1 < width) ? src1[x + 1] : c;
+            const uint32_t ab = Avg32(a, b);
+            dst0[x * 2] = kPlus ? Plus32(a, b, c) : a;
+            dst0[x * 2 + 1] = ab;
+            dst1[x * 2] = Avg32(a, c);
+            dst1[x * 2 + 1] = Avg32(ab, Avg32(c, d));
+        }
     }
-
-    // the "next" rgb row becomes the current; the old current rgb row is
-    // recycled and serves as the new "next" row
-    uint8_t *temp;
-    temp = rgb_row_cur;
-    rgb_row_cur = rgb_row_next;
-    rgb_row_next = temp;
-
-    // update the pointers for start of next pair of lines
-    from = (uint32_t *)((uint8_t *)from_orig + srcPitch);
-    to = (uint32_t *)((uint8_t *)to_orig + (dstPitch << 1));
-    to_odd = (uint32_t *)((uint8_t *)to + dstPitch);
-  }
 }
 
-void BilinearPlus32(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
-                    uint8_t *dstPtr, uint32_t dstPitch, int width, int height)
-{
-  uint8_t row_cur[3*322];
-  uint8_t row_next[3*322];
-  uint8_t *rgb_row_cur = row_cur;
-  uint8_t *rgb_row_next = row_next;
+// ---------------------------------------------------------------------------
+// 16-bit: three 5-bit channels at the system shifts
+// ---------------------------------------------------------------------------
 
-  uint32_t *to = (uint32_t *)dstPtr;
-  uint32_t *to_odd = (uint32_t *)(dstPtr + dstPitch);
+struct Channels16 {
+    int r, g, b;
+};
 
-  int from_width = width;
+VBAM_SIMD_INLINE Channels16 Unpack16(uint16_t p) {
+    return {(p >> systemRedShift) & 0x1f, (p >> systemGreenShift) & 0x1f, (p >> systemBlueShift) & 0x1f};
+}
 
-  uint32_t *from = (uint32_t *)srcPtr;
-  fill_rgb_row_32(from, from_width, rgb_row_cur, width+1);
+VBAM_SIMD_INLINE uint16_t Pack16(int r, int g, int b) {
+    return static_cast<uint16_t>((r << systemRedShift) | (g << systemGreenShift) | (b << systemBlueShift));
+}
 
-  for(int y = 0; y < height; y++) {
-    uint32_t *from_orig = from;
-    uint32_t *to_orig = to;
-
-    if (y+1 < height)
-      fill_rgb_row_32(from+width+1, from_width, rgb_row_next,
-                   width+1);
-    else
-      fill_rgb_row_32(from, from_width, rgb_row_next, width+1);
-
-    // every pixel in the src region, is extended to 4 pixels in the
-    // destination, arranged in a square 'quad'; if the current src
-    // pixel is 'a', then in what follows 'b' is the src pixel to the
-    // right, 'c' is the src pixel below, and 'd' is the src pixel to
-    // the right and down
-    uint8_t *cur_row  = rgb_row_cur;
-    uint8_t *next_row = rgb_row_next;
-    uint8_t *ar = cur_row++;
-    uint8_t *ag = cur_row++;
-    uint8_t *ab = cur_row++;
-    uint8_t *cr = next_row++;
-    uint8_t *cg = next_row++;
-    uint8_t *cb = next_row++;
-    for(int x=0; x < width; x++) {
-      uint8_t *br = cur_row++;
-      uint8_t *bg = cur_row++;
-      uint8_t *bb = cur_row++;
-      uint8_t *dr = next_row++;
-      uint8_t *dg = next_row++;
-      uint8_t *db = next_row++;
-
-      // upper left pixel in quad: just copy it in
-      //*to++ = manip.rgb(*ar, *ag, *ab);
-#ifdef USE_ORIGINAL_BILINEAR_PLUS
-      *to++ = RGB(
-                  (((*ar)<<2) +((*ar)) + (*cr+*br+*br) )>> 3,
-                  (((*ag)<<2) +((*ag)) + (*cg+*bg+*bg) )>> 3,
-                  (((*ab)<<2) +((*ab)) + (*cb+*bb+*bb) )>> 3);
-#else
-      *to++ = RGB(
-                  (((*ar)<<3) +((*ar)<<1) + (*cr+*br+*br+*cr) )>> 4,
-                  (((*ag)<<3) +((*ag)<<1) + (*cg+*bg+*bg+*cg) )>> 4,
-                  (((*ab)<<3) +((*ab)<<1) + (*cb+*bb+*bb+*cb) )>> 4);
-#endif
-
-      // upper right
-      *to++ = RGB((*ar+*br)>>1, (*ag+*bg)>>1, (*ab+*bb)>>1);
-
-      // lower left
-      *to_odd++ = RGB((*ar+*cr)>>1, (*ag+*cg)>>1, (*ab+*cb)>>1);
-
-      // lower right
-      *to_odd++ = RGB((*ar+*br+*cr+*dr)>>2,
-                      (*ag+*bg+*cg+*dg)>>2,
-                      (*ab+*bb+*cb+*db)>>2);
-
-      // 'b' becomes 'a', 'd' becomes 'c'
-      ar = br;
-      ag = bg;
-      ab = bb;
-      cr = dr;
-      cg = dg;
-      cb = db;
+template <bool kPlus>
+void Bilinear16Scalar(const uint8_t* srcPtr, uint32_t srcPitch, uint8_t* dstPtr, uint32_t dstPitch, int width,
+                      int height) {
+    for (int y = 0; y < height; y++) {
+        const uint16_t* src0 = reinterpret_cast<const uint16_t*>(srcPtr + y * srcPitch);
+        const uint16_t* src1 = (y + 1 < height) ? reinterpret_cast<const uint16_t*>(srcPtr + (y + 1) * srcPitch) : src0;
+        uint16_t* dst0 = reinterpret_cast<uint16_t*>(dstPtr + (y * 2) * dstPitch);
+        uint16_t* dst1 = reinterpret_cast<uint16_t*>(dstPtr + (y * 2 + 1) * dstPitch);
+        for (int x = 0; x < width; x++) {
+            const Channels16 a = Unpack16(src0[x]);
+            const Channels16 b = Unpack16((x + 1 < width) ? src0[x + 1] : src0[x]);
+            const Channels16 c = Unpack16(src1[x]);
+            const Channels16 d = Unpack16((x + 1 < width) ? src1[x + 1] : src1[x]);
+            dst0[x * 2] = kPlus ? Pack16((5 * a.r + b.r + c.r) >> 3, (5 * a.g + b.g + c.g) >> 3, (5 * a.b + b.b + c.b) >> 3)
+                                : src0[x];
+            dst0[x * 2 + 1] = Pack16((a.r + b.r) >> 1, (a.g + b.g) >> 1, (a.b + b.b) >> 1);
+            dst1[x * 2] = Pack16((a.r + c.r) >> 1, (a.g + c.g) >> 1, (a.b + c.b) >> 1);
+            dst1[x * 2 + 1] = Pack16((a.r + b.r + c.r + d.r) >> 2, (a.g + b.g + c.g + d.g) >> 2,
+                                     (a.b + b.b + c.b + d.b) >> 2);
+        }
     }
-
-    // the "next" rgb row becomes the current; the old current rgb row is
-    // recycled and serves as the new "next" row
-    uint8_t *temp;
-    temp = rgb_row_cur;
-    rgb_row_cur = rgb_row_next;
-    rgb_row_next = temp;
-
-    // update the pointers for start of next pair of lines
-    from = (uint32_t *)((uint8_t *)from_orig + srcPitch);
-    to = (uint32_t *)((uint8_t *)to_orig + (dstPitch << 1));
-    to_odd = (uint32_t *)((uint8_t *)to + dstPitch);
-  }
 }
 
+struct Channels16Vec {
+    V r, g, b;
+};
+
+VBAM_SIMD_INLINE Channels16Vec Unpack16Vec(V p) {
+    const V m = set1_u16(0x1f);
+    return {and_(srl_u16_var(p, systemRedShift), m), and_(srl_u16_var(p, systemGreenShift), m),
+            and_(srl_u16_var(p, systemBlueShift), m)};
+}
+
+VBAM_SIMD_INLINE V Pack16Vec(V r, V g, V b) {
+    return or_(or_(sll_u16_var(r, systemRedShift), sll_u16_var(g, systemGreenShift)), sll_u16_var(b, systemBlueShift));
+}
+
+template <bool kPlus>
+void Bilinear16Vector(const uint8_t* srcPtr, uint32_t srcPitch, uint8_t* dstPtr, uint32_t dstPitch, int width,
+                      int height) {
+    const V five = set1_u16(5);
+    for (int y = 0; y < height; y++) {
+        const uint16_t* src0 = reinterpret_cast<const uint16_t*>(srcPtr + y * srcPitch);
+        const uint16_t* src1 = (y + 1 < height) ? reinterpret_cast<const uint16_t*>(srcPtr + (y + 1) * srcPitch) : src0;
+        uint16_t* dst0 = reinterpret_cast<uint16_t*>(dstPtr + (y * 2) * dstPitch);
+        uint16_t* dst1 = reinterpret_cast<uint16_t*>(dstPtr + (y * 2 + 1) * dstPitch);
+
+        int x = 0;
+        for (; x + 8 <= width; x += 8) {
+            const V pa = load(src0 + x);
+            const V pc = load(src1 + x);
+            V pb, pd;
+            if (x + 8 < width) {
+                pb = load(src0 + x + 1);
+                pd = load(src1 + x + 1);
+            } else {
+                pb = or_(bsrl<2>(pa), bsll<14>(set1_u16(src0[width - 1])));
+                pd = or_(bsrl<2>(pc), bsll<14>(set1_u16(src1[width - 1])));
+            }
+            const Channels16Vec a = Unpack16Vec(pa), b = Unpack16Vec(pb), c = Unpack16Vec(pc), d = Unpack16Vec(pd);
+
+            auto avg = [](V p, V q) { return srl_u16<1>(add_u16(p, q)); };
+            auto avg4 = [](V p, V q, V r, V s) { return srl_u16<2>(add_u16(add_u16(p, q), add_u16(r, s))); };
+            auto plus = [&](V p, V q, V r) { return srl_u16<3>(add_u16(add_u16(mullo_u16(p, five), q), r)); };
+
+            const V tl = kPlus ? Pack16Vec(plus(a.r, b.r, c.r), plus(a.g, b.g, c.g), plus(a.b, b.b, c.b)) : pa;
+            const V ab = Pack16Vec(avg(a.r, b.r), avg(a.g, b.g), avg(a.b, b.b));
+            const V ac = Pack16Vec(avg(a.r, c.r), avg(a.g, c.g), avg(a.b, c.b));
+            const V abcd = Pack16Vec(avg4(a.r, b.r, c.r, d.r), avg4(a.g, b.g, c.g, d.g), avg4(a.b, b.b, c.b, d.b));
+            store2_u16(dst0 + x * 2, tl, ab);
+            store2_u16(dst1 + x * 2, ac, abcd);
+        }
+        for (; x < width; x++) {
+            const Channels16 a = Unpack16(src0[x]);
+            const Channels16 b = Unpack16((x + 1 < width) ? src0[x + 1] : src0[x]);
+            const Channels16 c = Unpack16(src1[x]);
+            const Channels16 d = Unpack16((x + 1 < width) ? src1[x + 1] : src1[x]);
+            dst0[x * 2] = kPlus ? Pack16((5 * a.r + b.r + c.r) >> 3, (5 * a.g + b.g + c.g) >> 3, (5 * a.b + b.b + c.b) >> 3)
+                                : src0[x];
+            dst0[x * 2 + 1] = Pack16((a.r + b.r) >> 1, (a.g + b.g) >> 1, (a.b + b.b) >> 1);
+            dst1[x * 2] = Pack16((a.r + c.r) >> 1, (a.g + c.g) >> 1, (a.b + c.b) >> 1);
+            dst1[x * 2 + 1] = Pack16((a.r + b.r + c.r + d.r) >> 2, (a.g + b.g + c.g + d.g) >> 2,
+                                     (a.b + b.b + c.b + d.b) >> 2);
+        }
+    }
+}
+
+}  // namespace
+
+void Bilinear(uint8_t* srcPtr, uint32_t srcPitch, uint8_t* /* deltaPtr */, uint8_t* dstPtr, uint32_t dstPitch,
+              int width, int height) {
+    if (Enabled())
+        Bilinear16Vector<false>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+    else
+        Bilinear16Scalar<false>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+}
+
+void BilinearPlus(uint8_t* srcPtr, uint32_t srcPitch, uint8_t* /* deltaPtr */, uint8_t* dstPtr, uint32_t dstPitch,
+                  int width, int height) {
+    if (Enabled())
+        Bilinear16Vector<true>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+    else
+        Bilinear16Scalar<true>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+}
+
+void Bilinear32(uint8_t* srcPtr, uint32_t srcPitch, uint8_t* /* deltaPtr */, uint8_t* dstPtr, uint32_t dstPitch,
+                int width, int height) {
+    if (Enabled())
+        Bilinear32Vector<false>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+    else
+        Bilinear32Scalar<false>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+}
+
+void BilinearPlus32(uint8_t* srcPtr, uint32_t srcPitch, uint8_t* /* deltaPtr */, uint8_t* dstPtr, uint32_t dstPitch,
+                    int width, int height) {
+    if (Enabled())
+        Bilinear32Vector<true>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+    else
+        Bilinear32Scalar<true>(srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+}

@@ -1,4 +1,3 @@
-
 // these are all the viewer dialogs except for the ones with graphical areas
 // they can be instantiated multiple times
 
@@ -15,6 +14,7 @@
 #include "core/gba/gbaCpuArmDis.h"
 #include "wx/config/option-proxy.h"
 #include "wx/viewsupt.h"
+#include "wx/widgets/utils.h"
 #include "wx/wxvbam.h"
 
 // avoid exporting classes
@@ -486,6 +486,20 @@ public:
                 wxString s;
                 s.Printf(wxT("%04X"), _reg);
                 val->SetLabel(s);
+
+                // When auto-update is enabled, the next UpdateViewers
+                // tick (driven by systemDrawScreen — every emulated
+                // frame) calls Update() which re-reads the current
+                // value of the IO register and resets every checkbox
+                // to match. That happens before the user can click
+                // Apply, wiping their edit. Commit the change here so
+                // the bit toggle takes effect immediately and survives
+                // the next refresh. When auto-update is off, keep the
+                // legacy preview-then-Apply flow.
+                if (auto_update) {
+                    wxCommandEvent dummy;
+                    Apply(dummy);
+                }
                 return;
             }
 
@@ -570,9 +584,19 @@ dialogs::BaseDialog(NULL, "Logging") {
 
 void LogDialog::Update()
 {
-    wxString l = wxGetApp().log;
-    log->SetValue(l);
-    log->ShowPosition(l.size() > 2 ? l.size() - 2 : 0);
+    const wxString& l = wxGetApp().log;
+
+    // Buffer was cleared or truncated out from under us — resync from scratch.
+    if (shown_len_ > l.size()) {
+        log->Clear();
+        shown_len_ = 0;
+    }
+
+    if (shown_len_ < l.size()) {
+        log->AppendText(l.Mid(shown_len_));
+        shown_len_ = l.size();
+        log->ShowPosition(shown_len_ > 2 ? shown_len_ - 2 : 0);
+    }
 }
 
 void LogDialog::Save(wxCommandEvent& ev)
@@ -609,7 +633,8 @@ void LogDialog::Clear(wxCommandEvent& ev)
 {
     (void)ev; // unused params
     wxGetApp().log.clear();
-    Update();
+    log->Clear();
+    shown_len_ = 0;
 }
 
 BEGIN_EVENT_TABLE(LogDialog, wxDialog)
@@ -762,6 +787,9 @@ public:
         s.Printf(addrlen == 4 ? wxT("%04X") : wxT("%08X"), len);
         selreg_len->SetValue(s);
         selregion->SetWindowStyle(wxCAPTION | wxRESIZE_BORDER);
+        // A plain XRC dialog, neither a BaseDialog nor a Viewer, so the Android
+        // screen fitting has to be applied by hand before it is shown.
+        widgets::AdaptDialogToScreen(selregion);
 
         if (OPTION(kDispKeepOnTop))
             selregion->SetWindowStyle(selregion->GetWindowStyle() | wxSTAY_ON_TOP);
@@ -787,6 +815,7 @@ public:
         selreg_lenlab->Enable();
         selreg_len->SetValue(wxEmptyString);
         selregion->SetWindowStyle(wxCAPTION | wxRESIZE_BORDER);
+        widgets::AdaptDialogToScreen(selregion);
 
         if (OPTION(kDispKeepOnTop))
             selregion->SetWindowStyle(selregion->GetWindowStyle() | wxSTAY_ON_TOP);

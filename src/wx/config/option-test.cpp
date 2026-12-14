@@ -4,6 +4,7 @@
 
 #include <wx/log.h>
 
+#include "core/base/system.h"
 #include "wx/config/option-id.h"
 #include "wx/config/option-proxy.h"
 
@@ -28,7 +29,7 @@ TEST(OptionTest, Bool) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
@@ -61,7 +62,7 @@ TEST(OptionTest, Double) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
@@ -94,7 +95,7 @@ TEST(OptionTest, Int) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
@@ -125,9 +126,32 @@ TEST(OptionTest, Unsigned) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
+}
+
+TEST(OptionTest, ThrottleClampedToRealisticMax) {
+    const wxLogNull disable_logging;
+
+    EXPECT_EQ(kMaxThrottlePercent, 1000u);
+
+    for (config::OptionID id : {config::OptionID::kPrefThrottle,
+                                config::OptionID::kPrefSpeedupThrottle}) {
+        config::Option* option = config::Option::ByID(id);
+        ASSERT_TRUE(option);
+        ASSERT_TRUE(option->is_unsigned());
+
+        EXPECT_TRUE(option->SetUnsigned(0));
+        EXPECT_TRUE(option->SetUnsigned(kMaxThrottlePercent));
+        EXPECT_EQ(option->GetUnsigned(), kMaxThrottlePercent);
+
+        EXPECT_FALSE(option->SetUnsigned(kMaxThrottlePercent + 1));
+        EXPECT_EQ(option->GetUnsigned(), kMaxThrottlePercent);
+
+        EXPECT_FALSE(option->SetUnsigned(5000));
+        EXPECT_EQ(option->GetUnsigned(), kMaxThrottlePercent);
+    }
 }
 
 TEST(OptionTest, String) {
@@ -150,7 +174,7 @@ TEST(OptionTest, String) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
@@ -175,7 +199,7 @@ TEST(OptionTest, Filter) {
     EXPECT_DEATH(option->SetString("foo"), "is_string\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
@@ -200,7 +224,7 @@ TEST(OptionTest, Interframe) {
     EXPECT_DEATH(option->SetString("foo"), "is_string\\(\\)");
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
@@ -215,8 +239,8 @@ TEST(OptionTest, AudioApi) {
     EXPECT_EQ(option->type(), config::Option::Type::kAudioApi);
     EXPECT_TRUE(option->is_audio_api());
 
-    EXPECT_TRUE(option->SetAudioApi(config::AudioApi::kOpenAL));
-    EXPECT_EQ(option->GetAudioApi(), config::AudioApi::kOpenAL);
+    EXPECT_TRUE(option->SetAudioApi(config::AudioApi::kSDL));
+    EXPECT_EQ(option->GetAudioApi(), config::AudioApi::kSDL);
 
     EXPECT_DEATH(option->SetBool(true), "is_bool\\(\\)");
     EXPECT_DEATH(option->SetDouble(2.0), "is_double\\(\\)");
@@ -251,7 +275,7 @@ TEST(OptionTest, AudioRate) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetGbPalette({0, 1, 2, 3, 4, 5, 6, 7}), "is_gb_palette\\(\\)");
 }
 
@@ -306,7 +330,7 @@ TEST(Optiontest, GbPalette) {
     EXPECT_DEATH(option->SetFilter(config::Filter::kNone), "is_filter\\(\\)");
     EXPECT_DEATH(option->SetInterframe(config::Interframe::kNone), "is_interframe\\(\\)");
     EXPECT_DEATH(option->SetRenderMethod(config::RenderMethod::kSimple), "is_render_method\\(\\)");
-    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kOpenAL), "is_audio_api\\(\\)");
+    EXPECT_DEATH(option->SetAudioApi(config::AudioApi::kSDL), "is_audio_api\\(\\)");
     EXPECT_DEATH(option->SetAudioRate(config::AudioRate::k11kHz), "is_audio_rate\\(\\)");
 }
 

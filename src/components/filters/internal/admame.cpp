@@ -37,11 +37,23 @@
 
 #include <cstdint>
 
+#include "../simd128.h"
+
 #ifdef MMX
 extern "C" bool cpu_mmx;
 #endif
 
-static void internal_scale2x_16_def(uint16_t *dst, const uint16_t* src0, const uint16_t* src1, const uint16_t* src2, unsigned count) {
+namespace {
+
+using namespace vbam_simd;
+
+// ============================================================================
+// Scale2x row kernel, scalar: dst gets 2 * count pixels from the three source
+// rows (the row above, the row itself, the row below).
+// ============================================================================
+
+template <typename Pixel>
+void internal_scale2x_def(Pixel* dst, const Pixel* src0, const Pixel* src1, const Pixel* src2, unsigned count) {
   /* first pixel */
   dst[0] = src1[0];
   if (src1[1] == src0[0] && src2[0] != src0[0])
@@ -79,26 +91,61 @@ static void internal_scale2x_16_def(uint16_t *dst, const uint16_t* src0, const u
   dst[1] = src1[0];
 }
 
-static void internal_scale2x_32_def(uint32_t* dst,
-                                    const uint32_t* src0,
-                                    const uint32_t* src1,
-                                    const uint32_t* src2,
-                                    unsigned count)
-{
-  /* first pixel */
+// ============================================================================
+// Scale2x row kernel, vector (SSE2 / NEON): the central pixels a lane group at
+// a time, the first and last pixel as in the scalar kernel.
+// ============================================================================
+
+struct Lanes32 {
+  using Pixel = uint32_t;
+  static constexpr int kLanes = 4;
+  static V Eq(V a, V b) { return cmpeq_u32(a, b); }
+  static void Store2(Pixel* p, V a, V b) { store2_u32(p, a, b); }
+};
+
+struct Lanes16 {
+  using Pixel = uint16_t;
+  static constexpr int kLanes = 8;
+  static V Eq(V a, V b) { return cmpeq_u16(a, b); }
+  static void Store2(Pixel* p, V a, V b) { store2_u16(p, a, b); }
+};
+
+template <class L>
+void internal_scale2x_vec(typename L::Pixel* dst, const typename L::Pixel* src0, const typename L::Pixel* src1,
+                          const typename L::Pixel* src2, unsigned count) {
+  using Pixel = typename L::Pixel;
+
   dst[0] = src1[0];
   if (src1[1] == src0[0] && src2[0] != src0[0])
     dst[1] = src0[0];
   else
     dst[1] = src1[0];
-  ++src0;
-  ++src1;
-  ++src2;
+  ++src0; ++src1; ++src2;
   dst += 2;
-
-  /* central pixels */
   count -= 2;
-  while (count) {
+
+  // central pixels: the left and right neighbours are unaligned loads at +-1
+  while (count >= L::kLanes) {
+    const V cur = load(src1);
+    const V left = load(src1 - 1);
+    const V right = load(src1 + 1);
+    const V top = load(src0);
+    const V bot = load(src2);
+
+    const V condition = andnot(L::Eq(top, bot), not_(L::Eq(left, right)));  // top != bot && left != right
+    const V leftSel = and_(condition, L::Eq(left, top));
+    const V rightSel = and_(condition, L::Eq(right, top));
+    const V leftOut = vselect(leftSel, top, cur);
+    const V rightOut = vselect(rightSel, top, cur);
+
+    L::Store2(dst, leftOut, rightOut);
+
+    src0 += L::kLanes; src1 += L::kLanes; src2 += L::kLanes;
+    dst += 2 * L::kLanes;
+    count -= L::kLanes;
+  }
+
+  while (count > 0) {
     if (src0[0] != src2[0] && src1[-1] != src1[1]) {
       dst[0] = src1[-1] == src0[0] ? src0[0] : src1[0];
       dst[1] = src1[1] == src0[0] ? src0[0] : src1[0];
@@ -106,21 +153,57 @@ static void internal_scale2x_32_def(uint32_t* dst,
       dst[0] = src1[0];
       dst[1] = src1[0];
     }
-
-    ++src0;
-    ++src1;
-    ++src2;
+    ++src0; ++src1; ++src2;
     dst += 2;
     --count;
   }
 
-  /* last pixel */
   if (src1[-1] == src0[0] && src2[0] != src0[0])
     dst[0] = src0[0];
   else
     dst[0] = src1[0];
   dst[1] = src1[0];
+  (void)sizeof(Pixel);
 }
+
+// Whole frame through a row kernel: the first and last rows use themselves as
+// the missing neighbour row.
+template <typename Pixel, class RowKernel>
+void scale2x_frame(RowKernel row, uint8_t* srcPtr, uint32_t srcPitch, uint8_t* dstPtr, uint32_t dstPitch, int width,
+                   int height) {
+  const Pixel* src0 = reinterpret_cast<const Pixel*>(srcPtr);
+  const Pixel* src1 = reinterpret_cast<const Pixel*>(srcPtr + srcPitch);
+  const Pixel* src2 = reinterpret_cast<const Pixel*>(srcPtr + 2 * srcPitch);
+  Pixel* dst0 = reinterpret_cast<Pixel*>(dstPtr);
+  Pixel* dst1 = reinterpret_cast<Pixel*>(dstPtr + dstPitch);
+
+  if (height == 1) {
+    row(dst0, src0, src0, src0, width);
+    row(dst1, src0, src0, src0, width);
+    return;
+  }
+
+  row(dst0, src0, src0, src1, width);
+  row(dst1, src1, src0, src0, width);
+
+  int count = height - 2;
+  while (count) {
+    dst0 = reinterpret_cast<Pixel*>(reinterpret_cast<uint8_t*>(dst0) + 2 * dstPitch);
+    dst1 = reinterpret_cast<Pixel*>(reinterpret_cast<uint8_t*>(dst1) + 2 * dstPitch);
+    row(dst0, src0, src1, src2, width);
+    row(dst1, src2, src1, src0, width);
+    src0 = src1;
+    src1 = src2;
+    src2 = reinterpret_cast<const Pixel*>(reinterpret_cast<const uint8_t*>(src2) + srcPitch);
+    --count;
+  }
+  dst0 = reinterpret_cast<Pixel*>(reinterpret_cast<uint8_t*>(dst0) + 2 * dstPitch);
+  dst1 = reinterpret_cast<Pixel*>(reinterpret_cast<uint8_t*>(dst1) + 2 * dstPitch);
+  row(dst0, src0, src1, src1, width);
+  row(dst1, src1, src1, src0, width);
+}
+
+}  // namespace
 
 #ifdef MMX
 static void internal_scale2x_16_mmx_single(uint16_t* dst, const uint16_t* src0, const uint16_t* src1, const uint16_t* src2, unsigned count) {
@@ -886,6 +969,7 @@ label1:
 #endif
 }
 
+
 static void internal_scale2x_16_mmx(uint16_t* dst0, uint16_t* dst1, const uint16_t* src0, const uint16_t* src1, const uint16_t* src2, unsigned count) {
   //	assert( count >= 2*4 );
   internal_scale2x_16_mmx_single(dst0, src0, src1, src2, count);
@@ -902,14 +986,19 @@ static void internal_scale2x_32_mmx(uint32_t* dst0, uint32_t* dst1, const uint32
 void AdMame2x(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
               uint8_t *dstPtr, uint32_t dstPitch, int width, int height)
 {
-  uint16_t *dst0 = (uint16_t *)dstPtr;
-  uint16_t *dst1 = dst0 + (dstPitch >> 1);
-
-  uint16_t *src0 = (uint16_t *)srcPtr;
-  uint16_t *src1 = src0 + (srcPitch >> 1);
-  uint16_t *src2 = src1 + (srcPitch >> 1);
+  if (Enabled()) {
+    scale2x_frame<uint16_t>(internal_scale2x_vec<Lanes16>, srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+    return;
+  }
 #ifdef MMX
   if(cpu_mmx) {
+    uint16_t *dst0 = (uint16_t *)dstPtr;
+    uint16_t *dst1 = dst0 + (dstPitch >> 1);
+
+    uint16_t *src0 = (uint16_t *)srcPtr;
+    uint16_t *src1 = src0 + (srcPitch >> 1);
+    uint16_t *src2 = src1 + (srcPitch >> 1);
+
     internal_scale2x_16_mmx(dst0, dst1, src0, src0, src1, width);
 
     int count = height;
@@ -927,44 +1016,28 @@ void AdMame2x(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
     dst0 += dstPitch;
     dst1 += dstPitch;
     internal_scale2x_16_mmx(dst0, dst1, src0, src1, src1, width);
-  } else {
-#endif
-    internal_scale2x_16_def(dst0, src0, src0, src1, width);
-    internal_scale2x_16_def(dst1, src1, src0, src0, width);
-
-    int count = height;
-
-    count -= 2;
-    while(count) {
-      dst0 += dstPitch;
-      dst1 += dstPitch;
-      internal_scale2x_16_def(dst0, src0, src1, src2, width);
-      internal_scale2x_16_def(dst1, src2, src1, src0, width);
-      src0 = src1;
-      src1 = src2;
-      src2 += srcPitch >> 1;
-      --count;
-    }
-    dst0 += dstPitch;
-    dst1 += dstPitch;
-    internal_scale2x_16_def(dst0, src0, src1, src1, width);
-    internal_scale2x_16_def(dst1, src1, src1, src0, width);
-#ifdef MMX
+    return;
   }
 #endif
+  scale2x_frame<uint16_t>(internal_scale2x_def<uint16_t>, srcPtr, srcPitch, dstPtr, dstPitch, width, height);
 }
 
 void AdMame2x32(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
                 uint8_t *dstPtr, uint32_t dstPitch, int width, int height)
 {
-  uint32_t *dst0 = (uint32_t *)dstPtr;
-  uint32_t *dst1 = dst0 + (dstPitch >> 2);
-
-  uint32_t *src0 = (uint32_t *)srcPtr;
-  uint32_t *src1 = src0 + (srcPitch >> 2);
-  uint32_t *src2 = src1 + (srcPitch >> 2);
+  if (Enabled()) {
+    scale2x_frame<uint32_t>(internal_scale2x_vec<Lanes32>, srcPtr, srcPitch, dstPtr, dstPitch, width, height);
+    return;
+  }
 #ifdef MMX
   if(cpu_mmx) {
+    uint32_t *dst0 = (uint32_t *)dstPtr;
+    uint32_t *dst1 = dst0 + (dstPitch >> 2);
+
+    uint32_t *src0 = (uint32_t *)srcPtr;
+    uint32_t *src1 = src0 + (srcPitch >> 2);
+    uint32_t *src2 = src1 + (srcPitch >> 2);
+
     internal_scale2x_32_mmx(dst0, dst1, src0, src0, src1, width);
 
     int count = height;
@@ -982,29 +1055,8 @@ void AdMame2x32(uint8_t *srcPtr, uint32_t srcPitch, uint8_t * /* deltaPtr */,
     dst0 += dstPitch >> 1;
     dst1 += dstPitch >> 1;
     internal_scale2x_32_mmx(dst0, dst1, src0, src1, src1, width);
-  } else {
-#endif
-    internal_scale2x_32_def(dst0, src0, src0, src1, width);
-    internal_scale2x_32_def(dst1, src1, src0, src0, width);
-
-    int count = height;
-
-    count -= 2;
-    while(count) {
-      dst0 += dstPitch >> 1;
-      dst1 += dstPitch >> 1;
-      internal_scale2x_32_def(dst0, src0, src1, src2, width);
-      internal_scale2x_32_def(dst1, src2, src1, src0, width);
-      src0 = src1;
-      src1 = src2;
-      src2 += srcPitch >> 2;
-      --count;
-    }
-    dst0 += dstPitch >> 1;
-    dst1 += dstPitch >> 1;
-    internal_scale2x_32_def(dst0, src0, src1, src1, width);
-    internal_scale2x_32_def(dst1, src1, src1, src0, width);
-#ifdef MMX
+    return;
   }
 #endif
+  scale2x_frame<uint32_t>(internal_scale2x_def<uint32_t>, srcPtr, srcPitch, dstPtr, dstPitch, width, height);
 }

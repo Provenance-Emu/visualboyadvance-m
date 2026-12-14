@@ -1,10 +1,23 @@
-#include <wx/string.h>
 #if !defined(VBAM_ENABLE_FAUDIO)
 #error "This file should only be compiled if FAudio is enabled"
 #endif
 
-#include "wx/audio/internal/faudio.h"
+#ifdef WINXP
+#include <windows.h>
+#include <versionhelpers.h>
+#ifdef ENABLE_SDL3
+#include <SDL3/SDL.h>
+#else
+#include <SDL.h>
+#endif
+#endif
 
+#include <wx/string.h>
+
+#include "wx/audio/internal/faudio.h"
+#include "wx/audio/internal/stall-detector.h"
+
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <vector>
@@ -137,10 +150,12 @@ private:
     uint32_t freq_;
     const uint32_t buffer_count_;
     std::vector<uint8_t> buffers_;
+    std::vector<uint8_t> silence_;  // a buffer of it, for topping a drained queue up
+    StallDetector stall_;
     int currentBuffer;
     int sound_buffer_len_;
 
-    volatile bool device_changed;
+    std::atomic<bool> device_changed;
 
     FAudio* faud;
     FAudioMasteringVoice* mVoice;  // listener
@@ -196,6 +211,13 @@ void FAudio_Output::close() {
 bool FAudio_Output::init(long sampleRate) {
     if (failed || initialized)
         return false;
+
+#ifdef WINXP
+    // On Windows XP, use the winmm audio driver for SDL instead of the default wasapi driver.
+    if (!IsWindowsVistaOrGreater()) {
+        SDL_SetHint("SDL_AUDIODRIVER", "winmm");
+    }
+#endif
 
     uint32_t hr;
     // Initialize FAudio
@@ -255,89 +277,59 @@ bool FAudio_Output::init(long sampleRate) {
         // set up stereo upmixing
         FAudioDeviceDetails dd{};
         VBAM_CHECK(FAudio_GetDeviceDetails(faud, 0, &dd) == 0);
-        std::vector<float> matrix(sizeof(float) * 2 * dd.OutputFormat.Format.nChannels);
+        std::vector<float> matrix(2 * dd.OutputFormat.Format.nChannels);
 
         bool matrixAvailable = true;
 
         switch (dd.OutputFormat.Format.nChannels) {
-            case 4:  // 4.0
-                     // Speaker \ Left Source           Right Source
-                /*Front L*/ matrix[0] = 1.0000f;
-                matrix[1] = 0.0000f;
-                /*Front R*/ matrix[2] = 0.0000f;
-                matrix[3] = 1.0000f;
-                /*Back  L*/ matrix[4] = 1.0000f;
-                matrix[5] = 0.0000f;
-                /*Back  R*/ matrix[6] = 0.0000f;
-                matrix[7] = 1.0000f;
+            case 4:  // 4.0 (Quad) - Normalize by sqrt(2)
+                     // Speaker \\ Left Source           Right Source
+                /*Front L*/ matrix[0] = 0.7071f; matrix[1] = 0.0000f;
+                /*Front R*/ matrix[2] = 0.0000f; matrix[3] = 0.7071f;
+                /*Back  L*/ matrix[4] = 0.7071f; matrix[5] = 0.0000f;
+                /*Back  R*/ matrix[6] = 0.0000f; matrix[7] = 0.7071f;
                 break;
 
-            case 5:  // 5.0
-                     // Speaker \ Left Source           Right Source
-                /*Front L*/ matrix[0] = 1.0000f;
-                matrix[1] = 0.0000f;
-                /*Front R*/ matrix[2] = 0.0000f;
-                matrix[3] = 1.0000f;
-                /*Front C*/ matrix[4] = 0.7071f;
-                matrix[5] = 0.7071f;
-                /*Side  L*/ matrix[6] = 1.0000f;
-                matrix[7] = 0.0000f;
-                /*Side  R*/ matrix[8] = 0.0000f;
-                matrix[9] = 1.0000f;
+            case 5:  // 5.0 - Normalize by sqrt(2.5)
+                     // Speaker \\ Left Source           Right Source
+                /*Front L*/ matrix[0] = 0.6325f; matrix[1] = 0.0000f;
+                /*Front R*/ matrix[2] = 0.0000f; matrix[3] = 0.6325f;
+                /*Front C*/ matrix[4] = 0.4472f; matrix[5] = 0.4472f;
+                /*Side  L*/ matrix[6] = 0.6325f; matrix[7] = 0.0000f;
+                /*Side  R*/ matrix[8] = 0.0000f; matrix[9] = 0.6325f;
                 break;
 
-            case 6:  // 5.1
-                     // Speaker \ Left Source           Right Source
-                /*Front L*/ matrix[0] = 1.0000f;
-                matrix[1] = 0.0000f;
-                /*Front R*/ matrix[2] = 0.0000f;
-                matrix[3] = 1.0000f;
-                /*Front C*/ matrix[4] = 0.7071f;
-                matrix[5] = 0.7071f;
-                /*LFE    */ matrix[6] = 0.0000f;
-                matrix[7] = 0.0000f;
-                /*Side  L*/ matrix[8] = 1.0000f;
-                matrix[9] = 0.0000f;
-                /*Side  R*/ matrix[10] = 0.0000f;
-                matrix[11] = 1.0000f;
+            case 6:  // 5.1 - Normalize by sqrt(3.0)
+                     // Speaker \\ Left Source           Right Source
+                /*Front L*/ matrix[0] = 0.5774f; matrix[1] = 0.0000f;
+                /*Front R*/ matrix[2] = 0.0000f; matrix[3] = 0.5774f;
+                /*Front C*/ matrix[4] = 0.4082f; matrix[5] = 0.4082f;
+                /*LFE    */ matrix[6] = 0.0000f; matrix[7] = 0.0000f;
+                /*Side  L*/ matrix[8] = 0.5774f; matrix[9] = 0.0000f;
+                /*Side  R*/ matrix[10] = 0.0000f; matrix[11] = 0.5774f;
                 break;
 
-            case 7:  // 6.1
-                     // Speaker \ Left Source           Right Source
-                /*Front L*/ matrix[0] = 1.0000f;
-                matrix[1] = 0.0000f;
-                /*Front R*/ matrix[2] = 0.0000f;
-                matrix[3] = 1.0000f;
-                /*Front C*/ matrix[4] = 0.7071f;
-                matrix[5] = 0.7071f;
-                /*LFE    */ matrix[6] = 0.0000f;
-                matrix[7] = 0.0000f;
-                /*Side  L*/ matrix[8] = 1.0000f;
-                matrix[9] = 0.0000f;
-                /*Side  R*/ matrix[10] = 0.0000f;
-                matrix[11] = 1.0000f;
-                /*Back  C*/ matrix[12] = 0.7071f;
-                matrix[13] = 0.7071f;
+            case 7:  // 6.1 - Normalize by sqrt(3.5)
+                     // Speaker \\ Left Source           Right Source
+                /*Front L*/ matrix[0] = 0.5345f; matrix[1] = 0.0000f;
+                /*Front R*/ matrix[2] = 0.0000f; matrix[3] = 0.5345f;
+                /*Front C*/ matrix[4] = 0.3780f; matrix[5] = 0.3780f;
+                /*LFE    */ matrix[6] = 0.0000f; matrix[7] = 0.0000f;
+                /*Side  L*/ matrix[8] = 0.5345f; matrix[9] = 0.0000f;
+                /*Side  R*/ matrix[10] = 0.0000f; matrix[11] = 0.5345f;
+                /*Back  C*/ matrix[12] = 0.3780f; matrix[13] = 0.3780f;
                 break;
 
-            case 8:  // 7.1
-                     // Speaker \ Left Source           Right Source
-                /*Front L*/ matrix[0] = 1.0000f;
-                matrix[1] = 0.0000f;
-                /*Front R*/ matrix[2] = 0.0000f;
-                matrix[3] = 1.0000f;
-                /*Front C*/ matrix[4] = 0.7071f;
-                matrix[5] = 0.7071f;
-                /*LFE    */ matrix[6] = 0.0000f;
-                matrix[7] = 0.0000f;
-                /*Back  L*/ matrix[8] = 1.0000f;
-                matrix[9] = 0.0000f;
-                /*Back  R*/ matrix[10] = 0.0000f;
-                matrix[11] = 1.0000f;
-                /*Side  L*/ matrix[12] = 1.0000f;
-                matrix[13] = 0.0000f;
-                /*Side  R*/ matrix[14] = 0.0000f;
-                matrix[15] = 1.0000f;
+            case 8:  // 7.1 - Normalize by sqrt(4.0)
+                     // Speaker \\ Left Source           Right Source
+                /*Front L*/ matrix[0] = 0.5000f; matrix[1] = 0.0000f;
+                /*Front R*/ matrix[2] = 0.0000f; matrix[3] = 0.5000f;
+                /*Front C*/ matrix[4] = 0.3536f; matrix[5] = 0.3536f;
+                /*LFE    */ matrix[6] = 0.0000f; matrix[7] = 0.0000f;
+                /*Back  L*/ matrix[8] = 0.5000f; matrix[9] = 0.0000f;
+                /*Back  R*/ matrix[10] = 0.0000f; matrix[11] = 0.5000f;
+                /*Side  L*/ matrix[12] = 0.5000f; matrix[13] = 0.0000f;
+                /*Side  R*/ matrix[14] = 0.0000f; matrix[15] = 0.5000f;
                 break;
 
             default:
@@ -365,6 +357,7 @@ void FAudio_Output::write(uint16_t* finalWave, int) {
     uint32_t flags = 0;
     if (!initialized || failed)
         return;
+    const bool stalled = stall_.Stalled();
 
     while (true) {
         if (device_changed) {
@@ -383,6 +376,26 @@ void FAudio_Output::write(uint16_t* finalWave, int) {
                 if (systemVerbose & VERBOSE_SOUNDOUTPUT) {
                     static unsigned int i = 0;
                     log("FAudio: Buffers were not refilled fast enough (i=%i)\n", i++);
+                }
+
+                // The queue paces the emulator. When the emulator has not run for a while and the
+                // queue played on -- a live window resize, the fullscreen animation, anything that
+                // holds the event loop -- it is empty when the emulator comes back, and refilling it
+                // from the game runs the game at full speed until it is full again: a burst of
+                // fast-forward. The gap is in the sound already, so fill it with silence instead,
+                // all but the buffer this frame submits. Nothing is queued now, so the silence may
+                // be reallocated.
+                // Only after a stall, though (StallDetector): a frame or two that ran late is
+                // made up by catching up, as it always was.
+                if (stalled && !coreOptions.speedup && coreOptions.throttle && !gba_joybus_active) {
+                    silence_.assign(sound_buffer_len_, 0);
+                    for (uint32_t i = 0; i + 1 < buffer_count_; i++) {
+                        FAudioBuffer quiet = buf;
+                        quiet.AudioBytes = sound_buffer_len_;
+                        quiet.pAudioData = silence_.data();
+                        [[maybe_unused]] uint32_t hr = FAudioSourceVoice_SubmitSourceBuffer(sVoice, &quiet, NULL);
+                        VBAM_CHECK(hr == 0);
+                    }
                 }
             }
 
@@ -428,7 +441,7 @@ void FAudio_Output::resume() {
         return;
 
     if (!playing) {
-        [[maybe_unused]] int32_t hr = FAudioSourceVoice_Start(sVoice, 0, FAUDIO_COMMIT_NOW);
+        [[maybe_unused]] uint32_t hr = FAudioSourceVoice_Start(sVoice, 0, FAUDIO_COMMIT_NOW);
         VBAM_CHECK(hr == 0);
         playing = true;
     }
@@ -443,8 +456,10 @@ void FAudio_Output::reset() {
         VBAM_CHECK(hr == 0);
     }
 
-    FAudioSourceVoice_FlushSourceBuffers(sVoice);
-    FAudioSourceVoice_Start(sVoice, 0, FAUDIO_COMMIT_NOW);
+    [[maybe_unused]] uint32_t hr = FAudioSourceVoice_FlushSourceBuffers(sVoice);
+    VBAM_CHECK(hr == 0);
+    hr = FAudioSourceVoice_Start(sVoice, 0, FAUDIO_COMMIT_NOW);
+    VBAM_CHECK(hr == 0);
     playing = true;
 }
 
@@ -480,6 +495,7 @@ std::vector<AudioDevice> GetFAudioDevices() {
     hr = FAudio_GetDeviceCount(fa, &dev_count);
     if (hr != 0) {
         wxLogError(_("FAudio: Enumerating devices failed!"));
+        FAudio_Release(fa);
         return {};
     }
 

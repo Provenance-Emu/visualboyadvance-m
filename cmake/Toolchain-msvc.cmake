@@ -1,5 +1,22 @@
-# Set the runtime library properly.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:DEBUG>:Debug>" CACHE INTERNAL "")
+# Link the C++ and VS runtimes the way the packages this build links were
+# built: statically (/MT, /MTd) against a static-CRT vcpkg triplet, dynamically
+# (/MD, /MDd) against a dynamic one.
+#
+# Both halves of a mismatch here link without a word and then misbehave, because
+# each C runtime has its own heap, FILE table and errno: an x64-windows build
+# with /MT forced hands libpng a FILE* from a CRT libpng16.dll does not share.
+# VBAM_VCPKG_CRT_LINKAGE is read out of the triplet file by
+# Set-Toolchain-vcpkg.cmake, vcpkg.cmake itself settling nothing about the
+# runtime library. A build with no vcpkg triplet has nothing to follow and keeps
+# the static runtime this has always defaulted to.
+#
+# FORCE because CMake's own default is the dynamic runtime, and the cache entry
+# it writes would win on the next configure.
+if(VBAM_VCPKG_CRT_LINKAGE STREQUAL "dynamic")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:DEBUG>:Debug>DLL" CACHE STRING "" FORCE)
+else()
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:DEBUG>:Debug>"    CACHE STRING "" FORCE)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     # MSVC-specific flags (not supported by clang-cl).
@@ -32,6 +49,11 @@ add_compile_options(
     /EHsc
 )
 
+# Treat warnings as errors in CI
+if(ENABLE_WERROR)
+    add_compile_options(/WX)
+endif()
+
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")
     add_compile_definitions(_DEBUG)
     add_compile_options(/Ob0 /Od /RTC1)
@@ -42,7 +64,7 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug")
         set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "ProgramDatabase" CACHE STRING "" FORCE)
     endif()
 else()
-    add_compile_options(/MT /Oi /Gy)
+    add_compile_options(/Oi /Gy)
     add_link_options(/OPT:REF /OPT:ICF)
     set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "ProgramDatabase" CACHE STRING "" FORCE)
 
@@ -53,6 +75,16 @@ else()
     else()
         add_compile_options(/O2)
     endif()
+endif()
+
+# ccache does not cache /Zi ("Compiler option -Zi is unsupported"), where every
+# compile of a target writes into one PDB, so with it the debug information goes
+# into the objects (/Z7) and the linker still writes the PDB from them. Edit and
+# Continue needs /ZI, which it does not cache either, so a Debug build with MSVC
+# keeps that.
+if(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT STREQUAL "ProgramDatabase"
+   AND (CMAKE_C_COMPILER_LAUNCHER MATCHES "ccache" OR CMAKE_CXX_COMPILER_LAUNCHER MATCHES "ccache"))
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
 endif()
 
 if(CMAKE_VERSION VERSION_LESS "3.25")
@@ -70,6 +102,18 @@ endif()
 
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/std:c++17>)
 
+# UPSTREAM_RELEASE optimizations: Core2 architecture with SSE3
+if(UPSTREAM_RELEASE)
+    if(X86_64)
+        # For 64-bit: tune for Intel processors (Core2 baseline)
+        # Note: SSE2 is already baseline for x64, compiler may use SSE3/SSSE3 opportunistically
+        add_compile_options(/favor:INTEL64)
+    elseif(X86_32)
+        # For 32-bit: use baseline x86 with MMX only (no SSE)
+        # Note: MMX is part of baseline x86 in MSVC, no /arch flag needed
+    endif()
+endif()
+
 set(CMAKE_RC_FLAGS "-c65001 /DWIN32" CACHE STRING "" FORCE)
 
 # We need to explicitly set all of these to override the CMake defaults.
@@ -83,3 +127,6 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "" CACHE STRING "" FORCE)
 set(CMAKE_C_FLAGS_RELWITHDEBINFO "" CACHE STRING "" FORCE)
 set(CMAKE_CXX_FLAGS_MINSIZEREL "" CACHE STRING "" FORCE)
 set(CMAKE_C_FLAGS_MINSIZEREL "" CACHE STRING "" FORCE)
+
+# Suppress duplicate symbol linker warnings
+set(CMAKE_STATIC_LINKER_FLAGS "${CMAKE_STATIC_LINKER_FLAGS} /IGNORE:4006")

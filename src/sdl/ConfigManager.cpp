@@ -30,9 +30,14 @@
     #define S_ISDIR(mode)  (((mode) & _S_IFMT) == _S_IFDIR)
 #endif
 
+#else
+
+#include <unistd.h>
+
 #endif // _WIN32
 
-#ifndef __GNUC__
+// DJGPP's libc has getopt() but no getopt_long(); use the bundled GNU copy.
+#if !defined(__GNUC__) || defined(__DJGPP__)
 
 #define HAVE_DECL_GETOPT 0
 #define __STDC__ 1
@@ -87,7 +92,6 @@ enum named_opts
 	OPT_DOTCODE_FILE_NAME_SAVE,
 	OPT_GB_BORDER_AUTOMATIC,
 	OPT_GB_BORDER_ON,
-	OPT_GB_COLOR_OPTION,
 	OPT_GB_EMULATOR_TYPE,
 	OPT_GB_FRAME_SKIP,
 	OPT_GB_PALETTE_OPTION,
@@ -133,6 +137,7 @@ int disableStatusMessages = 0;
 int filter = kStretch2x;
 int frameSkip = 1;
 int fullScreen;
+int useNullSoundDriver = 0;
 int ifbType = kIFBNone;
 int openGL;
 int optFlashSize;
@@ -176,7 +181,6 @@ struct option argOptions[] = {
 	{ "cheat", required_argument, 0, OPT_CHEAT },
 	{ "cheats-enabled", no_argument, &coreOptions.cheatsEnabled, 1 },
 	{ "color-depth", required_argument, 0, 'z'},
-	{ "color-option", no_argument, 0, OPT_GB_COLOR_OPTION },
 	{ "config", required_argument, 0, 'c' },
 	{ "cpu-disable-sfx", no_argument, &coreOptions.cpuDisableSfx, 1 },
 	{ "cpu-save-type", required_argument, 0, OPT_CPU_SAVE_TYPE },
@@ -193,7 +197,6 @@ struct option argOptions[] = {
 	{ "full-screen", no_argument, &fullScreen, 1 },
 	{ "gb-border-automatic", no_argument, 0, OPT_GB_BORDER_AUTOMATIC },
 	{ "gb-border-on", no_argument, 0, OPT_GB_BORDER_ON },
-	{ "gb-color-option", no_argument, 0, OPT_GB_COLOR_OPTION },
 	{ "gb-emulator-type", required_argument, 0, OPT_GB_EMULATOR_TYPE },
 	{ "gb-frame-skip", required_argument, 0, OPT_GB_FRAME_SKIP },
 	{ "gb-palette-option", required_argument, 0, OPT_GB_PALETTE_OPTION },
@@ -210,6 +213,7 @@ struct option argOptions[] = {
 	{ "no-pause-when-inactive", no_argument, &pauseWhenInactive, 0 },
 	{ "no-rtc", no_argument, &coreOptions.rtcEnabled, 0 },
 	{ "no-show-speed", no_argument, &showSpeed, 0 },
+	{ "null-sound", no_argument, &useNullSoundDriver, 1 },
 	{ "opengl", required_argument, 0, 'O' },
 	{ "opengl-bilinear", no_argument, &openGL, 2 },
 	{ "opengl-nearest", no_argument, &openGL, 1 },
@@ -283,7 +287,7 @@ void OpenPreferences(const char *name)
 void ValidateConfig()
 {
 	if (gbEmulatorType > 5)
-		gbEmulatorType = 1;
+		gbEmulatorType = 0;
 	if (gbPaletteOption > 2)
 		gbPaletteOption = 0;
 	if (frameSkip < 0 || frameSkip > 9)
@@ -327,7 +331,6 @@ void LoadConfig()
 	fullScreen = ReadPrefHex("fullScreen");
 	gbBorderAutomatic = ReadPref("borderAutomatic", 1);
 	gbBorderOn = ReadPrefHex("borderOn");
-	gbColorOption = ReadPref("colorOption", 0);
 	gbEmulatorType = ReadPref("emulatorType", 0);
 	gbFrameSkip = ReadPref("gbFrameSkip", 0);
 	gbPaletteOption = ReadPref("gbPaletteOption", 0);
@@ -353,8 +356,13 @@ void LoadConfig()
 	coreOptions.skipSaveGameCheats = ReadPref("skipSaveGameCheats", 0);
 	soundFiltering = (float)ReadPref("gbaSoundFiltering", 50) / 100.0f;
 	g_gbaSoundInterpolation = ReadPref("gbaSoundInterpolation", 1);
+	useNullSoundDriver = ReadPref("nullSound", 0);
 	coreOptions.throttle = ReadPref("throttle", 100);
+	if (coreOptions.throttle > kMaxThrottlePercent)
+		coreOptions.throttle = kMaxThrottlePercent;
 	coreOptions.speedup_throttle = ReadPref("speedupThrottle", 100);
+	if (coreOptions.speedup_throttle > kMaxThrottlePercent)
+		coreOptions.speedup_throttle = kMaxThrottlePercent;
 	coreOptions.speedup_frame_skip = ReadPref("speedupFrameSkip", 9);
 	coreOptions.speedup_throttle_frame_skip = ReadPref("speedupThrottleFrameSkip", 0);
 	coreOptions.speedup_mute = ReadPref("speedupMute", 1);
@@ -481,7 +489,7 @@ const char* FindConfigFile(const char *name)
 	char *home = getenv("USERPROFILE");
 #endif
 	if (home != NULL) {
-		snprintf(path, "%s%c%s", home, kFileSep, name);
+		snprintf(path, sizeof(path), "%s%c%s", home, kFileSep, name);
 		if (FileExists(path))
 		{
 			return path;
@@ -569,6 +577,11 @@ void LoadConfigFile()
 	{
 		const char* configFile = FindConfigFile("vbam.ini");
 		OpenPreferences(configFile);
+		// Without a config file, every preference read would otherwise
+		// repeat the search above (five stat() calls each). An empty
+		// dictionary answers them with their defaults instead.
+		if (preferences == NULL)
+			preferences = dictionary_new(0);
 	}
 }
 
@@ -733,6 +746,8 @@ int ReadOpts(int argc, char ** argv)
 				log("File not found %s\n", optarg);
 				break;
 			}
+			if (preferences)
+				iniparser_freedict(preferences);
 			preferences = NULL;
 			OpenPreferences(optarg);
 			fclose(f);
@@ -822,8 +837,12 @@ int ReadOpts(int argc, char ** argv)
 			}
 			break;
 		case 'T':
-			if (optarg)
-				coreOptions.throttle = atoi(optarg);
+			if (optarg) {
+				int v = atoi(optarg);
+				if (v < 0) v = 0;
+				if (v > static_cast<int>(kMaxThrottlePercent)) v = kMaxThrottlePercent;
+				coreOptions.throttle = v;
+			}
 			break;
 		case 'I':
 			if (optarg) {
@@ -938,7 +957,9 @@ int ReadOpts(int argc, char ** argv)
 		case OPT_SOUND_FILTERING:
 			// --sound-filtering
 			if (optarg) {
-				soundFiltering = (float)(atoi(optarg));
+				// A percentage, as the gbaSoundFiltering preference is:
+				// soundFiltering itself runs 0.0 to 1.0.
+				soundFiltering = (float)(atoi(optarg)) / 100.0f;
 			}
 			break;
 
@@ -966,12 +987,6 @@ int ReadOpts(int argc, char ** argv)
 			// --border-on
 			// --gb-border-on
 			gbBorderOn = true;
-			break;
-
-		case OPT_GB_COLOR_OPTION:
-			// --color-option
-			// --gb-color-option
-			gbColorOption = true;
 			break;
 
 		case OPT_GB_EMULATOR_TYPE:

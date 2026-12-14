@@ -50,6 +50,11 @@ struct EmulatedSystem {
     int emuCount;
 };
 
+// Upper bound on the emulator throttle, expressed as a percentage of normal
+// speed. Values above this are rejected by the UI and SDL front-end. 0 is a
+// special value meaning "unlimited".
+constexpr uint32_t kMaxThrottlePercent = 1000;
+
 // The `coreOptions` object must be instantiated by the embedder.
 extern struct CoreOptions {
     bool cpuIsMultiBoot = false;
@@ -60,17 +65,17 @@ extern struct CoreOptions {
     bool speedup = false;
     bool speedup_throttle_frame_skip = false;
     bool speedup_mute = true;
-    int cheatsEnabled = 1;
+    int32_t cheatsEnabled = 1;
     int cpuDisableSfx = 0;
-    int cpuSaveType = 0;
+    int32_t cpuSaveType = 0;
     int layerSettings = 0xff00;
     int layerEnable = 0xff00;
-    int rtcEnabled = 0;
+    int32_t rtcEnabled = 0;
     int saveType = 0;
-    int skipSaveGameBattery = 1;
-    int skipSaveGameCheats = 0;
+    int32_t skipSaveGameBattery = 1;
+    int32_t skipSaveGameCheats = 0;
     int useBios = 0;
-    int gbPrinterEnabled = 0;
+    int32_t gbPrinterEnabled = 0;
     uint32_t speedup_throttle = 100;
     uint32_t speedup_frame_skip = 9;
     uint32_t throttle = 100;

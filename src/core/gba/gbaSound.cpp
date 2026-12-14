@@ -5,7 +5,9 @@
 
 #include "core/apu/Gb_Apu.h"
 #include "core/apu/Multi_Buffer.h"
+#include "core/base/check.h"
 #include "core/base/file_util.h"
+#include "core/base/null_sound_driver.h"
 #include "core/base/port.h"
 #include "core/base/sound_driver.h"
 #include "core/gba/gba.h"
@@ -40,7 +42,7 @@ extern bool stopState; // TODO: silence sound when true
 
 int const SOUND_CLOCK_TICKS_ = 280896; // ~1074 samples per frame
 
-static uint16_t soundFinalWave[1600];
+static uint16_t soundFinalWave[2048];
 long soundSampleRate = 44100;
 bool g_gbaSoundInterpolation = true;
 bool soundPaused = true;
@@ -84,6 +86,30 @@ public:
     int writeIndex;
     uint8_t fifo[32];
     int dac;
+
+    // FIFO model:
+    //   - 7-word ring buffer (the main FIFO storage).
+    //   - 1-word (4-byte / 4-sample) playing buffer fed one word at
+    //     a time from the ring.
+    //   - At each timer overflow:
+    //       (1) Sample whether main_words <= 3 (a DMA refill request).
+    //           One DMA per overflow.
+    //       (2) If the playing buffer is empty and the ring has data,
+    //           move one word from ring to playing.
+    //       (3) Output one sample from the playing buffer.
+    //       (4) Run the requested refill. It lands after (2) and (3).
+    //   - If both ring and playing are empty, the last sample is held.
+    //   - CPU writes advance the write pointer by one word regardless
+    //     of write size (8/16/32-bit). Sub-word writes leave stale ring
+    //     data in the unwritten byte lanes.
+    //   - Ring overflow resets the ring to empty.
+    //
+    // main_words (0..7) tracks ring word count; playing_samples (0..4)
+    // tracks the playing buffer. The byte-level `count` is preserved
+    // for save-state compatibility. Invariant:
+    //   count == main_words*4 + playing_samples.
+    int main_words;
+    int playing_samples;
 
 private:
     int timer;
@@ -176,29 +202,58 @@ void Gba_Pcm::update(int dac)
 
 void Gba_Pcm_Fifo::timer_overflowed(int which_timer)
 {
-    if (which_timer == timer && enabled) {
-        /* Mother 3 fix, refined to not break Metroid Fusion */
-        if (count == 16 || count == 0) {
-            // Need to fill FIFO
-            int saved_count = count;
-            CPUCheckDMA(3, which ? 4 : 2);
-            if (saved_count == 0 && count == 16)
-                CPUCheckDMA(3, which ? 4 : 2);
-            if (count == 0) {
-                // Not filled by DMA, so fill with 16 bytes of silence
-                const int io_reg = which ? FIFOB_L : FIFOA_L;
-                for (int n = 8; n--;) {
-                    soundEvent16(io_reg, (uint16_t)0);
-                    soundEvent16(io_reg + 2, (uint16_t)0);
-                }
+    if (which_timer != timer) return;
+
+    // FIFO drain + DMA refill is gated by master sound enable
+    // (NR52/SOUNDCNT_X bit 7), not by the per-channel chA/chB
+    // enable bits in SOUNDCNT_H. The chA/chB bits gate the mixer
+    // output below — they fold the FIFO latch into the stereo
+    // output — but the DMA-refill plumbing keeps running as long
+    // as master is on.
+    if (!(g_ioMem[NR52] & 0x80)) return;
+
+    // Step 1: sample the request condition: the main ring has >= 4 empty
+    // words. Hardware fires at most one DMA per overflow. The request only
+    // makes the DMA pending; its transfer runs after DMA activation, so the
+    // refill can't reach the ring before steps 2 and 3 of this overflow.
+    const bool request = main_words <= 3;
+    const bool empty = main_words == 0 && playing_samples == 0;
+
+    // Step 2: refill playing buffer from ring if playing is empty.
+    if (playing_samples == 0 && main_words > 0) {
+        playing_samples = 4;
+        main_words--;
+    }
+
+    // Step 3: consume one sample from playing buffer. Only feed the
+    // mixer when the per-channel SOUNDCNT_H enable bit is set —
+    // that's what those bits actually mean on hardware.
+    if (playing_samples > 0) {
+        count--;
+        // Mask on the way in as well as on the way out: readIndex is restored
+        // verbatim from a save state, so the first read after a load would
+        // otherwise use it unmasked.
+        dac = fifo[readIndex & 31];
+        readIndex = (readIndex + 1) & 31;
+        playing_samples--;
+        if (enabled) {
+            pcm.update(dac);
+        }
+    }
+
+    // Step 4: run the requested refill.
+    if (request) {
+        CPUCheckDMA(3, which ? 4 : 2);
+        // Fallback: if no DMA is configured to service this FIFO and
+        // both ring and playing were empty, write 16 bytes of silence
+        // so `count` stays consistent with the visible FIFO state.
+        if (empty && main_words == 0) {
+            const int io_reg = which ? FIFOB_L : FIFOA_L;
+            for (int n = 8; n--;) {
+                soundEvent16(io_reg, (uint16_t)0);
+                soundEvent16(io_reg + 2, (uint16_t)0);
             }
         }
-
-        // Read next sample from FIFO
-        count--;
-        dac = fifo[readIndex];
-        readIndex = (readIndex + 1) & 31;
-        pcm.update(dac);
     }
 }
 
@@ -212,6 +267,8 @@ void Gba_Pcm_Fifo::write_control(int data)
         writeIndex = 0;
         readIndex = 0;
         count = 0;
+        main_words = 0;
+        playing_samples = 0;
         dac = 0;
         memset(fifo, 0, sizeof fifo);
     }
@@ -222,10 +279,42 @@ void Gba_Pcm_Fifo::write_control(int data)
 
 void Gba_Pcm_Fifo::write_fifo(int data)
 {
-    fifo[writeIndex] = data & 0xFF;
-    fifo[writeIndex + 1] = static_cast<uint8_t>(data >> 8);
+    // Hardware: writes go into the main ring buffer at the current word
+    // position. Each write (regardless of size) advances the write
+    // pointer by ONE WORD on hardware. VBA-M's IO routing splits 32-bit
+    // writes into two halfword writes, each landing here with 2 bytes
+    // of data; this naturally produces a 4-byte advance per 32-bit DMA
+    // transfer (the typical case). For sub-word CPU writes that don't
+    // come in matched halfword pairs, hardware would leave stale bytes
+    // in the unwritten lanes - but typical audio code uses 32-bit DMA
+    // exclusively, so we don't emulate that detail.
+    // Both offsets are masked: writeIndex comes back from a save state
+    // unmasked, and writeIndex + 1 runs one byte past the ring even for the
+    // largest in-range writeIndex.
+    fifo[writeIndex & 31] = data & 0xFF;
+    fifo[(writeIndex + 1) & 31] = static_cast<uint8_t>(data >> 8);
     count += 2;
     writeIndex = (writeIndex + 2) & 31;
+
+    // Hardware constraint: the ring is 7 words (28 bytes) plus the
+    // separate playing buffer (4 bytes) = 32 bytes total capacity.
+    // Writes pile bytes into the main ring; main_words is the count
+    // of (possibly-partial) word slots occupied by the new data.
+    int target_main_bytes = count - playing_samples;
+    if (target_main_bytes < 0) target_main_bytes = 0;
+    int new_main_words = (target_main_bytes + 3) / 4;  // ceil to whole words
+
+    if (new_main_words > 7) {
+        // Hardware: ring overflow resets the FIFO to empty.
+        writeIndex = 0;
+        readIndex = 0;
+        count = 0;
+        main_words = 0;
+        playing_samples = 0;
+        memset(fifo, 0, sizeof fifo);
+    } else {
+        main_words = new_main_words;
+    }
 }
 
 static void apply_control()
@@ -255,11 +344,59 @@ void soundEvent8(uint32_t address, uint8_t data)
 {
     int gb_addr = gba_to_gb_sound(address);
     if (gb_addr) {
+        // SOUNDCNT_X (NR52) bit 7 = master sound enable. On a 1→0
+        // transition, real HW disables and resets all sound state:
+        // the two FIFOs, the four PSG channels, and the SOUNDCNT_L
+        // mix register all clear. The PSG side is owned by gb_apu
+        // and gets the NR52 write below (writing 0 to the power bit
+        // kills the PSG channels at the gb_apu level). We mirror
+        // the FIFO reset and the SOUNDCNT_L zeroing here.
+        if (address == NR52) {
+            const bool old_me = (g_ioMem[NR52] & 0x80) != 0;
+            const bool new_me = (data & 0x80) != 0;
+            if (old_me && !new_me) {
+                for (int i = 0; i < 2; ++i) {
+                    pcm[i].count = 0;
+                    pcm[i].readIndex = 0;
+                    pcm[i].writeIndex = 0;
+                    pcm[i].main_words = 0;
+                    pcm[i].playing_samples = 0;
+                    pcm[i].dac = 0;
+                    memset(pcm[i].fifo, 0, sizeof pcm[i].fifo);
+                }
+                // Zero SOUNDCNT_L (NR50/NR51 = DMG channel volumes
+                // and channel-to-output mapping).
+                g_ioMem[NR50] = 0;
+                g_ioMem[NR51] = 0;
+                gb_apu->write_register(soundTicks, 0xFF24, 0);
+                gb_apu->write_register(soundTicks, 0xFF25, 0);
+            }
+        }
+
         g_ioMem[address] = data;
         gb_apu->write_register(soundTicks, gb_addr, data);
 
-        if (address == NR52)
+        if (address == NR52) {
             apply_control();
+            // Game writes to NR52 mask out bits 0-3 (they are R-only),
+            // which would leave g_ioMem[NR52] showing those bits as 0
+            // until the next CPU read or psoundTickfn refresh repopulates
+            // them. Tools that inspect raw memory (Memory Viewer, IO
+            // Viewer's direct g_ioMem fetch, save-state analysis, lua
+            // mem_read) would briefly see stale zeros. Real HW
+            // continuously reflects channel-on state regardless of
+            // writes — refilling bits 0-3 here matches that and means
+            // any subsequent debug read sees the live status.
+            //
+            // Calling soundReadNR52() does the (apu_status | master)
+            // compose and writeback in one place — this is the same
+            // helper used by the CPU read hook, by gba.cpp's pre-
+            // systemDrawScreen refresh, and by psoundTickfn's end-of-
+            // frame refresh. Keep them all going through this single
+            // function so future edits to the compose logic land in one
+            // place.
+            (void)soundReadNR52();
+        }
     }
 
     // TODO: what about byte writes to SGCNT0_H etc.?
@@ -293,6 +430,14 @@ static void write_SGCNT0_H(int data)
 
 void soundEvent16(uint32_t address, uint16_t data)
 {
+    // g_ioMem is allocated by CPUInit()/CPUReset() before any register write
+    // reaches here, but it is a global initialized to null, and under LTO gcc
+    // propagates that initializer into this function when it is inlined into
+    // CPUUpdateRegister(). The writes below then look like stores through a
+    // null pointer ("writing 2 bytes into a region of size 0"). The check is
+    // cheap, states the invariant, and gives gcc the fact it is missing.
+    VBAM_CHECK(g_ioMem);
+
     switch (address) {
     case SGCNT0_H:
         write_SGCNT0_H(data);
@@ -328,6 +473,55 @@ void soundTimerOverflow(int timer)
     pcm[1].timer_overflowed(timer);
 }
 
+uint8_t soundReadNR52()
+{
+    // SOUNDCNT_X (NR52) compose-and-writeback helper. This is the
+    // single source of truth for what bits 0-3 of NR52 should hold;
+    // every other path that needs g_ioMem[NR52] to reflect the live
+    // PSG channel-on status calls this function. Currently four call
+    // sites:
+    //
+    //   1. Game-side CPU reads of 0x04000084. Routed through
+    //      CPUReadByte/HalfWord/Memory in gbaInline.h, which call this
+    //      and use the returned value.
+    //   2. Game-side CPU writes to NR52 (soundEvent8). Bits 0-3 are
+    //      masked off by the write path (they are R-only), which would
+    //      leave g_ioMem[NR52] showing zeros there. Calling this after
+    //      the write refills them so subsequent debug reads of g_ioMem
+    //      see the live status.
+    //   3. Right before systemDrawScreen() in gba.cpp's CPULoop, so the
+    //      wx Memory Viewer / IO Viewer (which read g_ioMem directly
+    //      via CPUReadMemoryQuick / direct array indexing, bypassing
+    //      the read hook) see this frame's state, not last frame's.
+    //   4. psoundTickfn at end-of-frame, so any tool that polls between
+    //      frames sees fresh state even if no other refresh fired.
+    //
+    // Composition:
+    //   bit 7    = master sound enable (R/W; tracked in g_ioMem[NR52])
+    //   bits 4-6 = 0 (unused on real HW)
+    //   bits 0-3 = R-only PSG channel-ON flags. On real HW these are
+    //              continuously driven by the APU's per-channel
+    //              `enabled` signal — set when a channel is triggered,
+    //              cleared when its length counter expires (envelope
+    //              ending does NOT clear). Gb_Apu::read_register at
+    //              GB-side address 0xFF26 builds this nibble from the
+    //              live `enabled` flag of square1, square2, wave, and
+    //              noise.
+    //
+    // Side effect: this function also writes the composed value back
+    // into g_ioMem[NR52]. That's how the four call sites above can
+    // share state — each call brings g_ioMem in sync with APU truth.
+    // Real HW's bits 0-3 are combinational rather than stored, so this
+    // writeback is consistent with HW behavior, not a workaround.
+    if (!gb_apu)
+        return g_ioMem[NR52];
+    const uint8_t apu_status = gb_apu->read_register(soundTicks, 0xFF26);
+    const uint8_t master = g_ioMem[NR52] & 0x80;
+    const uint8_t composed = (uint8_t)((apu_status & 0x0F) | master);
+    g_ioMem[NR52] = composed;
+    return composed;
+}
+
 static void end_frame(blip_time_t time)
 {
     pcm[0].pcm.end_frame(time);
@@ -340,9 +534,26 @@ static void end_frame(blip_time_t time)
 #ifdef __LIBRETRO__
 void flush_samples(Multi_Buffer* buffer)
 {
-    int numSamples = buffer->read_samples((blip_sample_t*)soundFinalWave, buffer->samples_avail());
-    soundDriver->write(soundFinalWave, numSamples);
-    systemOnWriteDataToSoundBuffer(soundFinalWave, numSamples);
+    long numSamples = buffer->samples_avail();
+    if ((static_cast<size_t>(numSamples) * 2) > sizeof(soundFinalWave)) {
+        // when there is more than 1-frame worth of samples, we
+        // split it so as not to overflow our buffer.
+        // Flush samples 2048 samples at a time
+        while (numSamples > 2048) {
+            buffer->read_samples((blip_sample_t*)soundFinalWave, 2048);
+            soundDriver->write(soundFinalWave, 2048);
+            numSamples -= 2048;
+        }
+        if (numSamples) {
+            // flush remaining samples
+            buffer->read_samples((blip_sample_t*)soundFinalWave, numSamples);
+            soundDriver->write(soundFinalWave, static_cast<int>(numSamples));
+        }
+    } else {
+        buffer->read_samples((blip_sample_t*)soundFinalWave, numSamples);
+        soundDriver->write(soundFinalWave, static_cast<int>(numSamples));
+        systemOnWriteDataToSoundBuffer(soundFinalWave, static_cast<int>(numSamples));
+    }
 }
 #else
 void flush_samples(Multi_Buffer* buffer)
@@ -389,6 +600,13 @@ static void apply_filtering()
 void psoundTickfn()
 {
     if (gb_apu && stereo_buffer) {
+        // End-of-frame refresh of g_ioMem[NR52] (call site #4 of
+        // soundReadNR52 — see that function for why this is done).
+        // Must come before end_frame: end_frame resets gb_apu's
+        // internal time origin, after which read_register(soundTicks)
+        // would fire its `time >= last_time` assertion.
+        (void)soundReadNR52();
+
         // Run sound hardware to present
         end_frame(soundTicks);
 
@@ -474,6 +692,25 @@ float soundGetVolume()
 void soundSetEnable(int channels)
 {
     soundEnableFlag = channels;
+
+    // Recompute main_words / playing_samples from loaded `count` (these
+    // aren't saved in the state). Conservative split: assume playing
+    // buffer is full first, rest in main ring.
+    for (int i = 0; i < 2; ++i) {
+        int c = pcm[i].count;
+        if (c < 0) c = 0;
+        if (c > 32) c = 32;
+        if (c >= 4) {
+            pcm[i].playing_samples = 4;
+            int rem = c - 4;
+            pcm[i].main_words = (rem + 3) / 4;
+            if (pcm[i].main_words > 7) pcm[i].main_words = 7;
+        } else {
+            pcm[i].playing_samples = c;
+            pcm[i].main_words = 0;
+        }
+    }
+
     apply_muting();
 }
 
@@ -487,13 +724,18 @@ void soundReset()
     if (!soundDriver)
         return;
 
+    soundDriver->pause();
     soundDriver->reset();
 
-    remake_stereo_buffer();
-    reset_apu();
+    if (gb_apu) {
+        gb_apu->end_frame(soundTicks);
+        reset_apu();
+    }
 
-    soundPaused = true;
+    remake_stereo_buffer();
+
     soundTicks = 0;
+    soundPaused = 1;
 
     soundEvent8(NR52, (uint8_t)0x80);
 }
@@ -504,8 +746,17 @@ bool soundInit()
     if (!soundDriver)
         return false;
 
-    if (!soundDriver->init(soundSampleRate))
-        return false;
+    if (!soundDriver->init(soundSampleRate)) {
+        // The selected driver failed to initialize (e.g. no working audio
+        // device, or one whose playback has stalled). Fall back to the null
+        // driver so emulation still runs, paced to real time, rather than
+        // failing outright.
+        soundDriver = std::make_unique<NullSoundDriver>();
+        if (!soundDriver->init(soundSampleRate)) {
+            soundDriver.reset();
+            return false;
+        }
+    }
 
     if (!stereo_buffer) {
         remake_stereo_buffer();
@@ -825,6 +1076,8 @@ void soundReadGame(gzFile in, int version)
 {
     // Prepare APU and default state
     reset_apu();
+    pcm[0].pcm.init();
+    pcm[1].pcm.init();
     gb_apu->save_state(&state.apu);
 
     if (version > SAVE_GAME_VERSION_9)
@@ -834,6 +1087,31 @@ void soundReadGame(gzFile in, int version)
 
     gb_apu->load_state(state.apu);
     write_SGCNT0_H(READ16LE(&g_ioMem[SGCNT0_H]) & 0x770F);
+
+
+    // Recompute main_words / playing_samples from loaded `count` (these
+    // aren't saved in the state). Conservative split: assume playing
+    // buffer is full first, rest in main ring.
+    for (int i = 0; i < 2; ++i) {
+        // readIndex and writeIndex are restored as raw ints and index the
+        // 32-byte ring. Emulation re-masks them after every increment, so
+        // this applies the same bound to values that skipped that path.
+        pcm[i].readIndex &= 31;
+        pcm[i].writeIndex &= 31;
+
+        int c = pcm[i].count;
+        if (c < 0) c = 0;
+        if (c > 32) c = 32;
+        if (c >= 4) {
+            pcm[i].playing_samples = 4;
+            int rem = c - 4;
+            pcm[i].main_words = (rem + 3) / 4;
+            if (pcm[i].main_words > 7) pcm[i].main_words = 7;
+        } else {
+            pcm[i].playing_samples = c;
+            pcm[i].main_words = 0;
+        }
+    }
 
     apply_muting();
 }
@@ -854,12 +1132,39 @@ void soundReadGame(const uint8_t*& in)
 {
     // Prepare APU and default state
     reset_apu();
+    pcm[0].pcm.init();
+    pcm[1].pcm.init();
     gb_apu->save_state(&state.apu);
 
     utilReadDataMem(in, gba_state);
 
     gb_apu->load_state(state.apu);
     write_SGCNT0_H(READ16LE(&g_ioMem[SGCNT0_H]) & 0x770F);
+
+
+    // Recompute main_words / playing_samples from loaded `count` (these
+    // aren't saved in the state). Conservative split: assume playing
+    // buffer is full first, rest in main ring.
+    for (int i = 0; i < 2; ++i) {
+        // readIndex and writeIndex are restored as raw ints and index the
+        // 32-byte ring. Emulation re-masks them after every increment, so
+        // this applies the same bound to values that skipped that path.
+        pcm[i].readIndex &= 31;
+        pcm[i].writeIndex &= 31;
+
+        int c = pcm[i].count;
+        if (c < 0) c = 0;
+        if (c > 32) c = 32;
+        if (c >= 4) {
+            pcm[i].playing_samples = 4;
+            int rem = c - 4;
+            pcm[i].main_words = (rem + 3) / 4;
+            if (pcm[i].main_words > 7) pcm[i].main_words = 7;
+        } else {
+            pcm[i].playing_samples = c;
+            pcm[i].main_words = 0;
+        }
+    }
 
     apply_muting();
 }

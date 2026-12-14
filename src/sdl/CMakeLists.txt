@@ -2,8 +2,14 @@ if(NOT ENABLE_SDL)
     return()
 endif()
 
-# Define the vbam executable.
-add_executable(vbam WIN32)
+add_compile_definitions(${VBAM_FRONTEND_DEFINITIONS})
+
+# Define the vbam executable (or object library in COMPILE_ONLY mode).
+if(COMPILE_ONLY)
+    add_library(vbam OBJECT)
+else()
+    add_executable(vbam WIN32)
+endif()
 
 target_sources(vbam
     PRIVATE
@@ -26,6 +32,20 @@ target_sources(vbam
     inputSDL.h
     SDL.cpp
 )
+if(ENABLE_SDL3)
+    target_compile_definitions(vbam PRIVATE ENABLE_SDL3)
+endif()
+
+target_compile_definitions(vbam PRIVATE YY_NO_INPUT)
+
+# These are pre-generated bison/flex files; suppress warnings on MSVC.
+if(MSVC)
+    set_source_files_properties(
+        expr.cpp
+        expr-lex.cpp
+        PROPERTIES COMPILE_FLAGS "/wd4702 /wd4244 /wd4267 /wd4003"
+    )
+endif()
 
 if(MSVC)
     # We should probably use an external library for this.
@@ -33,6 +53,14 @@ if(MSVC)
         PRIVATE
         ${CMAKE_SOURCE_DIR}/win32-deps/msvc/getopt.c
         ${CMAKE_SOURCE_DIR}/win32-deps/msvc/getopt.h
+    )
+elseif(DOS)
+    # DJGPP's libc has no getopt_long(), and its libstdc++ wants Pth wrappers.
+    target_sources(vbam
+        PRIVATE
+        dos-libstdcxx-shims.c
+        getopt.c
+        getopt.h
     )
 endif()
 
@@ -50,48 +78,60 @@ else()
     )
 endif()
 
-target_link_libraries(vbam
-    vbam-core
-    vbam-components-draw-text
-    vbam-components-filters
-    vbam-components-filters-agb
-    vbam-components-filters-cgb
-    vbam-components-filters-interframe
-    vbam-components-user-config
-    ${OPENGL_LIBRARIES}
-    ${VBAM_SDL_LIBS}
-    nonstd-lib
-)
+if(COMPILE_ONLY)
+    target_link_libraries(vbam PUBLIC nonstd-lib vbam-sdl-motion)
+else()
+    target_link_libraries(vbam nonstd-lib vbam-sdl-motion)
+endif()
 
-if(WIN32)
-    if(ENABLE_SDL3)
-        target_link_libraries(vbam ${SDL3_LIBRARY})
-    else()
-        target_link_libraries(vbam ${SDL2_LIBRARY} ${SDL2MAIN_LIBRARY})
+if(NOT COMPILE_ONLY)
+    target_link_libraries(vbam
+        vbam-core
+        vbam-components-draw-text
+        vbam-components-filters
+        vbam-components-filters-agb
+        vbam-components-filters-cgb
+        vbam-components-filters-interframe
+        vbam-components-user-config
+        ${OPENGL_LIBRARIES}
+        ${VBAM_SDL_LIBS}
+    )
+
+    if(WIN32)
+        if(ENABLE_SDL3)
+            target_link_libraries(vbam ${SDL3_LIBRARY})
+        else()
+            target_link_libraries(vbam ${SDL2_LIBRARY} ${SDL2MAIN_LIBRARY})
+        endif()
+    endif()
+
+    if(ENABLE_LIRC)
+        target_link_libraries(vbam lirc_client)
+    endif()
+
+    if(WIN32)
+        target_link_libraries(vbam wsock32 ws2_32 winmm version imm32)
     endif()
 endif()
 
 if(ENABLE_LIRC)
-    target_link_libraries(vbam lirc_client)
     target_compile_definitions(vbam PUBLIC VBAM_ENABLE_LIRC)
 endif()
 
-if(WIN32)
-    target_link_libraries(vbam wsock32 ws2_32 winmm version imm32)
-endif()
-
 # Installation scripts.
-install(
-    PROGRAMS ${PROJECT_BINARY_DIR}/vbam${CMAKE_EXECUTABLE_SUFFIX}
-    DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
-install(
-    FILES ${CMAKE_CURRENT_LIST_DIR}/vbam.cfg-example
-    DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}
-    RENAME vbam.cfg
-)
+if(NOT COMPILE_ONLY)
+    install(
+        PROGRAMS ${PROJECT_BINARY_DIR}/vbam${CMAKE_EXECUTABLE_SUFFIX}
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(
+        FILES ${CMAKE_CURRENT_LIST_DIR}/vbam.cfg-example
+        DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}
+        RENAME vbam.cfg
+    )
 
-if(UNIX)
-    # man pages.
-    install(FILES ${CMAKE_SOURCE_DIR}/src/debian/vbam.6 DESTINATION ${CMAKE_INSTALL_MANDIR}/man6)
+    if(UNIX)
+        # man pages.
+        install(FILES ${CMAKE_CURRENT_LIST_DIR}/vbam.6 DESTINATION ${CMAKE_INSTALL_MANDIR}/man6)
+    endif()
 endif()

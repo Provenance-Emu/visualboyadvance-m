@@ -176,20 +176,6 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "disabled"
     },
     {
-        "vbam_gbcoloroption",
-        "(GB) Color Correction",
-        NULL,
-        "Applies color correction which fixes colors in some games.",
-        NULL,
-        "video",
-        {
-            { "disabled",  NULL },
-            { "enabled",   NULL },
-            { NULL, NULL },
-        },
-        "disabled"
-    },
-    {
         "vbam_lcdfilter",
         "LCD Color Filter",
         NULL,
@@ -217,6 +203,38 @@ struct retro_core_option_v2_definition option_defs_us[] = {
             { NULL, NULL },
         },
         "sRGB"
+    },
+    {
+        "vbam_lcdfilter_gba_panel",
+        "LCD Color Filter GBA Panel",
+        NULL,
+        "LCD panel the GBA color correction emulates.",
+        NULL,
+        "video",
+        {
+            { "GBA",  NULL },
+            { "GBASP Backlit",  NULL },
+            { "Micro", NULL },
+            { "DS", NULL },
+            { "DS-Lite", NULL },
+            { "NSO", NULL },
+            { NULL, NULL },
+        },
+        "GBA"
+    },
+    {
+        "vbam_lcdfilter_gbc_panel",
+        "LCD Color Filter GBC Panel",
+        NULL,
+        "LCD panel the GBC color correction emulates.",
+        NULL,
+        "video",
+        {
+            { "GBC",  NULL },
+            { "NSO", NULL },
+            { NULL, NULL },
+        },
+        "GBC"
     },
     {
         "vbam_color_change",
@@ -268,9 +286,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_soundinterpolation",
-        "Sound Interpolation",
+        "(GBA) Sound Interpolation",
         NULL,
-        "Enable or disable sound filtering.",
+        "Applies low-pass filtering to smooth high-frequency noise in PCM audio.",
         NULL,
         "audio",
         {
@@ -281,10 +299,24 @@ struct retro_core_option_v2_definition option_defs_us[] = {
         "enabled"
     },
     {
-        "vbam_soundfiltering",
-        "Sound Filtering",
+        "vbam_audio_driver",
+        "Audio Driver",
         NULL,
-        "Sets the amount of filtering to use. Higher value reduces higher frequencies.",
+        "Selects the audio output backend. \"None\" outputs no audio and only paces emulation with a timer; it is also used automatically if the normal driver fails to initialize. Core needs to be restarted for changes to apply.",
+        NULL,
+        "audio",
+        {
+            { "normal", "Normal" },
+            { "null",   "None (timer paced)" },
+            { NULL, NULL },
+        },
+        "normal"
+    },
+    {
+        "vbam_soundfiltering",
+        "(GBA) Sound Filtering",
+        NULL,
+        "Adjusts the intensity of the low-pass filter applied to audio (0 = none, 10 = maximum).",
         NULL,
         "audio",
         {
@@ -302,6 +334,80 @@ struct retro_core_option_v2_definition option_defs_us[] = {
             { NULL, NULL },
         },
         "5"
+    },
+    {
+        "vbam_gb_effects_enabled",
+        "(GB) Sound Effects",
+        NULL,
+        "Enables or disabled all Game Boy sound effects.",
+        NULL,
+        "audio",
+        {
+            { "disabled",  NULL },
+            { "enabled", NULL },
+            { NULL, NULL },
+        },
+        "disabled"
+    },
+    {
+        "vbam_gb_effects_echo_enabled",
+        "(GB) Echo Effects",
+        NULL,
+        "Mix level for the reflected (echo) signal (0 = none, 10 = maximum).",
+        NULL,
+        "audio",
+        {
+            { "0",  NULL },
+            { "1",  NULL },
+            { "2",  NULL },
+            { "3",  NULL },
+            { "4",  NULL },
+            { "5",  NULL },
+            { "6",  NULL },
+            { "7",  NULL },
+            { "8",  NULL },
+            { "9",  NULL },
+            { "10",  NULL },
+            { NULL, NULL },
+        },
+        "2"
+    },
+    {
+        "vbam_gb_effects_stereo_enabled",
+        "(GB) Stereo Effects",
+        NULL,
+        "Adjusts stereo effect strength — higher values widen left/right placement (0 = none, 10 = maximum)",
+        NULL,
+        "audio",
+        {
+            { "0",  NULL },
+            { "1",  NULL },
+            { "2",  NULL },
+            { "3",  NULL },
+            { "4",  NULL },
+            { "5",  NULL },
+            { "6",  NULL },
+            { "7",  NULL },
+            { "8",  NULL },
+            { "9",  NULL },
+            { "10",  NULL },
+            { NULL, NULL },
+        },
+        "1"
+    },
+    {
+        "vbam_gb_effects_surround_enabled",
+        "(GB) Surround Effects",
+        NULL,
+        "Adds a surround effect, placing some channels behind the listener for a wider soundstage.",
+        NULL,
+        "audio",
+        {
+            { "disabled",  NULL },
+            { "enabled", NULL },
+            { NULL, NULL },
+        },
+        "disabled"
     },
     {
         "vbam_turboenable",
@@ -472,9 +578,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_sound_1",
-        "Sound Channel 1",
+        "Square Channel 1 (Sweep)",
         NULL,
-        "Enables or disables tone & sweep sound channel.",
+        "Enables or disables square wave channel 1 with frequency sweep (tone + sweep).",
         NULL,
         "advanced",
         {
@@ -486,9 +592,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_sound_2",
-        "Sound Channel 2",
+        "Square Channel 2",
         NULL,
-        "Enables or disables tone sound channel.",
+        "Enables or disables square wave channel 2 (tone only).",
         NULL,
         "advanced",
         {
@@ -500,9 +606,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_sound_3",
-        "Sound Channel 3",
+        "Wave Channel",
         NULL,
-        "Enables or disables wave output sound channel.",
+        "Enables or disables programmable waveform channel (custom samples).",
         NULL,
         "advanced",
         {
@@ -514,9 +620,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_sound_4",
-        "Sound Channel 4",
+        "Noise Channel",
         NULL,
-        "Enables or disables noise audio channel.",
+        "Enables or disables noise generator channel (percussion / effects).",
         NULL,
         "advanced",
         {
@@ -528,9 +634,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_sound_5",
-        "Sound DMA Channel A",
+        "Direct Sound A (GBA only)",
         NULL,
-        "Enables or disables DMA sound channel A.",
+        "Enables or disables Direct Sound channel A (PCM / DMA audio stream).",
         NULL,
         "advanced",
         {
@@ -542,9 +648,9 @@ struct retro_core_option_v2_definition option_defs_us[] = {
     },
     {
         "vbam_sound_6",
-        "Sound DMA Channel B",
+        "Direct Sound B (GBA only)",
         NULL,
-        "Enables or disables DMA sound channel B.",
+        "Enables or disables Direct Sound channel B (PCM / DMA audio stream).",
         NULL,
         "advanced",
         {

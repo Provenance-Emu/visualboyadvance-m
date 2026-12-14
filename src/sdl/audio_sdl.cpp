@@ -50,8 +50,8 @@ void SoundSDL::soundCallback(void* data, SDL_AudioStream *stream, int additional
 
     while (length > 0)
     {
-        reinterpret_cast<SoundSDL*>(data)->read(reinterpret_cast<uint16_t*>(streamdata), length > sizeof(streamdata) ? sizeof(streamdata) : length);
-        SDL_PutAudioStreamData(stream, streamdata, length > sizeof(streamdata) ? sizeof(streamdata) : length);
+        reinterpret_cast<SoundSDL*>(data)->read(reinterpret_cast<uint16_t*>(streamdata), static_cast<size_t>(length) > sizeof(streamdata) ? sizeof(streamdata) : length);
+        SDL_PutAudioStreamData(stream, streamdata, static_cast<size_t>(length) > sizeof(streamdata) ? sizeof(streamdata) : length);
         length -= sizeof(streamdata);
     }
 }
@@ -80,6 +80,16 @@ void SoundSDL::read(uint16_t* stream, int length) {
         return;
 
     if (!buffer_size()) {
+#ifdef SDL_PLATFORM_DOS
+        // SDL's DOS threads are cooperative, and the audio thread calls
+        // this with the device lock held. Parking here until write()
+        // delivers samples deadlocks the port: write() first asks SDL
+        // whether the device is paused, which takes that same lock, so
+        // the two threads yield to each other forever. Play silence for
+        // this chunk instead. write() still waits for data_read, so the
+        // emulation stays paced to the sound card's DMA rate.
+        return;
+#else
         if (should_wait())
 #ifndef ENABLE_SDL3
             SDL_SemWait(data_available);
@@ -88,6 +98,7 @@ void SoundSDL::read(uint16_t* stream, int length) {
 #endif
         else
             return;
+#endif
     }
 
     SDL_LockMutex(mutex);
@@ -188,7 +199,7 @@ bool SoundSDL::init(long sampleRate) {
     }
 
 #ifndef ENABLE_SDL3
-    if (SDL_WasInit(SDL_INIT_AUDIO) < 0)
+    if (SDL_WasInit(SDL_INIT_AUDIO) == 0)
 #else
     if (SDL_WasInit(SDL_INIT_AUDIO) == false)
 #endif

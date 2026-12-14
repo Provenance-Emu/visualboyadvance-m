@@ -11,7 +11,7 @@ add_custom_command(
         ${VBAM_GENERATED_DIR}/wx/cmdhandlers.h
         ${VBAM_GENERATED_DIR}/wx/cmd-evtable.h
     COMMAND
-        ${CMAKE_COMMAND} -D OUTDIR=${VBAM_GENERATED_DIR}/wx/ -P copy-events.cmake
+    ${CMAKE_COMMAND} -D OUTDIR=${VBAM_GENERATED_DIR}/wx/ -DENABLE_LUA=${ENABLE_LUA} -P copy-events.cmake
     WORKING_DIRECTORY
         ${CMAKE_CURRENT_SOURCE_DIR}
     DEPENDS
@@ -63,7 +63,7 @@ target_sources(vbam-wx-config
 
 configure_wx_target(vbam-wx-config)
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT COMPILE_ONLY)
     add_executable(vbam-wx-config-tests
         bindings-test.cpp
         command-test.cpp
@@ -83,7 +83,24 @@ if(BUILD_TESTING)
     )
 
     configure_wx_target(vbam-wx-config-tests)
-    if (NOT CMAKE_CROSSCOMPILING)
-        gtest_discover_tests(vbam-wx-config-tests)
+
+    # Inherit the global LTO setting: this executable links internal static
+    # libs (vbam-wx-config, vbam-core-fake) that are LLVM bitcode when LTO is
+    # on. Forcing IPO off here makes the clang driver skip the LTO plugin, so
+    # GNU ld (bfd) rejects the bitcode archives with "file format not
+    # recognized".
+
+    # Workaround for wxWidgets 3.3 Debug build linker issue with wxFormatString::Validate
+    # This is a known issue where the symbol is defined in both the wxWidgets library and user code
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+        if(MSVC)
+            target_link_options(vbam-wx-config-tests PRIVATE /FORCE:MULTIPLE)
+        elseif(MINGW OR (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"))
+            target_link_options(vbam-wx-config-tests PRIVATE -Wl,--allow-multiple-definition)
+        endif()
+    endif()
+
+    if (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+        vbam_gtest_discover_tests(vbam-wx-config-tests)
     endif()
 endif()

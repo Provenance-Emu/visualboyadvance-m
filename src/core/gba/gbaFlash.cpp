@@ -101,6 +101,15 @@ void flashReset()
 void flashSetSize(int size)
 {
     //  log("Setting flash size to %d\n", size);
+
+    // Only the two real chip sizes are addressable. ROM detection never
+    // produces anything else, but a save state can: pre-version-7 states feed
+    // their stored g_flashSize straight back in here. Since g_flashSize is
+    // later used as a memset length over flashSaveMemory, fall back to the
+    // smaller chip rather than trusting the value.
+    if (size != SIZE_FLASH512 && size != SIZE_FLASH1M)
+        size = SIZE_FLASH512;
+
     if (size == SIZE_FLASH512) {
         flashDeviceID = 0x1b;
         flashManufacturerID = 0x32;
@@ -142,7 +151,7 @@ uint8_t flashRead(uint32_t address)
     return 0;
 }
 
-void flashSaveDecide(uint32_t address, uint8_t byte)
+void flashSaveDecide(uint32_t address, uint8_t b)
 {
     if (coreOptions.saveType == GBA_SAVE_EEPROM)
         return;
@@ -159,51 +168,51 @@ void flashSaveDecide(uint32_t address, uint8_t byte)
         }
 
         log("%s emulation is enabled by writing to:  $%08x : %02x\n",
-            cpuSramEnabled ? "SRAM" : "FLASH", address, byte);
+            cpuSramEnabled ? "SRAM" : "FLASH", address, b);
     }
 
     if (coreOptions.saveType == GBA_SAVE_NONE)
         return;
 
-    (*cpuSaveGameFunc)(address, byte);
+    (*cpuSaveGameFunc)(address, b);
 }
 
-void flashDelayedWrite(uint32_t address, uint8_t byte)
+void flashDelayedWrite(uint32_t address, uint8_t b)
 {
     coreOptions.saveType = GBA_SAVE_FLASH;
     cpuSaveGameFunc = flashWrite;
-    flashWrite(address, byte);
+    flashWrite(address, b);
 }
 
-void flashWrite(uint32_t address, uint8_t byte)
+void flashWrite(uint32_t address, uint8_t b)
 {
-    //  log("Writing %02x at %08x\n", byte, address);
+    //  log("Writing %02x at %08x\n", b, address);
     //  log("Current state is %d\n", flashState);
     address &= 0xFFFF;
     switch (flashState) {
     case FLASH_READ_ARRAY:
-        if (address == 0x5555 && byte == 0xAA)
+        if (address == 0x5555 && b == 0xAA)
             flashState = FLASH_CMD_1;
         break;
     case FLASH_CMD_1:
-        if (address == 0x2AAA && byte == 0x55)
+        if (address == 0x2AAA && b == 0x55)
             flashState = FLASH_CMD_2;
         else
             flashState = FLASH_READ_ARRAY;
         break;
     case FLASH_CMD_2:
         if (address == 0x5555) {
-            if (byte == 0x90) {
+            if (b == 0x90) {
                 flashState = FLASH_AUTOSELECT;
                 flashReadState = FLASH_AUTOSELECT;
-            } else if (byte == 0x80) {
+            } else if (b == 0x80) {
                 flashState = FLASH_CMD_3;
-            } else if (byte == 0xF0) {
+            } else if (b == 0xF0) {
                 flashState = FLASH_READ_ARRAY;
                 flashReadState = FLASH_READ_ARRAY;
-            } else if (byte == 0xA0) {
+            } else if (b == 0xA0) {
                 flashState = FLASH_PROGRAM;
-            } else if (byte == 0xB0 && g_flashSize == SIZE_FLASH1M) {
+            } else if (b == 0xB0 && g_flashSize == SIZE_FLASH1M) {
                 flashState = FLASH_SETBANK;
             } else {
                 flashState = FLASH_READ_ARRAY;
@@ -215,7 +224,7 @@ void flashWrite(uint32_t address, uint8_t byte)
         }
         break;
     case FLASH_CMD_3:
-        if (address == 0x5555 && byte == 0xAA) {
+        if (address == 0x5555 && b == 0xAA) {
             flashState = FLASH_CMD_4;
         } else {
             flashState = FLASH_READ_ARRAY;
@@ -223,7 +232,7 @@ void flashWrite(uint32_t address, uint8_t byte)
         }
         break;
     case FLASH_CMD_4:
-        if (address == 0x2AAA && byte == 0x55) {
+        if (address == 0x2AAA && b == 0x55) {
             flashState = FLASH_CMD_5;
         } else {
             flashState = FLASH_READ_ARRAY;
@@ -231,14 +240,14 @@ void flashWrite(uint32_t address, uint8_t byte)
         }
         break;
     case FLASH_CMD_5:
-        if (byte == 0x30) {
+        if (b == 0x30) {
             // SECTOR ERASE
             memset(&flashSaveMemory[(flashBank << 16) + (address & 0xF000)],
                 0xff,
                 0x1000);
             systemSaveUpdateCounter = SYSTEM_SAVE_UPDATED;
             flashReadState = FLASH_ERASE_COMPLETE;
-        } else if (byte == 0x10) {
+        } else if (b == 0x10) {
             // CHIP ERASE
             memset(flashSaveMemory, 0xff, g_flashSize);
             systemSaveUpdateCounter = SYSTEM_SAVE_UPDATED;
@@ -249,10 +258,10 @@ void flashWrite(uint32_t address, uint8_t byte)
         }
         break;
     case FLASH_AUTOSELECT:
-        if (byte == 0xF0) {
+        if (b == 0xF0) {
             flashState = FLASH_READ_ARRAY;
             flashReadState = FLASH_READ_ARRAY;
-        } else if (address == 0x5555 && byte == 0xAA)
+        } else if (address == 0x5555 && b == 0xAA)
             flashState = FLASH_CMD_1;
         else {
             flashState = FLASH_READ_ARRAY;
@@ -260,14 +269,14 @@ void flashWrite(uint32_t address, uint8_t byte)
         }
         break;
     case FLASH_PROGRAM:
-        flashSaveMemory[(flashBank << 16) + address] = byte;
+        flashSaveMemory[(flashBank << 16) + address] = b;
         systemSaveUpdateCounter = SYSTEM_SAVE_UPDATED;
         flashState = FLASH_READ_ARRAY;
         flashReadState = FLASH_READ_ARRAY;
         break;
     case FLASH_SETBANK:
         if (address == 0) {
-            flashBank = (byte & 1);
+            flashBank = (b & 1);
         }
         flashState = FLASH_READ_ARRAY;
         flashReadState = FLASH_READ_ARRAY;
@@ -284,6 +293,28 @@ static variable_desc flashSaveData3[] = {
     { NULL, 0 }
 };
 
+// Bring the state restored from a save state back into the range the flash
+// hardware can actually produce.
+//
+// Everything in flashSaveData3 is a raw int off disk, but flashBank indexes
+// flashSaveMemory in 64 KiB steps -- flashSaveMemory[(flashBank << 16) +
+// address] on every flash read, write and sector erase. flashSaveMemory is
+// 128 KiB, so any bank above 1 leaves the buffer, and a negative one indexes
+// backwards out of it. The FLASH_SETBANK command handler masks the value to a
+// single bit; do the same here.
+static void flashSanitizeSaveState()
+{
+    flashBank &= 1;
+
+    // g_flashSize is the length of the CHIP ERASE memset over
+    // flashSaveMemory, so a state claiming a size larger than the 128 KiB
+    // buffer turns the first erase into a heap overflow of 0xff bytes. Only
+    // the two real chip sizes exist; fall back to the smaller one. Erasing
+    // less than the state intended is harmless next to writing past the end.
+    if (g_flashSize != SIZE_FLASH512 && g_flashSize != SIZE_FLASH1M)
+        g_flashSize = SIZE_FLASH512;
+}
+
 #ifdef __LIBRETRO__
 void flashSaveGame(uint8_t*& data)
 {
@@ -293,6 +324,7 @@ void flashSaveGame(uint8_t*& data)
 void flashReadGame(const uint8_t*& data)
 {
     utilReadDataMem(data, flashSaveData3);
+    flashSanitizeSaveState();
 }
 
 #else // !__LIBRETRO__
@@ -327,6 +359,8 @@ void flashReadGame(gzFile gzFile, int version)
     } else {
         utilReadData(gzFile, flashSaveData3);
     }
+
+    flashSanitizeSaveState();
 }
 
 void flashReadGameSkip(gzFile gzFile, int version)

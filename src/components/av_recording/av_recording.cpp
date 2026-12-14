@@ -37,8 +37,9 @@ const supportedCodecs audioSupported[] = {
 
 const supportedCodecs videoSupported[] = {
     { AV_CODEC_ID_MPEG4, "AVI (Audio Video Interleaved)", "avi" },
-    { AV_CODEC_ID_MPEG4, "raw MPEG-4 video", "m4v" },
-    { AV_CODEC_ID_FLV1, "FLV (Flash Video)", "flv" }
+    { AV_CODEC_ID_H264,  "iTunes H.264 (m4v)",           "m4v" },
+    { AV_CODEC_ID_H264,  "MPEG-4 H.264 (mp4)",           "mp4" },
+    { AV_CODEC_ID_FLV1,  "FLV (Flash Video)",            "flv" }
 };
 
 std::vector<char *> recording::getSupVidNames()
@@ -131,35 +132,47 @@ recording::MediaRet recording::MediaRecorder::setup_audio_stream()
 #endif
     aenc->bit_rate = 128000; // mp3
     aenc->sample_rate = sampleRate;
-    // this might be useful to check if the codec suports the
-    // sample rate, but it is not strictly needed for now
+    // Find the closest supported sample rate. Some codecs (e.g. MP3 in FLV)
+    // only accept specific rates (44100/22050/11025). If the emulator is
+    // running at 48000 Hz, fall back to the nearest rate the codec accepts
+    // rather than failing outright.
     bool isSupported = false;
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 13, 100)
     if (acodec->supported_samplerates)
     {
+        int bestRate = 0;
+        int bestDiff = INT_MAX;
         for (int i = 0; acodec->supported_samplerates[i]; ++i)
         {
-            if (acodec->supported_samplerates[i] == sampleRate)
+            int r = acodec->supported_samplerates[i];
+            if (r == sampleRate) { isSupported = true; break; }
+            int diff = abs(r - sampleRate);
+            if (diff < bestDiff) { bestDiff = diff; bestRate = r; }
+        }
+        if (!isSupported && bestRate) aenc->sample_rate = bestRate;
+        else if (!isSupported) return MRET_ERR_NOCODEC;
+    }
 #else
     const int *supported_samplerates = NULL;
     int num_supported_samplerates = 0;
     if (acodec) {
         avcodec_get_supported_config(aenc, acodec, AV_CODEC_CONFIG_SAMPLE_RATE, 0,
                                      (const void **) &supported_samplerates, &num_supported_samplerates);
+        int bestRate = 0;
+        int bestDiff = INT_MAX;
         for (int i = 0; i < num_supported_samplerates; i++)
         {
-            if (supported_samplerates[i] == sampleRate)
-#endif
-            {
-                isSupported = true;
-                break;
-            }
+            int r = supported_samplerates[i];
+            if (r == sampleRate) { isSupported = true; break; }
+            int diff = abs(r - sampleRate);
+            if (diff < bestDiff) { bestDiff = diff; bestRate = r; }
+        }
+        if (!isSupported && num_supported_samplerates)
+        {
+            if (bestRate) aenc->sample_rate = bestRate;
+            else return MRET_ERR_NOCODEC;
         }
     }
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 13, 100)
-    if (!isSupported && acodec->supported_samplerates) return MRET_ERR_NOCODEC;
-#else
-    if (!isSupported && num_supported_samplerates) return MRET_ERR_NOCODEC;
 #endif
 #if LIBAVCODEC_VERSION_MAJOR >= 60
     av_channel_layout_from_mask(&(aenc->ch_layout), AV_CH_LAYOUT_STEREO);
@@ -175,12 +188,14 @@ recording::MediaRet recording::MediaRecorder::setup_audio_stream()
         return MRET_ERR_NOCODEC;
     if (avcodec_parameters_from_context(ast->codecpar, aenc) < 0)
         return MRET_ERR_BUFSIZE;
-    // number of samples per frame
+    // Number of samples per frame. AddFrame() accumulates two sound driver
+    // callbacks before it encodes, and the core hands us soundBufferLen =
+    // (sampleRate / 60) * 4 bytes, that is sampleRate / 60 stereo frames,
+    // per callback. So the buffer has to hold twice that. Derive it from
+    // the input rate, which is what audioBuffer actually holds; the 1470
+    // this replaces was 2 * (44100 / 60) and correct at 44.1 kHz only.
     if (aenc->codec->capabilities & AV_CODEC_CAP_VARIABLE_FRAME_SIZE)
-    {
-        //nb_samples = 10000; // can be any value, but we use our aud buffer size
-        nb_samples = 1470;
-    }
+        nb_samples = (sampleRate / STREAM_FRAME_RATE) * 2;
     else
         nb_samples = aenc->frame_size;
     // audio frame for input
@@ -228,7 +243,7 @@ recording::MediaRet recording::MediaRecorder::setup_audio_stream()
     av_opt_set_int       (swr, "in_channel_count",  2,                 0);
     av_opt_set_int       (swr, "out_channel_count", 2,                 0);
 #endif
-    av_opt_set_int       (swr, "in_sample_rate",    aenc->sample_rate, 0);
+    av_opt_set_int       (swr, "in_sample_rate",    sampleRate,        0);
     av_opt_set_sample_fmt(swr, "in_sample_fmt",     IN_SOUND_FORMAT,   0);
     av_opt_set_int       (swr, "out_sample_rate",   aenc->sample_rate, 0);
     av_opt_set_sample_fmt(swr, "out_sample_fmt",    aenc->sample_fmt,  0);
@@ -306,15 +321,74 @@ recording::MediaRet recording::MediaRecorder::setup_video_stream(int width, int 
     st->id = oc->nb_streams - 1;
     st->time_base = { 1, STREAM_FRAME_RATE };
     // video codec
-    vcodec = avcodec_find_encoder(fmt->video_codec);
+    // Look up the codec ID from the videoSupported table by matching the
+    // output filename extension. This overrides fmt->video_codec which may
+    // resolve to a different codec for some extensions on some FFmpeg builds
+    // (e.g. .m4v -> AV_CODEC_ID_H264 instead of AV_CODEC_ID_MPEG4).
+    AVCodecID resolvedCodecId = fmt->video_codec;
+    if (oc->url)
+    {
+        const char *dot = strrchr(oc->url, '.');
+        if (dot)
+        {
+            const char *ext = dot + 1;
+            for (auto&& sc : videoSupported)
+            {
+                // exts field may be comma-separated (e.g. "aac,adts")
+                const char *p = sc.exts;
+                while (p && *p)
+                {
+                    const char *comma = strchr(p, ',');
+                    size_t len = comma ? (size_t)(comma - p) : strlen(p);
+                    if (strlen(ext) == len)
+                    {
+                        bool match = true;
+                        for (size_t i = 0; i < len; i++)
+                        {
+                            if ((ext[i] | 0x20) != p[i])
+                            {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match)
+                        {
+                            resolvedCodecId = sc.codecId;
+                            goto codec_found;
+                        }
+                    }
+                    p = comma ? comma + 1 : NULL;
+                }
+            }
+            codec_found:;
+        }
+    }
+    vcodec = (resolvedCodecId == AV_CODEC_ID_H264)
+           ? avcodec_find_encoder_by_name("libx264")
+           : avcodec_find_encoder(resolvedCodecId);
+    if (!vcodec && resolvedCodecId == AV_CODEC_ID_H264)
+    {
+        void *iter = NULL;
+        const AVCodec *c;
+        while ((c = av_codec_iterate(&iter)))
+        {
+            if (!av_codec_is_encoder(c)) continue;
+            if (c->id != AV_CODEC_ID_H264) continue;
+            if (c->capabilities & AV_CODEC_CAP_HARDWARE) continue;
+            vcodec = c;
+            break;
+        }
+    }
+    if (!vcodec) vcodec = avcodec_find_encoder(resolvedCodecId);
     if (!vcodec) return MRET_ERR_FMTGUESS;
     // codec context
     enc = avcodec_alloc_context3(vcodec);
-    enc->codec_id = fmt->video_codec;
+    enc->codec_id = resolvedCodecId;
     enc->bit_rate = 400000; // arbitrary
     enc->width = width;
     enc->height = height;
     enc->time_base = st->time_base;
+    enc->framerate = { STREAM_FRAME_RATE, 1 };
     enc->gop_size = 12;
     enc->pix_fmt = STREAM_PIXEL_FORMAT;
     if (oc->oformat->flags & AVFMT_GLOBALHEADER)
@@ -432,10 +506,8 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint8_t *vid)
 {
     if (!isRecording) return MRET_OK;
     // fill and encode frame variables
-    int got_packet = 0, ret = 0;
+    int ret = 0;
     ScopedAVPacket pkt;
-    pkt->data = NULL;
-    pkt->size = 0;
     // fill frame with current pic
     ret = av_image_fill_arrays(frameIn->data, frameIn->linesize,
                                (uint8_t *)vid + tbord * (linesize + pixsize * rbord),
@@ -447,18 +519,17 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint8_t *vid)
               frameOut->linesize);
     // set valid pts for frame
     frameOut->pts = npts++;
-    // finally, encode frame
-    got_packet = avcodec_receive_packet(enc, pkt.get());
+    // encode frame: send first, then drain all available packets
     ret = avcodec_send_frame(enc, frameOut);
     if (ret < 0) return MRET_ERR_RECORDING;
-    if (!got_packet)
+    while (avcodec_receive_packet(enc, pkt.get()) == 0)
     {
         // rescale output packet timestamp values from codec
         // to stream timebase
         av_packet_rescale_ts(pkt.get(), enc->time_base, st->time_base);
         pkt->stream_index = st->index;
-        //log_packet(oc, pkt.get());
         ret = av_interleaved_write_frame(oc, pkt.get());
+        av_packet_unref(pkt.get());
         if (ret < 0) return MRET_ERR_RECORDING;
     }
     return MRET_OK;
@@ -466,11 +537,29 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint8_t *vid)
 
 void recording::MediaRecorder::Stop(bool initSuccess)
 {
-    if (oc)
+    if (oc && initSuccess)
     {
-        // write the trailer; must be called before av_codec_close()
-        if (initSuccess) // only call av_write_trailer() if initialization went ok
-            av_write_trailer(oc);
+        // Flush encoders before writing trailer
+        if (enc && !audioOnlyRecording)
+        {
+            // Signal end-of-stream and drain all buffered video packets
+            avcodec_send_frame(enc, NULL);
+            ScopedAVPacket flush_pkt;
+            while (avcodec_receive_packet(enc, flush_pkt.get()) == 0)
+            {
+                if (st)
+                {
+                    av_packet_rescale_ts(flush_pkt.get(), enc->time_base, st->time_base);
+                    flush_pkt->stream_index = st->index;
+                    av_interleaved_write_frame(oc, flush_pkt.get());
+                }
+                av_packet_unref(flush_pkt.get());
+            }
+        }
+        // Flush audio encoder
+        flush_frames();
+        // write the trailer; must be called after encoders are drained
+        av_write_trailer(oc);
     }
     isRecording = false;
     if (sws)
@@ -484,10 +573,10 @@ void recording::MediaRecorder::Stop(bool initSuccess)
     }
     if (enc)
     {
-        avcodec_free_context(&enc);
 #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 13, 100)
         avcodec_close(enc);
 #endif
+        avcodec_free_context(&enc);
         enc = NULL;
     }
     if (vcodec)
@@ -507,7 +596,6 @@ void recording::MediaRecorder::Stop(bool initSuccess)
     npts = 0;
     if (oc)
     {
-        flush_frames();
         // close the output file
         if (!(fmt->flags & AVFMT_NOFILE))
         {
@@ -614,19 +702,10 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint16_t *aud, int 
 
     if (c->frame_size == 0) // no compression/limit for audio frames
     {
-        int maxCopy = realLength;
-        memcpy(audioBuffer + posInAudioBuffer, aud, maxCopy * 2);
-        posInAudioBuffer += maxCopy;
-        samplesInAudioBuffer += (maxCopy / 2);
-        aud += maxCopy;
-    }
-
-    if (samplesInAudioBuffer < c->frame_size)
-    {
-        int missingSamples = (c->frame_size - samplesInAudioBuffer);
-        // 2 * missingSamples =: for 2 channels
-        // realLength =: entire samples (1470 ~ 735 samples per channel)
-        int maxCopy = MIN(2 * missingSamples, realLength);
+        // Never write past audioBuffer, whatever length the sound driver
+        // hands us; anything that does not fit is carried to the next call
+        // the same way the frame_size > 0 path below carries its remainder.
+        int maxCopy = MIN(realLength, audioBufferCapacity() - posInAudioBuffer);
         memcpy(audioBuffer + posInAudioBuffer, aud, maxCopy * 2);
         posInAudioBuffer += maxCopy;
         samplesInAudioBuffer += (maxCopy / 2);
@@ -637,7 +716,31 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint16_t *aud, int 
             cp = realLength - maxCopy;
         }
     }
-    if (samplesInAudioBuffer != c->frame_size && (c->frame_size > 0 || samplesInAudioBuffer != realLength)) // not enough samples
+
+    if (samplesInAudioBuffer < c->frame_size)
+    {
+        int missingSamples = (c->frame_size - samplesInAudioBuffer);
+        // 2 * missingSamples =: for 2 channels
+        // realLength =: entire samples (1470 ~ 735 samples per channel)
+        int maxCopy = MIN(2 * missingSamples, realLength);
+        maxCopy = MIN(maxCopy, audioBufferCapacity() - posInAudioBuffer);
+        memcpy(audioBuffer + posInAudioBuffer, aud, maxCopy * 2);
+        posInAudioBuffer += maxCopy;
+        samplesInAudioBuffer += (maxCopy / 2);
+        aud += maxCopy;
+        if (maxCopy < realLength)
+        {
+            isMissing = true;
+            cp = realLength - maxCopy;
+        }
+    }
+    // Not enough samples yet. A codec with a fixed frame size wants exactly
+    // frame_size of them; a variable one wants audioBuffer full, since that
+    // is what gets encoded. Testing the latter against this one callback's
+    // realLength only held while a callback was exactly half the buffer.
+    const int wantedSamples = (c->frame_size > 0) ? c->frame_size
+                                                  : audioframeTmp->nb_samples;
+    if (samplesInAudioBuffer != wantedSamples)
     {
         return MRET_OK;
     }
@@ -652,10 +755,9 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint16_t *aud, int 
         return MRET_ERR_RECORDING;
     }
 
-    int64_t dst_nb_samples = av_rescale_rnd(swr_get_delay(swr, c->sample_rate) + audioframeTmp->nb_samples, c->sample_rate, c->sample_rate, AV_ROUND_UP);
-    av_assert0(dst_nb_samples == audioframeTmp->nb_samples);
+    int64_t dst_nb_samples = av_rescale_rnd(swr_get_delay(swr, sampleRate) + audioframeTmp->nb_samples, c->sample_rate, sampleRate, AV_ROUND_UP);
 
-    if (swr_convert(swr, audioframe->data, audioframe->nb_samples, (const uint8_t **)audioframeTmp->data, audioframeTmp->nb_samples) < 0)
+    if (swr_convert(swr, audioframe->data, (int)dst_nb_samples, (const uint8_t **)audioframeTmp->data, audioframeTmp->nb_samples) < 0)
     {
         return MRET_ERR_RECORDING;
     }
@@ -684,6 +786,7 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint16_t *aud, int 
     memset(audioBuffer, 0, audioBufferSize);
     if (isMissing)
     {
+        cp = MIN(cp, audioBufferCapacity());
         memcpy(audioBuffer, aud, cp * 2);
         posInAudioBuffer = cp;
         samplesInAudioBuffer = (cp / 2);
@@ -695,10 +798,15 @@ recording::MediaRet recording::MediaRecorder::AddFrame(const uint16_t *aud, int 
 // "X frames left in the queue on closing"
 void recording::MediaRecorder::flush_frames()
 {
+    if (!aenc || !ast || !oc) return;
+    // Signal end-of-stream and drain all buffered audio packets
+    avcodec_send_frame(aenc, NULL);
     ScopedAVPacket pkt;
-    pkt->data = NULL;
-    pkt->size = 0;
-    // flush last audio frames
-    while (avcodec_receive_packet(aenc, pkt.get()) >= 0)
-        avcodec_send_frame(aenc, NULL);
+    while (avcodec_receive_packet(aenc, pkt.get()) == 0)
+    {
+        av_packet_rescale_ts(pkt.get(), aenc->time_base, ast->time_base);
+        pkt->stream_index = ast->index;
+        av_interleaved_write_frame(oc, pkt.get());
+        av_packet_unref(pkt.get());
+    }
 }

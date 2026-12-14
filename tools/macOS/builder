@@ -1,69 +1,67 @@
-#!/usr/bin/env bash
+#!/bin/dash
+
+emulate sh 2>/dev/null
 
 set -e
 
 LANG=C LC_COLLATE=C LC_CTYPE=C LC_MESSAGES=C LC_MONETARY=C LC_NUMERIC=C LC_TIME=C LC_ALL=C
 export LANG LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ALL
 
-# bash 3 does not work for this code
-if [ -z "$IN_DASH" ]; then
-    if command -v dash >/dev/null; then
-        export IN_DASH=1
-        exec dash "$0" "$@"
-    else
-        echo >&2 "Please install dash from Nix/Homebrew to run this script."
-        exit 1
-    fi
-fi
-
 target_bits=64
 target_build_arch=
 
 if [ "$(uname -m)" = arm64 ]; then
-    export APPLE_SILICON=1
+    arm64_host=1
     target_cpu=ARM64
 else
+    intel_host=1
     target_cpu=x86_64
 fi
 
-case "$1" in
-    -[Ii][Nn][Tt][Ee][Ll])
-        intel_target=1
-        shift
-        ;;
-    -[Ii][Nn][Tt][Ee][Ll]64)
-        intel_target=1
-        shift
-        ;;
-    -[Xx]86_64)
-        intel_target=1
-        shift
-        ;;
-    -64)
-        shift
-        ;;
-    -[Aa][Rr][Mm]64)
-        shift
-        ;;
-    -32)
-        target_build_arch=-m32
-        target_cpu=i386
-        shift
-        ;;
-esac
+# Extract an architecture flag from the arguments. It may appear anywhere,
+# alongside the --debug/--release flags handled by core.sh; all other
+# arguments are preserved and passed through to the builder.
+argc=$#
+while [ "$argc" -gt 0 ]; do
+    argc=$((argc - 1))
+    case "$1" in
+        -[Ii][Nn][Tt][Ee][Ll]|--[Ii][Nn][Tt][Ee][Ll]|-[Ii][Nn][Tt][Ee][Ll]64|--[Ii][Nn][Tt][Ee][Ll]64|-[Xx]86_64|--[Xx]86_64|-64|--64)
+            intel_target=1
+            target_cpu=x86_64
+            ;;
+        -[Aa][Rr][Mm]64|--[Aa][Rr][Mm]64|-[Aa][Aa][Rr][Cc][Hh]64|--[Aa][Aa][Rr][Cc][Hh]64)
+            arm64_target=1
+            target_cpu=ARM64
+            ;;
+        -32|--32)
+            intel_target=1
+            target_build_arch=-m32
+            target_cpu=i386
+            ;;
+        *)
+            set -- "$@" "$1"
+            ;;
+    esac
+    shift
+done
+
+if [ -n "$intel_host" ] && [ -z "$intel_target" ] && [ -z "$arm64_target" ]; then
+    intel_target=1
+elif [ -n "$arm64_host" ] && [ -z "$arm64_target" ] && [ -z "$intel_target" ]; then
+    arm64_target=1
+fi
 
 # Intel builds target 10.10 (Yosemite.)
 export MACOSX_DEPLOYMENT_TARGET=10.10
 
-if [ -n "$APPLE_SILICON" ]; then
-    if [ -n "$intel_target" ]; then
-        target_build_arch="-target x86_64-apple-macos${MACOSX_DEPLOYMENT_TARGET}"
-        target_cpu=x86_64
-    else
-        export MACOSX_DEPLOYMENT_TARGET=11.0 # Big Sur
-    fi
-elif [ "$target_cpu" = x86_64 ]; then
+if [ -n "$intel_target" ]; then
     target_build_arch="-target x86_64-apple-macos${MACOSX_DEPLOYMENT_TARGET}"
+else
+    export MACOSX_DEPLOYMENT_TARGET=11.0 # Big Sur
+
+    if [ -n "$intel_host" ]; then
+        target_build_arch="-target aarch64-apple-macos${MACOSX_DEPLOYMENT_TARGET}"
+    fi
 fi
 
 # Need to use Xcode 9 for 32 bit builds on Mojave and newer.
@@ -86,67 +84,113 @@ if [ -n "$BREW_PREFIX" ]; then
     "$BREW_PREFIX"/bin/brew unlink gettext >/dev/null 2>&1 || :
 fi
 
+# MacPorts is the fallback when there is no Homebrew.  Its prefix is two
+# directories up from the 'port' command, /opt/local unless it was relocated.
+mp_port=$(command -v port 2>/dev/null || :)
+
+if [ -z "$mp_port" ] && [ -x /opt/local/bin/port ]; then
+    mp_port=/opt/local/bin/port
+fi
+
+if [ -n "$mp_port" ]; then
+    export MACPORTS_PREFIX=$(dirname "$(dirname "$mp_port")")
+fi
+
 export BUILD_ROOT="${BUILD_ROOT:-$HOME/vbam-build-mac-${target_cpu}}$BUILD_ROOT_SUFFIX"
+
+# Keep Spotlight out of the build root.  A populated one holds thousands of
+# icons, toolbar bitmaps and test images, and every one of them gets handed to
+# mediaanalysisd for scene analysis -- which cannot decode most of them and
+# rescans the lot on a scheduler loop, burning entire cores indefinitely.
+# mdutil only operates on volume roots, so the marker file is the only way to
+# exclude a directory.  core.sh creates BUILD_ROOT later; make it here so the
+# marker is in place before anything is unpacked into it.
+mkdir -p "$BUILD_ROOT"
+[ -e "$BUILD_ROOT/.metadata_never_index" ] || : > "$BUILD_ROOT/.metadata_never_index"
 
 ver_file=$(mktemp)
 sw_vers -productVersion | sed 's/\./ /g' > "$ver_file"
 read -r macos_major macos_minor macos_patch < "$ver_file"
 rm -f "$ver_file"
 
-# Find the highest version clang and llvm in Nix or Homebrew.
-best_llvm_path=$(
-    (
-        for nix_clang in $(find /nix/store -maxdepth 1 -type d -name '*-clang-[0-9]*[0-9]'); do
-            llvm_ver=$(echo "$nix_clang" | sed -E 's/.*-([0-9][0-9.]*[0-9])$/\1/')
-            nix_llvm=$(find /nix/store -maxdepth 1 -type d -name '*-llvm-'"$llvm_ver")
-
-            if [ -x "$nix_clang/bin/clang++" ]; then
-                echo "$nix_clang:$nix_llvm    $($nix_clang/bin/clang++ --version | head -1 | awk '{ print $NF }')"
-            fi
-        done
-
-        for brew_llvm in $(find "$BREW_PREFIX"/Cellar/llvm -maxdepth 1 -type d 2>/dev/null); do
-            if [ -x "$brew_llvm/bin/clang++" ]; then
-                echo "$brew_llvm    $($brew_llvm/bin/clang++ --version | head -1 | awk '{ print $NF }')"
-            fi
-        done
-    ) | sort -k2,2 -V -r | head -1 | awk '{ print $1 }'
-)
-
-# Fallback to XCode version.
-[ -z "$best_llvm_path" ] && best_llvm_path=/usr
-
-if [ -n "$APPLE_SILICON" ] && [ -z "$intel_target" ]; then
-    case "$best_llvm_path" in
-        /nix/store/*) # Nix
-            rt_lib=$(find /nix/store -maxdepth 1 -type d -name '*-compiler-rt-libc-*[0-9]' | while read -r d; do echo $d $(echo $d | sed -E 's/.*-([0-9.]+)$/\1/'); done | sort -V -k 2 | tail -n 1 | awk '{ print $1 }')/lib/libclang_rt.osx.a
-            ;;
-    esac
-fi
-
-if [ -z "$rt_lib" ]; then
-    rt_lib=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/"$(/usr/bin/clang --version | head -1 | awk '{ print $4 }')"/lib/darwin/libclang_rt.osx.a
-fi
-
-clang_path=${best_llvm_path%%:*}
+# Always build with the Xcode toolchain's own clang, named by its full path.
+# /usr/bin/clang is only a shim that re-execs the real driver by way of xcrun,
+# and that indirection costs about 14ms per invocation -- a link pays it twice,
+# once for the compiler and once for ld.  Spread over the hundreds of compile
+# and link probes an autoconf configure run makes, it is roughly a third of the
+# total time.  The toolchain binary emits no -isysroot of its own, so SDKROOT
+# in BUILD_ENV below names the SDK for it.
 xcode_path=$(xcode-select -p)
+
+clang_path=$(xcrun -f clang 2>/dev/null)
+clang_path=${clang_path%/bin/clang}
+
+if [ ! -x "$clang_path/bin/clang" ]; then
+    clang_path="$xcode_path/Toolchains/XcodeDefault.xctoolchain/usr"
+fi
+
+if [ ! -x "$clang_path/bin/clang" ]; then
+    printf "\nCannot find the Xcode toolchain clang.\n\n" >&2
+    exit 1
+fi
+
+# Only the /usr/bin shims find the SDK on their own; the toolchain clang we
+# invoke directly cannot locate so much as stdio.h without being told.  SDKROOT
+# in BUILD_ENV carries it, which reaches the compiler however it is spelled --
+# plenty of callers use $CC or $CPP with none of our flag variables, as
+# autoconf's preprocessor tests and ffmpeg's host_cc probe both do.  The SDK
+# path is still needed literally below for -F and -isystem.  xcrun knows which
+# SDK is current; the fallbacks cover the full Xcode and the Command Line Tools
+# layouts.
+sdk_path=$(xcrun --show-sdk-path 2>/dev/null || :)
+
+if [ ! -d "$sdk_path" ]; then
+    if [ -d "$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" ]; then
+        sdk_path="$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    elif [ -d "$xcode_path/SDKs/MacOSX.sdk" ]; then
+        sdk_path="$xcode_path/SDKs/MacOSX.sdk"
+    else
+        printf "\nCannot find the macOS SDK.\n\n" >&2
+        exit 1
+    fi
+fi
 
 export CMAKE_BASE_ARGS="$CMAKE_BASE_ARGS -DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET"
 
+# Homebrew first when both are installed, to keep the existing behavior.
+pkg_mgr_path=
+
+if [ -n "$BREW_PREFIX" ]; then
+    pkg_mgr_path="$BREW_PREFIX/bin:$BREW_PREFIX/opt/gettext/bin:"
+fi
+
+if [ -n "$MACPORTS_PREFIX" ]; then
+    pkg_mgr_path="$pkg_mgr_path$MACPORTS_PREFIX/bin:"
+fi
+
+# No -nostdinc++ here.  It used to come with a pair of -isystem flags
+# pointing at the SDK's libc++, to drag the MacPorts clang off its own
+# copy; the Xcode toolchain clang we use now reaches that same libc++ by
+# itself through SDKROOT.  Keeping them was worse than useless: meson
+# drops an -isystem whose path is already one of the compiler's defaults,
+# which these now are, and so left -nostdinc++ standing with nothing to
+# replace what it had just switched off -- harfbuzz then failed to find
+# <cassert>.
 BUILD_ENV=$(cat <<EOF
 export MACOSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET
 export COMMAND_MODE=unix2003
-export PATH="$best_llvm_path/bin:$BREW_PREFIX/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$clang_path/bin:$pkg_mgr_path/usr/bin:/bin:/usr/sbin:/sbin"
+export SDKROOT="$sdk_path"
 
 export CC="$clang_path/bin/clang $target_build_arch"
 export CPP="$clang_path/bin/clang -E $target_build_arch"
 export CXX="$clang_path/bin/clang++ $target_build_arch"
 export ARCHFLAGS="$target_build_arch"
 export CPPFLAGS="-DICONV_CONST="
-export CFLAGS="-F$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wno-error=incompatible-function-pointer-types -fpermissive -Wno-error=unguarded-availability"
-export CXXFLAGS="-F$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wno-error=unguarded-availability -nostdinc++ -isystem $xcode_path/Platforms/MacOSX.platform/Developer//SDKs/MacOSX.sdk/usr/include/c++/v1 -isystem $xcode_path/Platforms/MacOSX.platform/Developer//SDKs/MacOSX.sdk/usr/include"
-export OBJCXXFLAGS="-F$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wno-error=unguarded-availability"
-export LDFLAGS="-L\"\$BUILD_ROOT/root/lib\" -L$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib -F$xcode_path/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wl,-no_compact_unwind"
+export CFLAGS="-F$sdk_path/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wno-error=incompatible-function-pointer-types -fpermissive -Wno-error=unguarded-availability"
+export CXXFLAGS="-F$sdk_path/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wno-error=unguarded-availability"
+export OBJCXXFLAGS="-F$sdk_path/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wno-error=unguarded-availability"
+export LDFLAGS="-L\"\$BUILD_ROOT/root/lib\" -L$sdk_path/usr/lib -F$sdk_path/System/Library/Frameworks -framework Carbon -framework Foundation -framework CoreServices -framework SystemConfiguration -Wno-unused-command-line-argument -Wl,-no_compact_unwind"
 
 export UUID_CFLAGS="-I\"\$BUILD_ROOT/root/stow/libuuid/include\""
 export UUID_LIBS="-L\"\$BUILD_ROOT/root/stow/libuuid/lib\" -luuid"
@@ -157,11 +201,39 @@ export BUILD_ENV
 
 export TAR=tar
 
+if [ -f /bin/dash ]; then
+    export DASH=/bin/dash
+fi
+
 if [ "$target_cpu" = i386 ]; then
+    cross_build=1
     export CONFIGURE_REQUIRED_ARGS='--host=i386-apple-darwin --build=x86_64-apple-darwin'
-elif [ -n "$intel_target" ]; then
-    export CONFIGURE_REQUIRED_ARGS='--host=x86_64-apple-darwin --build=arm64-apple-darwin'
-    export CMAKE_BASE_ARGS="-DCMAKE_OSX_ARCHITECTURES=x86_64"
+elif [ -n "$arm64_host" ] && [ -n "$intel_target" ]; then
+    cross_build=1
+    export CONFIGURE_REQUIRED_ARGS='--host=x86_64-apple-darwin --build=aarch64-apple-darwin'
+    export CMAKE_BASE_ARGS="$CMAKE_BASE_ARGS -DCMAKE_OSX_ARCHITECTURES=x86_64"
+    arch_cross_build=1
+elif [ -n "$intel_host" ] && [ -n "$arm64_target" ]; then
+    cross_build=1
+    export CONFIGURE_REQUIRED_ARGS='--host=aarch64-apple-darwin --build=x86_64-apple-darwin'
+    export CMAKE_BASE_ARGS="$CMAKE_BASE_ARGS -DCMAKE_OSX_ARCHITECTURES=arm64"
+    arch_cross_build=1
+fi
+
+# An x86_64 build on ARM64 must not lean on Rosetta, which Apple is winding
+# down and which may not be installed at all, any more than an ARM64 build on
+# Intel can run what it compiles.  Nothing built for the target may be run
+# during the build, so keep its executables out of the build root's bin.
+#
+# Homebrew's and MacPorts' libraries are built for the host only, so CMake must
+# not settle on one of them -- /opt/local/lib/libbz2.a, say, which it finds
+# through PATH and the prefix cmake itself lives in, and which the linker then
+# skips as the wrong architecture.  The SDK's own libraries cover every
+# architecture; search them before anything outside the build root.
+if [ -n "$arch_cross_build" ]; then
+    export CROSS_SKIP_TARGET_EXECUTABLES=1
+
+    export CMAKE_BASE_ARGS="$CMAKE_BASE_ARGS -DCMAKE_LIBRARY_PATH=$sdk_path/usr/lib"
 fi
 
 . "$(dirname "$0")/../builder/core.sh"
@@ -170,19 +242,27 @@ fi
 BUILD_ENV=$(printf '%s' "$BUILD_ENV" | sed 's/ -lm / /g')
 export BUILD_ENV
 
-for dist in XML-Parser c2man cmake cmake ccache flex getopt glib graphviz libffi libgcrypt libsecret m4 ninja python2 shared-mime-info swig; do
+# wxrc runs on the build machine, so a cross build cannot use the one the
+# wxwidgets dist just compiled for the target.  Take the package manager's
+# instead -- installdeps and the core deps both install a wx that provides it.
+if [ -n "$cross_build" ]; then
+    for wxrc_dir in "$MACPORTS_PREFIX" "$BREW_PREFIX"; do
+        [ -n "$wxrc_dir" ] || continue
+
+        if [ -x "$wxrc_dir/bin/wxrc" ]; then
+            PROJECT_ARGS="$PROJECT_ARGS -DWXRC='$wxrc_dir/bin/wxrc'"
+            break
+        fi
+    done
+fi
+
+# curl and openssl: the updater downloads through NSURLSession here
+# (wxWebRequest or its own), and nothing else links them.
+for dist in XML-Parser c2man cmake cmake ccache flex getopt glib graphviz libffi libgcrypt libgpg-error libsecret m4 ninja python2 shared-mime-info swig xorg-macros flac curl openssl; do
     table_line_remove DISTS $dist
 done
 
 table_line_replace DIST_PREFIX libuuid /usr/stow/libuuid
-
-if [ "$target_cpu" = i386 ]; then
-    table_line_replace DIST_CONFIGURE_OVERRIDES openssl './Configure darwin-i386-cc no-shared --prefix=/usr --openssldir=/etc/ssl'
-elif [ "$target_cpu" = ARM64 ]; then
-    table_line_replace DIST_CONFIGURE_OVERRIDES openssl "./Configure darwin64-arm64-cc no-shared --prefix=/usr --openssldir=/etc/ssl"
-else
-    table_line_replace DIST_CONFIGURE_OVERRIDES openssl "./Configure darwin64-${target_cpu}-cc no-shared --prefix=/usr --openssldir=/etc/ssl"
-fi
 
 stdint_h=
 
@@ -194,16 +274,7 @@ else
     die "Can't find macOS SDK 'stdint.h'"
 fi
 
-table_line_append DIST_EXTRA_CFLAGS libogg    "-include $stdint_h"
-
-table_line_append DIST_EXTRA_CFLAGS libvorbis "-include $stdint_h"
-
-table_line_append DIST_EXTRA_CFLAGS libtheora "-include $stdint_h"
-
 table_line_append DIST_EXTRA_CFLAGS ffmpeg    "-include $stdint_h"
-
-# -Wl,-no_compact_unwind must be passed in LDFLAGS to openssl
-table_line_append DIST_MAKE_ARGS openssl "LDFLAGS=\"\$LDFLAGS\""
 
 # these are only applicable for cross-compiling to 32 bits
 if [ "$target_cpu" = i386 ]; then
@@ -218,30 +289,37 @@ if [ "$target_cpu" = i386 ]; then
     table_line_append DIST_ARGS libicu '--host= --build='
 fi
 
-table_line_replace DIST_CONFIGURE_TYPES libmodplug autoreconf
-table_line_append  DIST_PRE_BUILD       libmodplug " \
-    sed -i.bak '/-mmacosx-version-min=/d' configure.ac; \
-    sed -i.bak 's/-lstdc++/-lc++/g' libmodplug.pc.in; \
-"
-
-table_line_append DIST_PRE_BUILD libzmq "sed -i.bak 's/-lstdc++/-lc++/g' src/libzmq.pc.in"
 table_line_append DIST_PRE_BUILD ffmpeg "sed -i.bak 's/-lstdc++/-lc++/g' configure"
+
+# giflib's default target builds shared libraries and the gif utilities, and we
+# want neither -- this build is static only.  The dylib link fails outright on
+# macOS anyway: libutil calls GifErrorString from libgif and the Makefile links
+# the two against nothing, which ld tolerates for an ELF .so but not for a
+# Mach-O dylib.  Build and install just the static libraries.  install-* is
+# named explicitly because giflib's plain 'install' target depends on 'all'.
+table_line_replace DIST_MAKE_ARGS       giflib static-lib
+table_line_replace DIST_INSTALL_TARGETS giflib 'install-static-lib install-include'
 
 # For a 10.7 target:
 #table_line_replace DISTS wxwidgets "https://github.com/wxWidgets/wxWidgets/releases/download/v3.0.5.1/wxWidgets-3.0.5.1.tar.bz2 lib/libwx_baseu-3.0*.a"
-
-table_line_append DIST_ARGS libmodplug "CC=clang++ CXX=clang++"
-
-table_line_append DIST_PRE_BUILD libvpx " \
-    sed -E -i.bak 's/(-mmacosx-version-min=)[[:digit:].]+/\1'\$MACOSX_DEPLOYMENT_TARGET'/g' build/make/configure.sh; \
-"
 
 table_line_append DIST_CONFIGURE_OVERRIDES ffmpeg "--disable-videotoolbox --extra-ldflags='-framework CoreText'"
 
 #table_line_append DIST_PATCHES ffmpeg "-p0 https://gist.githubusercontent.com/rkitover/db75d083b74617b186eec11965c1da74/raw/20da2f8c6d8c02ce284096c5e805ae671351cc6e/ffmpeg-macos10-7.patch"
 
-if [ -n "$APPLE_SILICON" ] && [ "$target_cpu" != ARM64 ]; then
-    table_line_append DIST_CONFIGURE_OVERRIDES ffmpeg '--disable-asm'
+# Set up cross-compiles between ARM64 and x86_64, in either direction.
+if [ -n "$arch_cross_build" ]; then
+    if [ -n "$arm64_target" ]; then
+        ffmpeg_arch=aarch64
+    else
+        ffmpeg_arch=x86_64
+    fi
+
+    table_line_remove DIST_FLAGS               libpng
+
+    table_line_append DIST_FLAGS               gettext       no_install_bin
+
+    table_line_append DIST_CONFIGURE_OVERRIDES ffmpeg        "--enable-cross-compile --arch=$ffmpeg_arch"
 fi
 
 builder "$@"

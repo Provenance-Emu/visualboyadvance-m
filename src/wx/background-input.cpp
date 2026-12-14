@@ -1,10 +1,20 @@
 #include "background-input.h"
 
+#include <atomic>
+#include <unordered_map>
+
+// The wx headers must come before the platform ones. windows.h turns
+// GetClassInfo and CreateDialog into macros, and wx declares methods of both
+// names -- GetClassInfo virtually, via wxDECLARE_DYNAMIC_CLASS -- so parsing
+// wx after windows.h silently gives this file a vtable one slot longer than
+// every other translation unit's.
+#include "wx/wxvbam.h"
+
 #if defined(__WXMSW__)
 
 #include <windows.h>
 
-#elif defined(__WXMAC__)
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
 #else  // defined(__WXGTK__)
 
 #include <X11/Xlib.h>
@@ -13,8 +23,6 @@
 #include "wx/wayland.h"
 
 #endif  // defined(__WXMSW__)
-
-#include <unordered_map>
 
 #undef  NO_ERROR
 #define NO_ERROR  (wxThread::ExitCode)0
@@ -259,7 +267,7 @@ int VKToWX(WXWORD vk, WXLPARAM lParam, wchar_t *uc)
     return wxk;
 }
 
-#elif defined(__WXMAC__)
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
 
 #else // defined(__WXGTK__)
 
@@ -271,7 +279,7 @@ static const std::unordered_map<unsigned, int> kKeyMap = {
     #include "x11keymap.h"
 };
 
-int wxCharCodeXToWX(unsigned long keySym)
+int wxCharCodeXToWX_vbam(unsigned long keySym)
 {
     int id;
     switch (keySym)
@@ -460,7 +468,7 @@ int wxCharCodeXToWX(unsigned long keySym)
 
 int wxUnicodeCharXToWX(unsigned long keySym)
 {
-    int id = wxCharCodeXToWX(keySym);
+    int id = wxCharCodeXToWX_vbam(keySym);
 
     /* first check for Latin-1 characters (1:1 mapping) */
     if (id != WXK_NONE)
@@ -489,10 +497,10 @@ protected:
     virtual wxThread::ExitCode CheckKeyboard();
     virtual void Cleanup();
 private:
-    wxEvtHandler *handler;
+    [[maybe_unused]] wxEvtHandler *handler;
 #if defined(__WXMSW__)
     SHORT previousState[0xFF];
-#elif defined(__WXMAC__)
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
 #else // defined(__WXGTK__)
     Display *x11display = NULL;
     char previousState[32];
@@ -513,7 +521,7 @@ wxThread::ExitCode BackgroundInput::Setup()
     for (int i = 0x08; i < 0xFF; ++i) {
         previousState[i] = GetAsyncKeyState(i);
     }
-#elif defined(__WXMAC__)
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
     wxLogError(wxT("Yet to be implemented!"));
     return ANY_ERROR;
 #else // defined(__WXGTK__)
@@ -535,10 +543,129 @@ wxThread::ExitCode BackgroundInput::Setup()
     return NO_ERROR;
 }
 
+// Returns true if our process owns the foreground window. Used in place
+// of wxWindow::FindFocus() in this thread because FindFocus calls
+// ::GetFocus() which is per-thread on Windows; from this background
+// thread it always returns NULL, making the bg-input thread think the
+// app was unfocused and synthesize keyboard events while the user was
+// actively playing — which broke modifier tracking and made hotkeys
+// like Shift+F1 fire as F1 alone (because synthetic events have
+// m_shiftDown=false even when Shift is genuinely held).
+#if defined(__WXMSW__)
+static bool AppIsForeground()
+{
+    HWND fg = ::GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(fg, &pid);
+    return pid == ::GetCurrentProcessId();
+}
+#endif
+
+// Returns true if emulation is currently paused. Used to skip queueing
+// synthesized key events from this thread while paused. Without this
+// gate, events synthesized during a pause sit in the wx event queue and
+// dispatch on the main thread AFTER GameArea::Resume() flips paused to
+// false — at which point sync_sink_ (in wxvbamApp's KeyboardInputHandler
+// wiring) observes paused==false and writes to joypads_, causing buttons
+// to register on the very first frame after unpause for keys the user
+// never pressed in our window. The symptom is most visible with modifier
+// keys (Ctrl/Alt/Shift) because users typically hold modifiers across
+// the pause/resume boundary while doing host-OS shortcuts; non-modifier
+// keys self-cancel because both DOWN and UP usually queue and dispatch
+// while still paused.
+//
+// Reads MainFrame::IsPaused() rather than GameArea::paused because the
+// latter is protected and we don't want to add a getter just for this.
+// MainFrame::IsPaused returns (paused && !pause_next) || dialog_opened,
+// which covers menu/hotkey-pause and any open dialog. The one case it
+// does NOT cover is a single-frame step via NextFrame (paused=true AND
+// pause_next=true → IsPaused returns false), but that state lives for
+// only one frame (~16ms) and the chance of a bg-input poll synthesizing
+// an event in exactly that window AND the event mattering on resume is
+// negligible. The check is racy by design (no lock; bool read from
+// another thread). The race window collapses from ~10ms+ (queue dwell
+// time before the main loop drains it) to microseconds (the gap
+// between reading paused and calling QueueEvent), which is below the
+// granularity of any user pause/resume action. The sync_sink-side
+// check in wxvbamApp's lambda remains as a second-line defense.
+static bool IsEmuPaused()
+{
+    return wxGetApp().frame && wxGetApp().frame->IsPaused();
+}
+
+namespace {
+// Set from the UI thread on focus loss, consumed by the poll thread. An atomic
+// flag rather than clearing previousState directly, which the poll thread owns.
+std::atomic<bool> g_reset_state_snapshot{false};
+}  // namespace
+
+// A synthesised key event has to report the modifier state the same way a real
+// one does. Filling in only the key code leaves it claiming no modifiers are
+// held, and the input handler reads that as every modifier having just been
+// released -- which drops whatever is held at the time, so a modifier used as a
+// fire button stops firing the moment any other key is polled.
+#if defined(__WXMSW__)
+namespace {
+void SetModifierStateFromHardware(wxKeyEvent* event) {
+    event->SetControlDown((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+    event->SetShiftDown((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+    event->SetAltDown((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+}
+}  // namespace
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
+// No polling on these, so nothing to synthesise.
+#else  // defined(__WXGTK__)
+namespace {
+// keymap is the vector XQueryKeymap has already filled in, so the answer is
+// there without another round trip.
+void SetModifierStateFromKeymap(wxKeyEvent* ev, Display* dpy,
+                                const char* keymap) {
+    const auto held = [&](KeySym sym) {
+        const KeyCode code = XKeysymToKeycode(dpy, sym);
+        return code != 0 && (keymap[code >> 3] & (1 << (code & 7))) != 0;
+    };
+    ev->SetControlDown(held(XK_Control_L) || held(XK_Control_R));
+    ev->SetShiftDown(held(XK_Shift_L) || held(XK_Shift_R));
+    ev->SetAltDown(held(XK_Alt_L) || held(XK_Alt_R));
+}
+}  // namespace
+#endif  // defined(__WXMSW__)
+
+void resetBackgroundInputStateSnapshot()
+{
+    g_reset_state_snapshot.store(true, std::memory_order_relaxed);
+}
+
 wxThread::ExitCode BackgroundInput::CheckKeyboard()
 {
+#if defined(__WXMSW__)
+    // No foreground early-out on Windows. A low-level keyboard hook in another
+    // process -- Steam Link's desktop streaming installs one -- can swallow a
+    // WM_KEYUP before it reaches our HWND, and the key stays latched until it is
+    // tapped again. GetAsyncKeyState reads the hardware state, so polling it
+    // while foreground catches the release within one interval. KEY_DOWN stays
+    // gated on !AppIsForeground() below so ordinary typing is unaffected.
+    if (g_reset_state_snapshot.exchange(false, std::memory_order_relaxed)) {
+        for (int i = 0x08; i < 0xFF; ++i) {
+            previousState[i] = 0;
+        }
+    }
+#else
     if (wxWindow::FindFocus()) {
         // if the app has focus, do nothing
+        return NO_ERROR;
+    }
+#endif
+    // Skip the entire poll-and-synthesize pass while paused. Returning
+    // here without updating previousState is intentional: when emulation
+    // resumes, the next poll sees current hardware state vs. whatever
+    // previousState was when we last ran (i.e., before pause), and any
+    // keys held continuously across the pause register as fresh DOWN
+    // transitions — which is exactly what we want, because Pause()
+    // calls emulated_gamepad_.Reset() and the user expects the joypad
+    // state on resume to reflect what they're actually holding now.
+    if (IsEmuPaused()) {
         return NO_ERROR;
     }
 #if defined(__WXMSW__)
@@ -547,25 +674,43 @@ wxThread::ExitCode BackgroundInput::CheckKeyboard()
         if (bits == previousState[i]) continue;
         wchar_t uc = 0;
         int xKeySym = VKToWX(i, 0, &uc);
+        // Skip keys that don't map to a wx key code. Windows reports both
+        // the generic VK (VK_CONTROL/VK_SHIFT/VK_MENU) AND the L/R variants
+        // (VK_LCONTROL/VK_RCONTROL/VK_LSHIFT/VK_RSHIFT/VK_LMENU/VK_RMENU)
+        // as pressed when a modifier is held; only the generic VKs are in
+        // kSpecialKeys so the L/R variants produce WXK_NONE here. Queueing
+        // a wxKeyEvent for them is meaningless and previously caused the
+        // keyboard input handler to think the user had released the
+        // modifier, leaving joypad buttons stuck.
+        if (xKeySym == WXK_NONE) {
+            previousState[i] = bits;
+            continue;
+        }
         // virtual key "i" is pressed
         if ((bits & 0x8000) && (previousState[i] & 0x8000) == 0) {
-            if (handler && !wxWindow::FindFocus()) {
+            if (handler && !AppIsForeground()) {
                 wxKeyEvent* event = new wxKeyEvent(wxEVT_KEY_DOWN);
                 event->m_keyCode = xKeySym;
+                SetModifierStateFromHardware(event);
                 handler->QueueEvent(event);
             }
         }
         // virtual key "i" is released
+        // Not gated on !AppIsForeground(): this is the recovery path for a
+        // release that never arrived as a window message. A duplicate release
+        // is harmless -- the shortcut branch of FilterEvent only acts on
+        // presses, so this just clears an already-clear button.
         else if (((bits & 0x8000) == 0) && (previousState[i] & 0x8000)) {
-            if (handler && !wxWindow::FindFocus()) {
+            if (handler) {
                 wxKeyEvent* event = new wxKeyEvent(wxEVT_KEY_UP);
                 event->m_keyCode = xKeySym;
+                SetModifierStateFromHardware(event);
                 handler->QueueEvent(event);
             }
         }
         previousState[i] = bits;
     }
-#elif defined(__WXMAC__)
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
 #else // defined(__WXGTK__)
     XQueryKeymap(x11display, currentState);
     for (int i = 0; i < 32; ++i) {
@@ -590,6 +735,15 @@ wxThread::ExitCode BackgroundInput::CheckKeyboard()
                             wxKeyEvent ev(wxEVT_KEY_DOWN);
                             ev.m_uniChar = xKeySym;
                             ev.m_keyCode = xKeySym;
+                            // The raw keysym, which is what tells left from
+                            // right: the handler reads GetRawKeyCode() to pick
+                            // between kKeyModLeftControl and its right-hand
+                            // twin, and without it a polled modifier comes back
+                            // as the generic one and misses a binding made
+                            // against the specific side.
+                            ev.m_rawCode = static_cast<wxUint32>(kSym);
+                            SetModifierStateFromKeymap(&ev, x11display,
+                                                       currentState);
                             handler->AddPendingEvent(ev);
                         }
                     }
@@ -608,6 +762,15 @@ wxThread::ExitCode BackgroundInput::CheckKeyboard()
                             wxKeyEvent ev(wxEVT_KEY_UP);
                             ev.m_uniChar = xKeySym;
                             ev.m_keyCode = xKeySym;
+                            // The raw keysym, which is what tells left from
+                            // right: the handler reads GetRawKeyCode() to pick
+                            // between kKeyModLeftControl and its right-hand
+                            // twin, and without it a polled modifier comes back
+                            // as the generic one and misses a binding made
+                            // against the specific side.
+                            ev.m_rawCode = static_cast<wxUint32>(kSym);
+                            SetModifierStateFromKeymap(&ev, x11display,
+                                                       currentState);
                             handler->AddPendingEvent(ev);
                         }
                     }
@@ -625,7 +788,7 @@ wxThread::ExitCode BackgroundInput::CheckKeyboard()
 void BackgroundInput::Cleanup()
 {
 #if defined(__WXMSW__)
-#elif defined(__WXMAC__)
+#elif defined(__WXMAC__) || defined(__WXQT__) || defined(__WXRETRO68__)
 #else // defined(__WXGTK__)
     if (x11display) {
         XCloseDisplay(x11display);
@@ -652,6 +815,13 @@ BackgroundInput *input = NULL;
 
 void enableKeyboardBackgroundInput(wxEvtHandler* handler)
 {
+#if !wxUSE_THREADS || defined(__WXRETRO68__)
+    // Polled from a thread, and wxRetro68 has none without pthreads-retro68;
+    // with it, there is no global keyboard poll for classic Mac OS yet (Setup()
+    // would only report so from the thread), so stay quiet as before.
+    (void)handler;
+    return;
+#endif
     if (input) return;
     input = new BackgroundInput(handler);
     if (input->Run() != wxTHREAD_NO_ERROR)

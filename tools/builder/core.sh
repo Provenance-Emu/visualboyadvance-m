@@ -9,7 +9,25 @@ export TAR="${TAR:-tar --force-local}"
 export CURL="${CURL:-curl --insecure}"
 export PERL_MAKE="${PERL_MAKE:-make}"
 
+if [ -z "$DASH" ]; then
+    if command -v dash >/dev/null; then
+        DASH=dash
+    else
+        DASH=/bin/sh
+    fi
+fi
+
 [ -n "$BUILD_ENV" ] && eval "$BUILD_ENV"
+
+pkg_mgr_man_path=
+
+if [ -n "$BREW_PREFIX" ]; then
+    pkg_mgr_man_path="$pkg_mgr_man_path:$BREW_PREFIX/share/man"
+fi
+
+if [ -n "$MACPORTS_PREFIX" ]; then
+    pkg_mgr_man_path="$pkg_mgr_man_path:$MACPORTS_PREFIX/share/man"
+fi
 
 BUILD_ENV=$BUILD_ENV$(cat <<EOF
 
@@ -20,23 +38,41 @@ export CXX="\${CXX:-g++}"
 
 export CC_FOR_BUILD=gcc
 
-case "\$CC" in
-    ccache*)
-        :
-        ;;
-    *)
-        if command -v ccache >/dev/null; then
-            case "\$CMAKE_REQUIRED_ARGS" in
-                *ccache*)
-                    :
-                    ;;
-                *)
-                    CMAKE_REQUIRED_ARGS="\$CMAKE_REQUIRED_ARGS -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
-                    ;;
-            esac
-        fi
-        ;;
-esac
+# ccache goes into CC itself, from configure onwards, rather than onto the
+# make line.  It has to be there when configure runs: libtool records CC as
+# configure saw it and works out the language tag by matching the head of each
+# compile command against it, and a hand-written Makefile that calls libtool
+# without an explicit --tag -- libiconv's, for one -- then dies with "unable to
+# infer tagged configuration" the moment the compiler gains a prefix it has not
+# seen.  Automake emits --tag=CC itself and does not care, but plenty of dists
+# here are not automake.
+_ccache=\$(command -v ccache 2>/dev/null || :)
+
+if [ -n "\$_ccache" ]; then
+    case "\$CC" in
+        ccache\ *|*/ccache\ *)
+            :
+            ;;
+        *)
+            CC="\$_ccache \$CC"
+            CXX="\$_ccache \$CXX"
+            ;;
+    esac
+
+    # cmake cannot take a compiler with a prefix attached, so it gets ccache as
+    # a launcher instead and the bare path is unpicked from CC where the dist
+    # is configured.
+    case "\$CMAKE_REQUIRED_ARGS" in
+        *ccache*)
+            :
+            ;;
+        *)
+            CMAKE_REQUIRED_ARGS="\$CMAKE_REQUIRED_ARGS -DCMAKE_C_COMPILER_LAUNCHER=\$_ccache -DCMAKE_CXX_COMPILER_LAUNCHER=\$_ccache"
+            ;;
+    esac
+fi
+
+export CC CXX
 
 export CPPFLAGS="-isystem \$BUILD_ROOT/root/include $CPPFLAGS${CPPFLAGS:+ } -DCURL_STATICLIB -DGRAPHITE2_STATIC -DFLOAT_APPROX -Diconv=libiconv -Diconv_open=libiconv_open -Diconv_close=libiconv_close"
 export CFLAGS="$CFLAGS${CFLAGS:+ }-fPIC -L\$BUILD_ROOT/root/lib -pthread -lm -O3 -ffast-math -pipe -Wno-error=implicit-int"
@@ -64,6 +100,7 @@ esac
 
 export CMAKE_PREFIX_PATH="\${CMAKE_PREFIX_PATH:-\$BUILD_ROOT/root}"
 export PKG_CONFIG_PATH="\$BUILD_ROOT/root/lib/pkgconfig:\$BUILD_ROOT/root/share/pkgconfig"
+export PKG_CONFIG_LIBDIR="\$BUILD_ROOT/root/lib/pkgconfig:\$BUILD_ROOT/root/share/pkgconfig"
 
 export LIBRARY_PATH="\$BUILD_ROOT/root/lib"
 export LD_LIBRARY_PATH="\$BUILD_ROOT/root/lib"
@@ -86,7 +123,7 @@ case "\$PATH" in
         ;;
 esac
 
-export MANPATH="\$BUILD_ROOT/root/man:\$BUILD_ROOT/root/share/man:/usr/share/man:/usr/local/share/man:$BREW_PREFIX/share/man"
+export MANPATH="\$BUILD_ROOT/root/man:\$BUILD_ROOT/root/share/man:/usr/share/man:/usr/local/share/man$pkg_mgr_man_path"
 
 export XML_CATALOG_FILES="\$(cygpath -m "\$BUILD_ROOT/root/etc/xml/catalog.xml" 2>/dev/null)"
 
@@ -107,96 +144,45 @@ export BUILD_ENV
 
 ORIG_PATH=$PATH
 
-PRE_BUILD_DISTS="$PRE_BUILD_DISTS bzip2 xz 7zip"
+#PRE_BUILD_DISTS="$PRE_BUILD_DISTS bzip2 xz 7zip"
 
 DISTS=$DISTS'
-    bzip2           ftp://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz                                           lib/libbz2.a
-    xz              https://tukaani.org/xz/xz-5.8.1.tar.gz                                                      lib/liblzma.a
-    7zip            https://7-zip.org/a/7z2501-src.tar.xz                                                       bin/7z
-    autoconf        https://ftp.gnu.org/gnu/autoconf/autoconf-2.72.tar.xz                                       bin/autoconf
-    autoconf-archive http://gnu.askapache.com/autoconf-archive/autoconf-archive-2024.10.16.tar.xz               share/aclocal/ax_check_gl.m4
-    automake        https://ftp.gnu.org/gnu/automake/automake-1.18.tar.xz                                       bin/automake
-    libtool         https://ftp.gnu.org/gnu/libtool/libtool-2.5.4.tar.xz                                        bin/libtool
-    libiconv        https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.18.tar.gz                                   lib/libiconv.a
-    zlib-ng         https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.2.5.tar.gz                           lib/libz.a
-    openssl         https://github.com/openssl/openssl/releases/download/openssl-3.6.0/openssl-3.6.0.tar.gz     lib/libssl.a
-    libunistring    https://ftp.gnu.org/gnu/libunistring/libunistring-1.4.1.tar.xz                              lib/libunistring.a
-    libpsl          https://github.com/rockdaboot/libpsl/archive/refs/heads/master.zip                          lib/libpsl.a
+    xz              https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.gz              lib/liblzma.a
+    libiconv        https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.19.1.tar.gz                                 lib/libiconv.a
+    zlib-ng         https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz                           lib/libz.a
+    libunistring    https://ftp.gnu.org/gnu/libunistring/libunistring-1.5.tar.xz                                lib/libunistring.a
     zstd            https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz                 lib/libzstd.a
-    curl            https://github.com/curl/curl/releases/download/curl-8_16_0/curl-8.16.0.tar.bz2              lib/libcurl.a
-    cmake           https://github.com/Kitware/CMake/releases/download/v4.1.2/cmake-4.1.2.tar.gz                bin/cmake
-    libdeflate      https://github.com/ebiggers/libdeflate/releases/download/v1.24/libdeflate-1.24.tar.gz       lib/libdeflate.a
-    hiredis         https://github.com/redis/hiredis/archive/refs/tags/v1.3.0.tar.gz                            lib/libhiredis.a
-    ccache          https://github.com/ccache/ccache/releases/download/v4.12.1/ccache-4.12.1.tar.xz             bin/ccache
-    m4              http://ftp.gnu.org/gnu/m4/m4-1.4.20.tar.xz                                                  bin/m4
-    xorg-macros     https://xorg.freedesktop.org/releases/individual/util/util-macros-1.20.2.tar.xz             share/pkgconfig/xorg-macros.pc
-    help2man        https://ftp.gnu.org/gnu/help2man/help2man-1.49.3.tar.xz                                     bin/help2man
-    gettext         http://ftp.gnu.org/pub/gnu/gettext/gettext-0.26.tar.xz                                      lib/libintl.a
-    getopt          http://frodo.looijaard.name/system/files/software/getopt/getopt-1.1.6.tar.gz                bin/getopt
-    gsed            http://ftp.gnu.org/gnu/sed/sed-4.9.tar.xz                                                   bin/sed
-    bison           https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz                                            bin/bison
-    texinfo         http://mirrors.ocf.berkeley.edu/gnu/texinfo/texinfo-7.2.tar.gz                              bin/makeinfo
-    flex            https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz                   bin/flex
-    gperf           http://ftp.gnu.org/pub/gnu/gperf/gperf-3.3.tar.gz                                           bin/gperf
-    libicu          https://github.com/unicode-org/icu/releases/download/release-78.1rc/icu4c-78.1rc-sources.tgz lib/libicud*t*.a
-    pkgconf         https://github.com/pkgconf/pkgconf/archive/refs/tags/pkgconf-2.5.1.tar.gz                   bin/pkgconf
-    nasm            https://github.com/netwide-assembler/nasm/archive/refs/tags/nasm-3.01.tar.gz                bin/nasm
-    pcre            https://downloads.sourceforge.net/project/pcre/pcre/8.45/pcre-8.45.tar.bz2                  lib/libpcre.a
-    pcre2           https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.46/pcre2-10.46.tar.bz2     lib/libpcre2-posix.a
-    libffi          https://github.com/libffi/libffi/releases/download/v3.5.2/libffi-3.5.2.tar.gz               lib/libffi.a
-    c2man           https://github.com/fribidi/c2man/archive/577ed4095383ef5284225d45709e6b5f0598a064.tar.gz    bin/c2man
-    libxml2         https://gitlab.gnome.org/GNOME/libxml2/-/archive/v2.15.1/libxml2-v2.15.1.tar.bz2            lib/libxml2.a
-    libxslt         https://gitlab.gnome.org/GNOME/libxslt/-/archive/v1.1.43/libxslt-v1.1.43.tar.bz2            lib/libxslt.a
-    XML-NamespaceSupport https://cpan.metacpan.org/authors/id/P/PE/PERIGRIN/XML-NamespaceSupport-1.12.tar.gz    perl5/lib/perl5/XML/NamespaceSupport.pm
-    XML-SAX-Base    https://cpan.metacpan.org/authors/id/G/GR/GRANTM/XML-SAX-Base-1.09.tar.gz                   perl5/lib/perl5/XML/SAX/Base.pm
-    XML-SAX         https://cpan.metacpan.org/authors/id/G/GR/GRANTM/XML-SAX-1.02.tar.gz                        perl5/lib/perl5/XML/SAX.pm
-    docbook2x       https://downloads.sourceforge.net/docbook2x/docbook2X-0.8.8.tar.gz  bin/docbook2man
-    expat           https://github.com/libexpat/libexpat/releases/download/R_2_7_3/expat-2.7.3.tar.xz           lib/libexpat.a
-    libpng          https://sourceforge.net/projects/libpng/files/libpng16/1.6.50/libpng-1.6.50.tar.xz           lib/libpng.a
-    libjpeg-turbo   https://github.com/libjpeg-turbo/libjpeg-turbo/archive/3.1.2.tar.gz                         lib/libjpeg.a
-    libtiff         https://download.osgeo.org/libtiff/tiff-4.7.1.tar.xz                                        lib/libtiff.a
-#    libcroco        http://ftp.gnome.org/pub/gnome/sources/libcroco/0.6/libcroco-0.6.13.tar.xz                  lib/libcroco-0.6.a
+    libdeflate      https://github.com/ebiggers/libdeflate/releases/download/v1.26/libdeflate-1.26.tar.gz       lib/libdeflate.a
+    gettext         http://ftp.gnu.org/pub/gnu/gettext/gettext-1.0.tar.xz                                       lib/libintl.a
+    pcre2           https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2     lib/libpcre2-posix.a
+    libffi          https://github.com/libffi/libffi/releases/download/v3.8.0/libffi-3.8.0.tar.gz               lib/libffi.a
+    expat           https://github.com/libexpat/libexpat/releases/download/R_2_9_0/expat-2.9.0.tar.xz           lib/libexpat.a
+    openssl         https://github.com/openssl/openssl/releases/download/openssl-3.6.0/openssl-3.6.0.tar.gz     lib/libssl.a
+    curl            https://curl.se/download/curl-8.17.0.tar.xz                                                 lib/libcurl.a
+    libxml2         https://gitlab.gnome.org/GNOME/libxml2/-/archive/v2.15.4/libxml2-v2.15.4.tar.bz2            lib/libxml2.a
+    libpng          https://sourceforge.net/projects/libpng/files/libpng16/1.6.59/libpng-1.6.59.tar.xz          lib/libpng.a
+    libjpeg-turbo   https://github.com/libjpeg-turbo/libjpeg-turbo/archive/3.2.1.tar.gz                         lib/libjpeg.a
+    libtiff         https://download.osgeo.org/libtiff/tiff-4.7.2.tar.xz                                        lib/libtiff.a
     libuuid         https://downloads.sourceforge.net/project/libuuid/libuuid-1.0.3.tar.gz                      lib/libuuid.a
-    freetype        https://gitlab.freedesktop.org/freetype/freetype/-/archive/VER-2-14-1/freetype-VER-2-14-1.tar.bz2                  lib/libfreetype.a
-    fontconfig      https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.17.1/fontconfig-2.17.1.tar.bz2 lib/libfontconfig.a
-    libgd           https://github.com/libgd/libgd/archive//abaaa9fa6805fc93bcab0efac874da5bfb59fc01.tar.gz     lib/libgd.a
-    dejavu          http://sourceforge.net/projects/dejavu/files/dejavu/2.37/dejavu-fonts-ttf-2.37.tar.bz2      share/fonts/dejavu/DejaVuSansMono.ttf
-    liberation      https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz   share/fonts/liberation/LiberationMono-Regular.ttf
-    urw             https://github.com/ArtifexSoftware/urw-base35-fonts/archive/refs/tags/20200910.tar.gz                 share/fonts/urw/URWBookman-Light.ttf
-    graphviz        https://gitlab.com/graphviz/graphviz/-/archive/14.0.1/graphviz-14.0.1.tar.bz2               bin/dot_static
-    docbook4.2      http://www.docbook.org/xml/4.2/docbook-xml-4.2.zip                                                    share/xml/docbook/schema/dtd/4.2/catalog.xml
-    docbook4.1.2    http://www.docbook.org/xml/4.1.2/docbkx412.zip                                                        share/xml/docbook/schema/dtd/4.1.2/catalog.xml
-    docbook4.3      http://www.docbook.org/xml/4.3/docbook-xml-4.3.zip                                                    share/xml/docbook/schema/dtd/4.3/catalog.xml
-    docbook4.4      http://www.docbook.org/xml/4.4/docbook-xml-4.4.zip                                                    share/xml/docbook/schema/dtd/4.4/catalog.xml
-    docbook4.5      http://www.docbook.org/xml/4.5/docbook-xml-4.5.zip                                                    share/xml/docbook/schema/dtd/4.5/catalog.xml
-    docbook5.0.1    http://www.docbook.org/xml/5.0.1/docbook-5.0.1.zip                                                    share/xml/docbook/schema/dtd/5.0.1/catalog.xml
-    docbook5.1      https://docbook.org/xml/5.1/docbook-v5.1-os.zip                                                       share/xml/docbook/schema/dtd/5.0.1/catalog.xml
-    docbook-xsl     https://downloads.sourceforge.net/project/docbook/docbook-xsl/1.79.1/docbook-xsl-1.79.1.tar.bz2       share/xml/docbook/stylesheet/docbook-xsl/catalog.xml
-    docbook-xsl-ns  https://downloads.sourceforge.net/project/docbook/docbook-xsl-ns/1.79.1/docbook-xsl-ns-1.79.1.tar.bz2 share/xml/docbook/stylesheet/docbook-xsl-ns/catalog.xml
-    xmlto           https://releases.pagure.org/xmlto/xmlto-0.0.29.tar.bz2                                      bin/xmlto
-    python2         https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tar.xz                               bin/python
-    python3         https://www.python.org/ftp/python/3.14.0/Python-3.14.0.tar.xz                               bin/python3
-    swig            https://sourceforge.net/projects/swig/files/swig/swig-4.3.1/swig-4.3.1.tar.gz/download      bin/swig
-    XML-Parser      https://cpan.metacpan.org/authors/id/T/TO/TODDR/XML-Parser-2.47.tar.gz                      perl5/man/man3/XML*Parser.3*
-    intltool        https://launchpad.net/intltool/trunk/0.51.0/+download/intltool-0.51.0.tar.gz                bin/intltoolize
-    ninja           https://github.com/ninja-build/ninja/archive/v1.13.1.tar.gz                                 bin/ninja
-    glib            https://download.gnome.org/sources/glib/2.9/glib-2.9.6.tar.xz                               lib/libglib-2.0.a
-    libgpg-error    https://gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.56.tar.bz2                         lib/libgpg-error.a
-    libgcrypt       https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.11.2.tar.bz2                             lib/libgcrypt.a
-    libsecret       https://gitlab.gnome.org/GNOME/libsecret/-/archive/0.21.7/libsecret-0.21.7.tar.bz2          lib/libsecret-1.a
-    sdl3            https://github.com/libsdl-org/SDL/releases/download/release-3.2.24/SDL3-3.2.24.tar.gz       lib/libSDL3.a
-    faudio          https://github.com/FNA-XNA/FAudio/archive/refs/tags/25.10.tar.gz                            lib/libFAudio.a
-    flac            https://ftp.osuosl.org/pub/xiph/releases/flac/flac-1.5.0.tar.xz                             lib/libFLAC.a
-    harfbuzz        https://github.com/harfbuzz/harfbuzz/releases/download/12.1.0/harfbuzz-12.1.0.tar.xz        lib/libharfbuzz.a
-    shared-mime-info https://gitlab.freedesktop.org/xdg/shared-mime-info/-/archive/2.4/shared-mime-info-2.4.tar.bz2  bin/update-mime-database
+    freetype        https://gitlab.freedesktop.org/freetype/freetype/-/archive/VER-2-15-0/freetype-VER-2-15-0.tar.bz2 lib/libfreetype.a
+    fontconfig      https://gitlab.freedesktop.org/fontconfig/fontconfig/-/archive/2.18.3/fontconfig-2.18.3.tar.bz2 lib/libfontconfig.a
+    glib            https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz                             lib/libglib-2.0.a
+    libgcrypt       https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2                             lib/libgcrypt.a
+    libsecret       https://gitlab.gnome.org/GNOME/libsecret/-/archive/0.21.8.2/libsecret-0.21.8.2.tar.bz2      lib/libsecret-1.a
+    sdl3            https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz       lib/libSDL3.a
+    faudio          https://github.com/FNA-XNA/FAudio/archive/refs/tags/26.10.tar.gz                            lib/libFAudio.a
+    harfbuzz        https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz        lib/libharfbuzz.a
     libmspack       https://github.com/kyz/libmspack/archive/refs/tags/v1.11.tar.gz                             lib/libmspack.a
-    giflib          https://sourceforge.net/projects/giflib/files/giflib-5.2.2.tar.gz/download                  lib/libgif.a
+    giflib          https://sourceforge.net/projects/giflib/files/giflib-6.1.3.tar.gz/download                  lib/libgif.a
     libwebp         https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz                      lib/libwebp.a
-    fmt             https://github.com/fmtlib/fmt/releases/download/12.0.0/fmt-12.0.0.zip                       lib/libfmt.a
-    wxwidgets       https://github.com/wxWidgets/wxWidgets/releases/download/v3.3.1/wxWidgets-3.3.1.tar.bz2     lib/libwx_baseu-3.*.a
+    fmt             https://github.com/fmtlib/fmt/releases/download/12.2.0/fmt-12.2.0.zip                       lib/libfmt.a
+    lua             https://www.lua.org/ftp/lua-5.5.1.tar.gz                                                    lib/liblua.a
+    wxwidgets       https://github.com/wxWidgets/wxWidgets/releases/download/v3.3.4/wxWidgets-3.3.4.tar.bz2     lib/libwx_baseu-3.*.a
     libx264         https://code.videolan.org/videolan/x264/-/archive/master/x264-master.tar.bz2                lib/libx264.a
-    libx265         https://bitbucket.org/multicoreware/x265_git/downloads/x265_4.1.tar.gz                      lib/libx265.a
-    ffmpeg          http://ffmpeg.org/releases/ffmpeg-8.0.tar.xz                                                lib/libavformat.a
+    libx265         https://github.com/Multicorewareinc/x265/releases/download/4.3/x265_4.3.tar.gz              lib/libx265.a
+    ffmpeg          http://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz                                              lib/libavformat.a
+    VulkanHeaders   https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.367.tar.gz            include/vulkan/vulkan.h
+    MoltenVK        https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar        lib/libMoltenVK.a
 '
 
 BUILD_FFMPEG=1
@@ -207,7 +193,9 @@ FFMPEG_DISTS='
     libvpx libx264 libx265 libxavs libzmq libzvbi ffmpeg
 '
 
-PROJECT_ARGS="-DDISABLE_MACOS_PACKAGE_MANAGERS=TRUE -DENABLE_ONLINEUPDATES=ON -DwxWidgets_CONFIG_EXECUTABLE='$BUILD_ROOT/root/bin/wx-config' -DwxWidgets_CONFIG_OPTIONS='--prefix=$BUILD_ROOT/root' -DBUILD_TESTING=NO"
+# Arguments from the environment, such as the nightly builders'
+# -DNIGHTLY_BUILD=TRUE, go to the project's cmake only, not the dependencies'.
+PROJECT_ARGS="${PROJECT_ARGS:+$PROJECT_ARGS }-DDISABLE_MACOS_PACKAGE_MANAGERS=TRUE -DENABLE_ONLINEUPDATES=ON -DENABLE_LUA=ON -DwxWidgets_CONFIG_EXECUTABLE='$BUILD_ROOT/root/bin/wx-config' -DwxWidgets_CONFIG_OPTIONS='--prefix=$BUILD_ROOT/root' -DBUILD_TESTING=OFF -DCMAKE_CXX_FLAGS='-I$BUILD_ROOT/root/include' -DCMAKE_C_FLAGS='-I$BUILD_ROOT/root/include' -DCMAKE_OBJC_FLAGS='-I$BUILD_ROOT/root/include' -DCMAKE_OBJCXX_FLAGS='-I$BUILD_ROOT/root/include'"
 
 : ${PATH_SEP:=':'}
 
@@ -233,7 +221,6 @@ export CMAKE_ARGS="$CMAKE_BASE_ARGS $CMAKE_ARGS $CMAKE_INSTALL_ARGS"
 export MESON_ARGS="$meSON_BASE_ARGS --buildtype release --default-library=static -Ddefault_both_libraries=static $MESON_INSTALL_ARGS"
 
 DIST_PATCHES=$DIST_PATCHES'
-    libx265         https://gist.githubusercontent.com/andyvand/9f9770878c63b6307f0b5384b01967da/raw/738672b9dd3a76c44b2368853f9c862366720416/libx265_cmake_fix.diff
     python3         https://gist.githubusercontent.com/andyvand/d275de733d362bf20a9c0b05f87ff4fc/raw/8d6e1c09fa52611ccf0b959284a6f68596769ba1/python3_configure.diff
     expat           https://gist.githubusercontent.com/andyvand/9c3f7497a68188db7d4be5e276c40d4f/raw/5816ef1bfdcb1f295e7ff0f152c4d6b960919c66/expat_buildconf.diff
     xmlto           https://gist.githubusercontent.com/andyvand/77efa5295baa1269c070b3c55981d30f/raw/59489e29529ebbaaac6df9da72e8da52b6eaf637/xmlto_local.diff
@@ -255,7 +242,6 @@ DIST_CONFIGURE_TYPES="$DIST_CONFIGURE_TYPES
     flex            autoreconf
     pkgconf         autoreconf_noargs
     libffi          autoreconf
-    libgd           cmake
     libpng          autoreconf
     python2         autoreconf
     python3         autoreconf
@@ -264,6 +250,7 @@ DIST_CONFIGURE_TYPES="$DIST_CONFIGURE_TYPES
     libvorbis       autoreconf
     libgpg-error    autoreconf
     libmspack       autoreconf
+    libuuid         autoreconf
     libwebp         cmake
     wxwidgets       cmake
 "
@@ -276,7 +263,8 @@ DIST_PRE_BUILD="$DIST_PRE_BUILD
     getopt          sed -i.bak 's/\\\$(LDFLAGS)\\(.*\\)\$/\\1 \$(LDFLAGS)/' Makefile;
     libpsl          rm -rf list; git clone --depth 1 https://github.com/publicsuffix/list; sed -E -i.bak -e '/subdir[(].tools.[)]/d' meson.build
     libicu          cd source;
-    gettext         sed -i.bak 's/-Wl,--disable-auto-import//' m4/woe32-dll.m4;
+    libmspack       cd libmspack;
+    gettext         sed -i.bak 's/-Wl,--disable-auto-import//' m4/woe32-dll.m4; touch -r m4/woe32-dll.m4.bak m4/woe32-dll.m4;
     expat           sed -i.bak '/doc\\/Makefile/d' configure.ac; \
                     sed -i.bak '/SUBDIRS/{; s/ doc//; }' Makefile.am;
     graphviz        sed -i.bak 's/ -export-symbols/ -Wl,-export-symbols/g' \$(find . -name Makefile.am); \
@@ -289,7 +277,7 @@ DIST_PRE_BUILD="$DIST_PRE_BUILD
                                 s/\\\$(LN_S).*\\\$(SHARED_LIB).*/:/; \
                                 s/@echo.*\\\$(SHARED_LIB).*/@:/; \
                     ' Makefile;
-    libx265         cd source;
+    libx265         cd source; sed -i.bak 's/register uint32_t/uint32_t/' common/md5.cpp;
     libsoxr         rm -rf tests; mkdir tests; touch tests/CMakeLists.txt;
     libvorbis       rm -f autogen.sh;
     XML-SAX         sed -i.bak 's/-MXML::SAX/-Mblib -MXML::SAX/' Makefile.PL;
@@ -321,13 +309,14 @@ DIST_POST_BUILD="$DIST_POST_BUILD
 
 DIST_CONFIGURE_OVERRIDES="$DIST_CONFIGURE_OVERRIDES
     ccache      cmake -G Ninja $CMAKE_INSTALL_ARGS -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 -S .. -B .
-    zlib-ng        ./configure --prefix=/usr --static --zlib-compat
-    openssl     ./config no-shared no-unit-test --prefix=/usr --openssldir=/etc/ssl
-    cmake       ./configure --prefix=/usr --no-qt-gui --parallel=\$NUM_CPUS
+    zlib-ng     $DASH ./configure --prefix=/usr --static --zlib-compat
+    openssl     $DASH ./config no-shared no-unit-test no-docs --prefix=/usr --openssldir=/etc/ssl
+    cmake       $DASH ./configure --prefix=/usr --no-qt-gui --parallel=\$NUM_CPUS
     XML-SAX     echo no | PERL_MM_USE_DEFAULT=0 \"\$perl\" Makefile.PL
-    libvpx      ./configure --disable-shared --enable-static --prefix=/usr --disable-unit-tests --disable-tools --disable-docs --disable-examples
-    libmspack   cd libmspack && \"\$BUILD_ROOT/root/bin/aclocal\" &&  \"\$BUILD_ROOT/root/bin/autoheader\" -I. && \"\$BUILD_ROOT/root/bin/libtoolize\" && \"\$BUILD_ROOT/root/bin/automake\" --add-missing && \"\$BUILD_ROOT/root/bin/autoreconf\" && ./configure --enable-static --disable-shared --prefix=/usr
-    ffmpeg      ./configure --disable-pthreads --disable-shared --enable-static --prefix=/usr --pkg-config-flags=--static --disable-nonfree --enable-fontconfig --enable-gpl --enable-version3 --disable-libass --disable-libbluray --enable-libfreetype --disable-libgsm --disable-libmodplug --disable-libmp3lame --disable-libopencore-amrnb --disable-libopencore-amrwb --disable-libopus --disable-libsnappy --disable-libsoxr --disable-libspeex --disable-libtheora --disable-libvidstab --disable-libvo-amrwbenc --disable-libvorbis --disable-libvpx --enable-libx264 --enable-libx265 --disable-libxavs --disable-libxvid --disable-libzmq --enable-openssl --disable-securetransport --enable-lzma --extra-cflags='-DMODPLUG_STATIC -DZMQ_STATIC' --extra-cxxflags='-DMODPLUG_STATIC -DZMQ_STATIC' --extra-objcflags='-DMODPLUG_STATIC -DZMQ_STATIC' --extra-libs=-liconv --cc=\"\$CC\" --cxx=\"\$CXX\"
+    libvpx      $DASH ./configure --disable-shared --enable-static --prefix=/usr --disable-unit-tests --disable-tools --disable-docs --disable-examples
+    ffmpeg      $DASH ./configure --disable-pthreads --disable-shared --enable-static --prefix=/usr --pkg-config-flags=--static --disable-nonfree --disable-fontconfig --enable-gpl --enable-version3 --disable-libass --disable-libbluray --disable-libfreetype --disable-libgsm --disable-libmodplug --disable-libmp3lame --disable-libopencore-amrnb --disable-libopencore-amrwb --disable-libopus --disable-libsnappy --disable-libsoxr --disable-libspeex --disable-libtheora --disable-libvidstab --disable-libvo-amrwbenc --disable-libvorbis --disable-libvpx --enable-libx264 --enable-libx265 --disable-libxavs --disable-libxvid --disable-libzmq --disable-openssl --disable-securetransport --disable-sdl2 --enable-lzma --extra-cflags='-DMODPLUG_STATIC -DZMQ_STATIC' --extra-cxxflags='-DMODPLUG_STATIC -DZMQ_STATIC' --extra-objcflags='-DMODPLUG_STATIC -DZMQ_STATIC' --extra-libs=-liconv --cc=\"\$CC\" --cxx=\"\$CXX\"
+    VulkanHeaders   echo Copy Vulkan headers
+    MoltenVK        echo Copy prebuilt static MoltenVK
 "
 
 DIST_BUILD_OVERRIDES="$DIST_BUILD_OVERRIDES
@@ -337,6 +326,7 @@ DIST_BUILD_OVERRIDES="$DIST_BUILD_OVERRIDES
                    \$MAKE -j\$NUM_CPUS; \
                    \$MAKE install bin=\"\$BUILD_ROOT/root/bin\" mansrc=\"\$BUILD_ROOT/root/share/man/man1\" privlib=\"\$BUILD_ROOT/root/lib/c2man\"
     zstd           \$MAKE -j\$NUM_CPUS -C lib install-static DESTDIR=\"\$BUILD_ROOT/root\" LIBDIR=/lib
+    lua            build_lua
     setuptools     python bootstrap.py; python easy_install.py .
     pip            easy_install .
     ninja          python configure.py --bootstrap && cp -af ./ninja \"\$BUILD_ROOT/root/bin\"
@@ -354,6 +344,8 @@ DIST_BUILD_OVERRIDES="$DIST_BUILD_OVERRIDES
     dejavu         install_fonts
     liberation     install_fonts
     urw            install_fonts
+    VulkanHeaders  cp -Rf include/* $BUILD_ROOT/root/include/
+    MoltenVK       cp -f MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a $BUILD_ROOT/root/lib/
 "
 
 DIST_FLAGS="$DIST_FLAGS
@@ -363,7 +355,6 @@ DIST_FLAGS="$DIST_FLAGS
     libwebp     remove_arch_flags_from_build_ninja
     libpng      no_autotools_cross_options
     docbook2x   no_autotools_cross_options
-    libuuid     no_autotools_cross_options
     python3     no_autotools_cross_options
 "
 
@@ -371,7 +362,7 @@ DIST_ARGS="$DIST_ARGS
     pkgconf     --disable-tests
     libdeflate  -DLIBDEFLATE_BUILD_STATIC_LIB=TRUE -DLIBDEFLATE_BUILD_SHARED_LIB=FALSE
     libpsl      -Druntime=no -Dtests=false
-    curl        --with-openssl --without-nghttp2 --without-libidn2 --without-librtmp --without-brotli
+    curl        --with-openssl --without-nghttp2 --without-libidn2 --without-librtmp --without-brotli --without-libpsl --disable-ldap --disable-ldaps
     libffi      --enable-static
     libicu      --enable-static --disable-extras --disable-tools --disable-tests --disable-samples --with-library-bits=64 CXXFLAGS=\"\$CXXFLAGS\"
     gettext     --with-included-gettext --with-included-glib --with-included-libcroco --with-included-libunistring --with-included-libxml --disable-curses CPPFLAGS=\"\$CPPFLAGS -DLIBXML_STATIC\"
@@ -379,7 +370,7 @@ DIST_ARGS="$DIST_ARGS
     pcre        --enable-utf --enable-unicode-properties --enable-pcre16 --enable-pcre32 --enable-jit
     pcre2       --enable-utf8 --enable-pcre2-8 --enable-pcre2-16 --enable-pcre2-32 --enable-unicode-properties --enable-pcregrep-libz --enable-pcregrep-libbz2 --enable-jit
     libxslt     --without-python --without-crypto
-    fontconfig  -Dbaseconfig-dir=/etc/fonts -Diconv=enabled -Dxml-backend=libxml2 -Ddoc=disabled
+    fontconfig  -Dbaseconfig-dir=/etc/fonts -Diconv=enabled -Dxml-backend=libxml2 -Ddoc=disabled -Dtests=disabled -Dtools=disabled
     libgd       -DBUILD_SHARED_LIBS=FALSE -DBUILD_STATIC_LIBS=TRUE
     graphviz    --disable-ltdl --without-x --disable-swig CFLAGS=\"-include \$PWD/declspec.h \$CFLAGS\" CC=\"\$CXX\"
     python2     --with-ensurepip=install --with-system-expat
@@ -390,8 +381,8 @@ DIST_ARGS="$DIST_ARGS
     snappy      -DSNAPPY_BUILD_TESTS=OFF -DSNAPPY_BUILD_BENCHMARKS=OFF
     libjpeg-turbo -DWITH_JPEG8=ON -DWITH_SIMD=OFF
     libtiff     --disable-lzma --disable-webp
-    freetype    -Dharfbuzz=disabled
-    harfbuzz    -Dcairo=disabled -Dicu=disabled
+    harfbuzz    -Dcairo=disabled -Dicu=disabled -Dglib=disabled -Dgobject=disabled -Dtests=disabled -Ddocs=disabled -Dutilities=disabled
+    freetype    -Dharfbuzz=disabled -Dbrotli=disabled -Dtests=disabled
     graphite2   -DGRAPHITE2_NFILEFACE=ON -DGRAPHITE2_TESTS=OFF -DGRAPHITE2_DOCS=OFF
     flac        --disable-ogg
     libsoxr     -DWITH_OPENMP=NO
@@ -401,7 +392,7 @@ DIST_ARGS="$DIST_ARGS
     libbluray   --disable-bdjava-jar --disable-examples
     libopencore-amrnb   --disable-compile-c
     vidstab     -DUSE_OMP=NO
-    sdl3        -DSDL_CAMERA=OFF
+    sdl3        -DSDL_CAMERA=OFF -DSDL_TESTS=OFF
     libx264     --enable-static --enable-pic
     libwebp     -DCMAKE_EXE_LINKER_FLAGS=\"-lutil\"
     libx265     -DHIGH_BIT_DEPTH=ON -DENABLE_ASSEMBLY=OFF -DENABLE_CLI=OFF
@@ -462,6 +453,33 @@ TAB='	'
 
 builder() {
     eval "$BUILD_ENV"
+
+    # Parse --debug/--release build-type flags, stripping them from the
+    # argument list so they are not passed through to CMake. The default,
+    # when neither is given, is a Release build only. When both are given,
+    # both a Release and a Debug build are made.
+    BUILD_DEBUG= BUILD_RELEASE=
+    _argc=$#
+    while [ "$_argc" -gt 0 ]; do
+        _argc=$((_argc - 1))
+        case "$1" in
+            -debug|--debug)
+                BUILD_DEBUG=1
+                ;;
+            -release|--release)
+                BUILD_RELEASE=1
+                ;;
+            *)
+                set -- "$@" "$1"
+                ;;
+        esac
+        shift
+    done
+
+    if [ -z "$BUILD_DEBUG" ] && [ -z "$BUILD_RELEASE" ]; then
+        BUILD_RELEASE=1
+    fi
+
     setup
     read_command_line "$@"
     install_core_deps
@@ -486,16 +504,16 @@ builder() {
 
 read_command_line() {
     case "$1" in
-        --env|--target-env)
+        -env|--env|-target-env|--target-env)
             puts "$BUILD_ENV"
             exit 0
             ;;
-        --host-env)
+        -host-env|--host-env)
             puts "$BUILD_ENV"
             host_env 2>/dev/null || :
             exit 0
             ;;
-        --clean)
+        -clean|--clean)
             rm -rf "$BUILD_ROOT/dists/*"
             unpack_dists
             exit 0
@@ -565,7 +583,7 @@ setup() {
 
     DISTS_NUM=$(table_rows DISTS)
 
-    NUM_CPUS=$(num_cpus)
+    : ${NUM_CPUS:=$(num_cpus)}
 
     BUILD_ENV="$BUILD_ENV
 export MAKEFLAGS=-j$NUM_CPUS
@@ -614,6 +632,8 @@ setup_perl() {
         perl=/usr/local/bin/perl
     elif [ -x "$BREW_PREFIX"/bin/perl ]; then
         perl="$BREW_PREFIX"/bin/perl
+    elif [ -x "$MACPORTS_PREFIX"/bin/perl ]; then
+        perl="$MACPORTS_PREFIX"/bin/perl
     else
         perl=$(command -v perl || :)
     fi
@@ -636,6 +656,8 @@ setup_meson() {
             meson=/usr/local/bin/meson
         elif [ -x "$BREW_PREFIX"/bin/meson ]; then
             meson="$BREW_PREFIX"/bin/meson
+        elif [ -x "$MACPORTS_PREFIX"/bin/meson ]; then
+            meson="$MACPORTS_PREFIX"/bin/meson
         else
             meson=$(command -v meson || :)
         fi
@@ -651,11 +673,13 @@ setup_meson() {
     fi
 }
 
+# BUILD_ENV is what decides whether CC carries ccache, and on the platforms
+# that build ccache as a dist it is not on PATH when that first runs, so
+# re-evaluate once it is there.  Also runs as ccache's DIST_POST_BUILD hook.
 setup_ccache() {
-    if command -v ccache >/dev/null; then
-        ln -sf "/usr/bin/clang" "$BUILD_ROOT/root/bin/${CC##*/}"
-        ln -sf "/usr/bin/clang++" "$BUILD_ROOT/root/bin/${CXX##*/}"
-    fi
+    command -v ccache >/dev/null || return 0
+
+    set_build_env
 }
 
 setup_ninja() {
@@ -663,6 +687,8 @@ setup_ninja() {
         ninja=/usr/local/bin/ninja
     elif [ -x "$BREW_PREFIX"/bin/ninja ]; then
         ninja="$BREW_PREFIX"/bin/ninja
+    elif [ -x "$MACPORTS_PREFIX"/bin/ninja ]; then
+        ninja="$MACPORTS_PREFIX"/bin/ninja
     else
         ninja=$(command -v ninja || :)
     fi
@@ -678,7 +704,7 @@ setup_ninja() {
 }
 
 clear_build_env() {
-    for var in CC CXX CFLAGS CPPFLAGS CXXFLAGS OBJCXXFLAGS LDFLAGS CMAKE_PREFIX_PATH PKG_CONFIG_PATH PERL_MM_USE_DEFAULT PERL_EXTUTILS_AUTOINSTALL OPENSSL_ROOT PERL_MB_OPT PERL_MM_OPT PERL5LIB PERL_LOCAL_LIB_ROOT; do
+    for var in CC CXX CFLAGS CPPFLAGS CXXFLAGS OBJCXXFLAGS LDFLAGS CMAKE_PREFIX_PATH PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PERL_MM_USE_DEFAULT PERL_EXTUTILS_AUTOINSTALL OPENSSL_ROOT PERL_MB_OPT PERL_MM_OPT PERL5LIB PERL_LOCAL_LIB_ROOT; do
         unset $var
     done
     export PATH="$ORIG_PATH"
@@ -851,19 +877,109 @@ mac_install_core_deps() {
         error 'Please install XCode and the XCode Command Line Tools, then run this script again. On newer systems this can be done with: [35m;xcode-select --install[0m'
     fi
 
-    if ! [ -x "$BREW_PREFIX"/bin/brew ]; then
-        error 'Please install Mac Homebrew: [35mhttps://brew.sh/[0m'
+    if [ -x "$BREW_PREFIX"/bin/brew ]; then
+        mac_brew_install_core_deps
+    elif [ -x "$MACPORTS_PREFIX"/bin/port ]; then
+        mac_macports_install_core_deps
+    else
+        error 'Please install Mac Homebrew: [35mhttps://brew.sh/[0m or MacPorts: [35mhttps://www.macports.org/[0m'
     fi
+}
 
-    "$BREW_PREFIX"/bin/brew install -q m4 perl perl-xml-parser meson ninja pyenv cmake ccache gnu-getopt flex swig
+mac_brew_install_core_deps() {
+    # wxwidgets is here only for its wxrc: a cross build compiles a
+    # target-architecture wxrc into the build root that this machine cannot
+    # run, so tools/macOS/builder points the project at the host one.  The
+    # library itself still comes from the wxwidgets dist.
+    #
+    # glslang answers to the vcpkg glslang[tools] feature that CMakeLists.txt
+    # asks for in VCPKG_HOST_DEPS: the build runs glslangValidator on this
+    # machine to compile the DLSS NR shaders.  vcpkg keeps the binaries behind
+    # that feature, while the formula here carries them with the libraries.
+    "$BREW_PREFIX"/bin/brew install -q bzip2 xz 7-zip autoconf autoconf-archive automake libtool gnu-getopt bison flex m4 gperf pkgconf nasm python perl perl-xml-parser meson ninja pyenv cmake ccache swig gettext wxwidgets glslang shaderc
 
-    ln -sf "$(find "$BREW_PREFIX"/Cellar/gnu-getopt -path '*/bin/getopt' | head -1)" "$BUILD_ROOT/root/bin/getopt"
-    ln -sf "$(find "$BREW_PREFIX"/Cellar/m4         -path '*/bin/m4'     | head -1)" "$BUILD_ROOT/root/bin/m4"
+    ln -sf "$(find "$BREW_PREFIX"/Cellar/gnu-getopt -path '*/bin/getopt'  | head -1)" "$BUILD_ROOT/root/bin/getopt"
+    ln -sf "$(find "$BREW_PREFIX"/Cellar/m4         -path '*/bin/m4'      | head -1)" "$BUILD_ROOT/root/bin/m4"
+    ln -sf "$(find "$BREW_PREFIX"/Cellar/pkgconf    -path '*/bin/pkgconf' | head -1)" "$BUILD_ROOT/root/bin/pkgconf"
+    ln -sf "$(find "$BREW_PREFIX"/Cellar/pkgconf    -path '*/bin/pkgconf' | head -1)" "$BUILD_ROOT/root/bin/pkg-config"
 
     export PATH=$(pyenv root)/shims:$PATH
 
     # This is necessary because someone broke my compiler.
     "$BREW_PREFIX"/bin/brew unlink openssl@3 >/dev/null 2>&1 || :
+}
+
+mac_macports_install_core_deps() {
+    # The MacPorts python3 to build with; bump all three together.
+    mp_python_port=python313
+    mp_python_pip=py313-pip
+    mp_python_bin=python3.13
+
+    # MacPorts names several of these differently to Homebrew: GNU getopt is
+    # built as part of util-linux, 7-zip is 7zip, XML::Parser is p5-xml-parser,
+    # and the python ports are already versioned so there is nothing for pyenv
+    # to do.  pkgconfig rather than pkgconf: the two ports conflict, and
+    # pkgconfig is the default provider of the path:bin/pkg-config:pkgconfig
+    # dependency that glib2, cairo and gobject-introspection declare, so it is
+    # the one a MacPorts system already has.
+    #
+    # -N keeps this from blocking on a prompt.  It takes each prompt's default,
+    # which is 'no' for the risky ones -- deactivating a port that has
+    # dependents, or one marked known-to-fail -- so a tool that cannot be
+    # installed cleanly fails loudly instead of being forced through.  Piping
+    # 'yes' in would not change that: port registers its question handlers only
+    # when stdin is a tty, so a pipe disables the questions exactly as -N does.
+    #
+    # glslang answers to the vcpkg glslang[tools] feature that CMakeLists.txt
+    # asks for in VCPKG_HOST_DEPS: the build runs glslangValidator on this
+    # machine to compile the DLSS NR shaders.  vcpkg keeps the binaries behind
+    # that feature, while the port here builds them with GLSLANG_ENABLE_INSTALL
+    # and installs glslangValidator as a symlink to glslang.
+    #
+    # Only ports that are not installed and active go to 'sudo port', so a
+    # machine that already has them all is never asked for a password.
+    mp_ports="bzip2 xz 7zip autoconf autoconf-archive automake libtool
+        util-linux bison flex m4 gperf pkgconfig nasm $mp_python_port
+        $mp_python_pip perl5 p5-xml-parser meson ninja cmake ccache swig
+        swig-python gettext wxWidgets-3.2 glslang shaderc"
+
+    mp_active=" $("$MACPORTS_PREFIX"/bin/port -q installed active 2>/dev/null | awk '{ print $1 }' | tr '\n' ' ') "
+
+    mp_missing=
+
+    # A p5-* port is a stub that installs the p5.NN-* port for the default
+    # perl, which is the name 'port installed' lists.
+    for mp_port_name in $mp_ports; do
+        case "$mp_active" in
+            *" $mp_port_name "*|*" p5."[0-9]*"-${mp_port_name#p5-} "*)
+                ;;
+            *)
+                mp_missing="$mp_missing $mp_port_name"
+                ;;
+        esac
+    done
+
+    if [ -n "$mp_missing" ]; then
+        sudo "$MACPORTS_PREFIX"/bin/port -N install $mp_missing
+    fi
+
+    # wxWidgets-3.2 is in that list only for its wxrc: a cross build compiles a
+    # target-architecture wxrc into the build root that this machine cannot
+    # run, so tools/macOS/builder points the project at the host one.  The
+    # library itself still comes from the wxwidgets dist.
+    #
+    # MacPorts installs GNU m4 as gm4 to keep it clear of the system one, and
+    # leaves python unversioned only to 'port select', which is global state we
+    # would rather not touch.  Link both under the build root, which comes
+    # first on PATH, the way the Homebrew path links out of the Cellar.
+    ln -sf "$MACPORTS_PREFIX/bin/gm4"                  "$BUILD_ROOT/root/bin/m4"
+    ln -sf "$MACPORTS_PREFIX/bin/getopt"               "$BUILD_ROOT/root/bin/getopt"
+    # The meson cross file names a 'pkgconf' binary as well as a 'pkg-config'
+    # one, and the pkgconfig port only installs the latter, so point both at it.
+    ln -sf "$MACPORTS_PREFIX/bin/pkg-config"           "$BUILD_ROOT/root/bin/pkgconf"
+    ln -sf "$MACPORTS_PREFIX/bin/pkg-config"           "$BUILD_ROOT/root/bin/pkg-config"
+    ln -sf "$MACPORTS_PREFIX/bin/$mp_python_bin"       "$BUILD_ROOT/root/bin/python3"
+    ln -sf "$MACPORTS_PREFIX/bin/$mp_python_bin"       "$BUILD_ROOT/root/bin/python"
 }
 
 setup_tmp_dir() {
@@ -985,12 +1101,109 @@ delete_outdated_dists() {
             IFS=$OIFS
             dir=${dir#./}
             if ! list_contains "$dir" $DIST_NAMES; then
+                uninstall_dist_files "$dir"
+
                 puts "${NL}[32mDeleting outdated dist unpack dir: [1;34m$dir[0m${NL}${NL}"
                 rm -rf "$dir"
             fi
         done
         IFS=$OIFS
     )
+}
+
+# Where install_dist() records what a dist put in the build root: one path
+# per line, relative to the root, in <root>/share/info/shport/<dist> -- the
+# /usr/share/info/shport of the /usr prefix the dists install to, which the
+# root stands for.
+dist_manifest() {
+    _dist=$1
+    [ -n "$_dist" ] || die 'dist_manifest: dist name required'
+
+    putsln "$(resolve_link "$BUILD_ROOT/root")/share/info/shport/$_dist"
+}
+
+# Removes a file a dist installed, by its path under the root, and the
+# directories it leaves empty, up to the root.
+remove_root_file() {
+    _root=$1 _f=$2
+    [ -n "$_root" ] && [ -n "$_f" ] || die 'remove_root_file: root and path required'
+
+    [ -f "$_root/$_f" ] || [ -h "$_root/$_f" ] || return 0
+
+    rm -f "$_root/$_f"
+
+    _d=${_f%/*}
+    while [ "$_d" != "$_f" ] && [ -n "$_d" ]; do
+        rmdir "$_root/$_d" 2>/dev/null || break
+        case "$_d" in
+            */*) _d=${_d%/*} ;;
+            *)   break ;;
+        esac
+    done
+}
+
+# Takes what a dist that is no longer built installed out of the build root.
+#
+# Left there, its libraries and headers would still be found: a dependent
+# rebuilt later could link it again (wxWidgets' configure picks up a libcurl
+# it finds), and nothing would ever update it. The dist's manifest says what
+# its install put there. A dist installed before there were manifests has
+# none, and then its destdir, kept in its unpack dir after the install, lists
+# the same files at the same paths under the dist's prefix.
+uninstall_dist_files() {
+    _dist=$1
+    [ -n "$_dist" ] || die 'uninstall_dist_files: dist name required'
+
+    _root=$(resolve_link "$BUILD_ROOT/root")
+    _manifest=$(dist_manifest "$_dist")
+    _removed=
+
+    if [ -f "$_manifest" ]; then
+        IFS=$NL
+        for _mf in $(cat "$_manifest"); do
+            IFS=$OIFS
+            if [ -f "$_root/$_mf" ] || [ -h "$_root/$_mf" ]; then
+                remove_root_file "$_root" "$_mf"
+                _removed=1
+            fi
+        done
+        IFS=$OIFS
+
+        rm -f "$_manifest"
+    elif [ -d "$BUILD_ROOT/dists/$_dist/destdir" ]; then
+        _destdir="$BUILD_ROOT/dists/$_dist/destdir"
+        _prefix=$(dist_prefix "$_dist")
+        _rel_prefix=${_prefix#/}
+        _rel_prefix=${_rel_prefix#usr}
+        _rel_prefix=${_rel_prefix#/}
+
+        for _src_root in "$_destdir$_prefix" "$_destdir/etc"; do
+            [ -d "$_src_root" ] || continue
+
+            IFS=$NL
+            for _mf in $(cd "$_src_root" && find . \( -type f -o -type l \) | sed 's,^\./,,'); do
+                IFS=$OIFS
+
+                # as install_dist() places them: etc/ under the root, man
+                # pages under share/man, the rest under the prefix
+                case "$_src_root:$_mf" in
+                    */etc:*) _mf="etc/$_mf" ;;
+                    *:man/*) _mf="${_rel_prefix:+$_rel_prefix/}share/$_mf" ;;
+                    *)       _mf="${_rel_prefix:+$_rel_prefix/}$_mf" ;;
+                esac
+
+                if [ -f "$_root/$_mf" ] || [ -h "$_root/$_mf" ]; then
+                    remove_root_file "$_root" "$_mf"
+                    _removed=1
+                fi
+            done
+            IFS=$OIFS
+        done
+    fi
+
+    if [ -n "$_removed" ]; then
+        puts "${NL}[32mRemoved the files of outdated dist [1;34m$_dist[0m[32m from the build root[0m${NL}${NL}"
+    fi
 }
 
 build_prerequisites() {
@@ -1026,8 +1239,8 @@ download_needed_dists() {
                 write_job_info dist_name $current_dist
                 {
                     download_dist $current_dist
-                    write_job_exit_status
                 } 2>&1 | write_job_output
+                write_job_exit_status
             ) &
             running_jobs="$running_jobs $!"
 
@@ -1054,8 +1267,8 @@ unpack_needed_dists() {
                 write_job_info dist_name $current_dist
                 {
                     unpack_dist $current_dist
-                    write_job_exit_status
                 } 2>&1 | write_job_output
+                write_job_exit_status
             ) &
             running_jobs="$running_jobs $!"
 
@@ -1207,7 +1420,13 @@ unpack_dist() {
             bzip2 -dc "$dist_file" | $TAR $@ -xf -
             ;;
         *.zip)
-            7z x "$dist_file"
+            if command -v 7z >/dev/null 2>&1; then
+                7z x "$dist_file" >/dev/null
+            elif command -v 7zz >/dev/null 2>&1; then
+                7zz x "$dist_file" >/dev/null
+            else
+                unzip -q "$dist_file"
+            fi
             ;;
     esac
 
@@ -1307,11 +1526,11 @@ running_jobs() {
         pid=$1 state=$2
         
         case "$state" in
-            Stopped)
+            [Ss]topped)
                 kill $pid 2>/dev/null || :
                 eval "$reaped_list_var=\"\$$reaped_list_var $pid\""
                 ;;
-            Running)
+            [Rr]unning)
                 eval "$alive_list_var=\"\$$alive_list_var $pid\""
                 ;;
         esac
@@ -1477,6 +1696,10 @@ build_dist() {
     dist_patch "$current_dist"
     dist_pre_build "$current_dist"
 
+    ORIG_CPP=$CPP
+    ORIG_CC=$CC
+    ORIG_CXX=$CXX
+    ORIG_ARCHFLAGS=$ARCHFLAGS
     ORIG_CPPFLAGS=$CPPFLAGS
     ORIG_CFLAGS=$CFLAGS
     ORIG_CXXFLAGS=$CXXFLAGS
@@ -1500,9 +1723,18 @@ build_dist() {
     if dist_flags "$current_dist" no_sdk_paths_in_flags; then
         local xcode_path=$(xcode-select -p)
         CPPFLAGS=$(   echo "$CPPFLAGS"    | sed -E "s,-isystem (/Library/Developer|${xcode_path})[^ ]*,,g")
+        CFLAGS=$(     echo "$CFLAGS"      | sed -E "s,-isystem (/Library/Developer|${xcode_path})[^ ]*,,g")
         CXXFLAGS=$(   echo "$CXXFLAGS"    | sed -E "s,-isystem (/Library/Developer|${xcode_path})[^ ]*,,g")
+        OBJCFLAGS=$(  echo "$OBJCFLAGS"   | sed -E "s,-isystem (/Library/Developer|${xcode_path})[^ ]*,,g")
         OBJCXXFLAGS=$(echo "$OBJCXXFLAGS" | sed -E "s,-isystem (/Library/Developer|${xcode_path})[^ ]*,,g")
         LDFLAGS=$(    echo "$LDFLAGS"     | sed -E "s,-[LF](/Library/Developer|${xcode_path})[^ ]*,,g")
+    fi
+
+    if dist_flags "$current_dist" no_target_for_compilers; then
+        CPP=$(   echo "$CPP"    | sed -E "s,-target [^ ]*,,g")
+        CC=$(    echo "$CC"     | sed -E "s,-target [^ ]*,,g")
+        CXX=$(   echo "$CXX"    | sed -E "s,-target [^ ]*,,g")
+        ARCHFLAGS=
     fi
 
     configure_override=$(dist_configure_override "$current_dist")
@@ -1520,28 +1752,80 @@ build_dist() {
             mkdir -p build
             cd build
 
+            case "$CONFIGURE_REQUIRED_ARGS" in
+                *--host*)
+                    host_cpu=$(echo "$CONFIGURE_REQUIRED_ARGS" | sed -En 's/.*--host=([^-]+).*/\1/p')
+                    host_system=$(echo "$CONFIGURE_REQUIRED_ARGS" | sed -En 's/.*--host=[^-]+-([^-]+).*/\1/p')
+
+                    case "$host_cpu" in
+                        *arm64*|*ARM64*|*aarch64*|*AARCH64*)
+                            host_cpu=aarch64
+                            ;;
+                    esac
+
+                    case "$host_system" in
+                        *apple*|*APPLE*|*darwin*|*DARWIN*|*mac*|*MAC*)
+                            host_system=darwin
+                            ;;
+                        *mingw*|*MINGW*|*win*|*WIN*|*msvc*|*MSVC*)
+                            host_system=windows
+                            ;;
+                        *)
+                            host_system=linux
+                            ;;
+                    esac
+
+                    # No sys_root property: meson turns it into
+                    # PKG_CONFIG_SYSROOT_DIR, and pkg-config then prepends it
+                    # to the paths our own .pc files already spell out in full,
+                    # giving -I$BUILD_ROOT/root$BUILD_ROOT/root/include/...
+                    # That setting is for a real cross sysroot, whose .pc files
+                    # hold sysroot-relative prefixes; the build root is not one.
+                    # PKG_CONFIG_LIBDIR already keeps the search inside it.
+                    cat <<EOF > cross_def.txt
+[host_machine]
+endian = 'little'
+cpu = '$host_cpu'
+cpu_family = '$host_cpu'
+system = '$host_system'
+[binaries]
+pkg-config = '$BUILD_ROOT/root/bin/pkg-config'
+pkgconf = '$BUILD_ROOT/root/bin/pkgconf'
+EOF
+                    extra_dist_args="$extra_dist_args --cross-file=./cross_def.txt"
+                    ;;
+            esac
+
             if [ -n "$configure_override" ]; then
                 eval "set -- $extra_dist_args"
                 echo_eval_run "$configure_override $@"
             else
+                # Meson takes CC verbatim when it is set -- it only prepends
+                # ccache to a compiler it found itself -- so it picks up the
+                # one BUILD_ENV already put there and bakes it into
+                # build.ninja.  Nothing to do here.
                 eval "set -- $(dist_args "$current_dist" meson) $extra_dist_args"
                 echo_run $MESON .. "$@"
             fi
             dist_post_configure "$current_dist"
             run_ninja
 
-            if [ -z "$install_override" ]; then
-                rm -rf destdir
-                mkdir destdir
+            if ! dist_flags "$current_dist" no_install; then
+                if [ -z "$install_override" ]; then
+                    rm -rf destdir
+                    mkdir destdir
 
-                echo_eval_run 'DESTDIR="$PWD/destdir" ninja '"$(dist_make_install_args "$current_dist")"' install || :'
+                    if ! dist_flags "$current_dist" no_install; then
+                        echo_eval_run 'DESTDIR="$PWD/destdir" ninja '"$(dist_make_install_args "$current_dist")"' install || :'
 
-                install_dist "$current_dist"
-            else
-                echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
+                        install_dist "$current_dist"
+                    fi
+                else
+                    echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
+                fi
+
+                check_install_artifact "$current_dist"
             fi
-
-            check_install_artifact "$current_dist"
         elif [ "$config_type" = autoconf -o "$config_type" = autoreconf -o "$config_type" = autoreconf_noargs ] || [ -z "$config_type" -a \( -f configure -o -f Configure -o -f configure.ac -o -f configure.in -o -f Makefile.am \) ]; then
             # workaround a sometimes autoconf bug
             touch config.rpath
@@ -1625,7 +1909,22 @@ build_dist() {
                         done
                     fi
 
-                    echo_run $configure "$@"
+                    # Run bash configure scripts with bash.  CONFIG_SHELL has
+                    # to name whichever one we picked: configure re-execs
+                    # itself with it when it decides it needs a better shell,
+                    # hands it to sub-configures, bakes it into config.status
+                    # and writes it into the generated Makefile as SHELL -- so
+                    # pointing a bash-only script at dash would break it, and
+                    # leaving it unset drops the dist back to /bin/sh for every
+                    # recipe line of the build.  That is the real win here:
+                    # /bin/sh on macOS is bash 3.2 and takes 5.2ms to start
+                    # against dash's 2.7ms, paid once per recipe.  Configure
+                    # itself barely moves, being dominated by compiler calls.
+                    if grep -Eq '\[\[.*\]\]' "$configure"; then
+                        echo_run env CONFIG_SHELL=bash bash $configure "$@"
+                    else
+                        echo_run env CONFIG_SHELL="$DASH" $DASH $configure "$@"
+                    fi
                 fi
             fi
 
@@ -1633,19 +1932,21 @@ build_dist() {
             eval "set -- $(dist_make_args "$current_dist")"
             echo_run $MAKE -j$NUM_CPUS "$@"
 
-            if [ -z "$install_override" ]; then
-                rm -rf destdir
-                mkdir destdir
+            if ! dist_flags "$current_dist" no_install; then
+                if [ -z "$install_override" ]; then
+                    rm -rf destdir
+                    mkdir destdir
 
-                eval "set -- $(dist_make_install_args "$current_dist")"
+                    eval "set -- $(dist_make_install_args "$current_dist")"
 
-                make_install "$@"
-                install_dist "$current_dist"
-            else
-                echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
+                    make_install "$@"
+                    install_dist "$current_dist"
+                else
+                    echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
+                fi
+
+                check_install_artifact "$current_dist"
             fi
-
-            check_install_artifact "$current_dist"
         elif [ "$config_type" = cmake ] || [ "$config_type" = cmakeninja ] || [ -f CMakeLists.txt ]; then
             if ! command -v ninja >/dev/null; then
                 error "configure type 'cmakeninja' requested but ninja is not available yet";
@@ -1658,8 +1959,13 @@ build_dist() {
                 eval "set -- $extra_dist_args"
                 echo_eval_run "$configure_override $@"
             else
+                # cmake wants CMAKE_C_COMPILER to be nothing but a path, so
+                # drop the ccache BUILD_ENV put in front of it -- cmake gets
+                # ccache as a compiler launcher instead, from
+                # CMAKE_REQUIRED_ARGS.
                 saved_CC=$CC
                 set -- $CC
+                [ "${1##*/}" = ccache ] && shift
                 export CC=$1
                 shift
                 saved_CFLAGS=$CFLAGS
@@ -1667,6 +1973,7 @@ build_dist() {
 
                 saved_CXX=$CXX
                 set -- $CXX
+                [ "${1##*/}" = ccache ] && shift
                 export CXX=$1
                 shift
                 saved_CXXFLAGS=$CXXFLAGS
@@ -1683,22 +1990,24 @@ build_dist() {
             dist_post_configure "$current_dist"
             run_ninja
 
-            if [ -z "$install_override" ]; then
-                rm -rf destdir
-                mkdir destdir
+            if ! dist_flags "$current_dist" no_install; then
+                if [ -z "$install_override" ]; then
+                    rm -rf destdir
+                    mkdir destdir
 
-                eval "set -- $(dist_make_install_args "$current_dist")"
+                    eval "set -- $(dist_make_install_args "$current_dist")"
 
-                export DESTDIR="$PWD/destdir"
-                echo_run ninja install "$@"
-                unset DESTDIR
+                    export DESTDIR="$PWD/destdir"
+                    echo_run ninja install "$@"
+                    unset DESTDIR
 
-                install_dist "$current_dist"
-            else
-                echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
+                    install_dist "$current_dist"
+                else
+                    echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
+                fi
+
+                check_install_artifact "$current_dist"
             fi
-
-            check_install_artifact "$current_dist"
         elif [ "$config_type" = python ] || [ -z "$config_type" -a -f setup.py ]; then
             if [ -z "$install_override" ]; then
                 set --
@@ -1759,25 +2068,31 @@ build_dist() {
 
             echo_run $MAKE -j$NUM_CPUS "$@"
 
-            if [ -z "$install_override" ]; then
-                eval "set -- $(dist_make_install_args "$current_dist")"
+            if ! dist_flags "$current_dist" no_install; then
+                if [ -z "$install_override" ]; then
+                    eval "set -- $(dist_make_install_args "$current_dist")"
 
-                make_install "$@"
+                    make_install "$@"
 
-                # some bare makefiles just have no DESTDIR mechanism of any sort
-                if [ -d destdir ]; then
-                    install_dist "$current_dist"
+                    # some bare makefiles just have no DESTDIR mechanism of any sort
+                    if [ -d destdir ]; then
+                        install_dist "$current_dist"
+                    fi
+                else
+                    echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
                 fi
-            else
-                echo_eval_run "$install_override $(dist_make_install_args "$current_dist")"
-            fi
 
-            check_install_artifact "$current_dist"
+                check_install_artifact "$current_dist"
+            fi
         else
             die "don't know how to build [1;35m$current_dist[0m, please define a BUILD_OVERRIDE"
         fi
     fi
 
+    export CPP="$ORIG_CPP"
+    export CC="$ORIG_CC"
+    export CXX="$ORIG_CXX"
+    export ARCHFLAGS="$ORIG_ARCHFLAGS"
     export CPPFLAGS="$ORIG_CPPFLAGS"
     export CFLAGS="$ORIG_CFLAGS"
     export CXXFLAGS="$ORIG_CXXFLAGS"
@@ -1905,10 +2220,29 @@ install_dist() {
         f=$(normalize_relative_path "$f")
         [ -n "$f" ] || continue
 
-        # We never want shared libs on macOS.
         case "$f" in
+            # We never want shared libs on macOS.
             *.dylib)
                 continue
+                ;;
+            */bin/*)
+                if dist_flags "$current_dist" no_install_bin; then
+                    continue
+                fi
+
+                # A cross build's executables are for the target, and the
+                # build root's bin comes first on PATH: a later configure
+                # that finds xz or iconv there cannot run it.  Leave thin
+                # Mach-O executables out and keep scripts such as wx-config.
+                if [ -n "$CROSS_SKIP_TARGET_EXECUTABLES" ] && [ -f "$f" ]; then
+                    case "$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d ' \n')" in
+                        cffaedfe|cefaedfe)
+                            continue
+                            ;;
+                    esac
+                fi
+
+                putsln "$f" >> "$file_list"
                 ;;
             *)
                 putsln "$f" >> "$file_list"
@@ -2023,6 +2357,17 @@ EOF
     defer_cmds=
     OLDPWD=$PWD
     mkdir -p "$inst_root"
+
+    # The manifest of what this install puts in the build root, by path under
+    # the root; see dist_manifest().
+    manifest=$(dist_manifest "$current_dist")
+    mkdir -p "${manifest%/*}"
+    : > "$manifest.new"
+    manifest_root=$(resolve_link "$BUILD_ROOT/root")
+    manifest_rel=${inst_root#$manifest_root}
+    manifest_rel=${manifest_rel#/}
+    manifest_rel=${manifest_rel%/}
+
     cd "$inst_root"
     IFS=$NL
     for f in $(cat "$file_list"); do
@@ -2054,6 +2399,8 @@ EOF
         # if destination exists as a symlink, remove it first instead of
         # overwriting the destination of the symlink
         rm -f "$dest_f" 2>/dev/null || :
+
+        putsln "${manifest_rel:+$manifest_rel/}$dest_f" >> "$manifest.new"
 
         # rewrite symlinks pointing to /usr/*
         if [ -h "$tmp_prefix/$f" ]; then
@@ -2145,6 +2492,7 @@ ln -sf \"$link_dest\" \"$dest_f\" || :
             case "$f" in
                 */lib/*-${target_arch}.a)
                     echo_run ln -sf "$PWD/$dest_f" "${dest_f%%-${target_arch}.a}.a"
+                    putsln "${manifest_rel:+$manifest_rel/}${dest_f%%-${target_arch}.a}.a" >> "$manifest.new"
                     ;;
             esac
         fi
@@ -2166,6 +2514,26 @@ ln -sf \"$link_dest\" \"$dest_f\" || :
     fi
 
     cd "$OLDPWD"
+
+    # What the previous install of this dist had and this one does not -- a
+    # header or library a new version dropped -- goes, so it cannot be found
+    # in place of nothing.
+    if [ -f "$manifest" ]; then
+        sort -u "$manifest"     > "$manifest.old.sorted"
+        sort -u "$manifest.new" > "$manifest.new.sorted"
+        comm -23 "$manifest.old.sorted" "$manifest.new.sorted" > "$manifest.gone"
+
+        IFS=$NL
+        for gone in $(cat "$manifest.gone"); do
+            IFS=$OIFS
+            remove_root_file "$manifest_root" "$gone"
+        done
+        IFS=$OIFS
+
+        rm -f "$manifest.old.sorted" "$manifest.new.sorted" "$manifest.gone"
+    fi
+    sort -u "$manifest.new" > "$manifest"
+    rm -f "$manifest.new"
 
     rm -f "$file_list" "$sed_scr"
 
@@ -2347,11 +2715,11 @@ dist_flags() {
         flag=$1
         shift
 
-        case "$dist_flags" in
-            *${flag}*)
+        for dist_flag in $dist_flags; do
+            if [ "$dist_flag" = "$flag" ]; then
                 return 0
-                ;;
-        esac
+            fi
+        done
         return 1
     done
 }
@@ -2615,6 +2983,40 @@ install_fonts() {
     [ -n "$font_found" ] && echo_run fc-cache -fv "$BUILD_ROOT/root/share/fonts/${PWD##*/}"
 }
 
+# Lua ships a plain makefile with no configure script, and only the static
+# library and the headers are wanted here, so build the `a' target directly and
+# install it by hand. That also avoids linking the interpreter binaries, which
+# want readline.
+build_lua() {
+    case "$target_os" in
+        mac)
+            _lua_defines=-DLUA_USE_MACOSX
+            ;;
+        linux)
+            _lua_defines=-DLUA_USE_LINUX
+            ;;
+        windows)
+            _lua_defines=
+            ;;
+        *)
+            _lua_defines=-DLUA_USE_POSIX
+            ;;
+    esac
+
+    # The makefile hardcodes the native archiver.
+    _lua_ar=ar _lua_ranlib=ranlib
+
+    if [ -n "$target_platform" ] && command -v "$target_platform-ar" >/dev/null; then
+        _lua_ar="$target_platform-ar" _lua_ranlib="$target_platform-ranlib"
+    fi
+
+    echo_run $MAKE -j$NUM_CPUS -C src a CC="$CC" AR="$_lua_ar rcu" RANLIB="$_lua_ranlib" \
+             MYCFLAGS="$CPPFLAGS $CFLAGS $_lua_defines"
+
+    echo_run cp -f src/liblua.a "$BUILD_ROOT/root/lib"
+    echo_run cp -f src/lua.h src/luaconf.h src/lualib.h src/lauxlib.h src/lua.hpp "$BUILD_ROOT/root/include"
+}
+
 table_line() {
     table=$1
     [ -n "$table" ] || die 'table_line: table name required'
@@ -2841,24 +3243,29 @@ build_project() {
         lto=OFF
     fi
 
-    rm -rf   release debug
-    mkdir -p release debug
-
     # Release build.
-    puts "${NL}[32mBuilding Release...[0m${NL}${NL}"
-    cd release
-    echo_eval_run PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:$PATH" cmake "'$CHECKOUT'" $CMAKE_REQUIRED_ARGS -DENABLE_FAUDIO=ON -DENABLE_FFMPEG=ON -DENABLE_GENERIC_FILE_DIALOGS=ON -DVBAM_STATIC=ON -DENABLE_LTO=${lto} -DUPSTREAM_RELEASE=TRUE $CMAKE_ARGS $PROJECT_ARGS -G Ninja $@
-    run_ninja
-    dist_post_build project
-    cd ..
+    if [ -n "$BUILD_RELEASE" ]; then
+        rm -rf   release
+        mkdir -p release
+        puts "${NL}[32mBuilding Release...[0m${NL}${NL}"
+        cd release
+        echo_eval_run cmake "'$CHECKOUT'" $CMAKE_REQUIRED_ARGS -DENABLE_FAUDIO=ON -DENABLE_FFMPEG=ON -DENABLE_GENERIC_FILE_DIALOGS=ON -DVBAM_STATIC=ON -DENABLE_LTO=${lto} -DUPSTREAM_RELEASE=TRUE -DENABLE_VULKAN=ON -DENABLE_MOLTENVK=ON $CMAKE_ARGS $PROJECT_ARGS -G Ninja $@
+        run_ninja
+        dist_post_build project
+        cd ..
+    fi
 
     # Debug build.
-    puts "${NL}[32mBuilding Debug...[0m${NL}${NL}"
-    cd debug
-    echo_eval_run PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin:$PATH" cmake "'$CHECKOUT'" $CMAKE_REQUIRED_ARGS -DENABLE_FAUDIO=ON -DENABLE_FFMPEG=ON -DENABLE_GENERIC_FILE_DIALOGS=ON -DVBAM_STATIC=ON -DENABLE_LTO=${lto} -DUPSTREAM_RELEASE=TRUE $CMAKE_ARGS $PROJECT_ARGS -DCMAKE_BUILD_TYPE=Debug -G Ninja $@
-    run_ninja
-    dist_post_build project
-    cd ..
+    if [ -n "$BUILD_DEBUG" ]; then
+        rm -rf   debug
+        mkdir -p debug
+        puts "${NL}[32mBuilding Debug...[0m${NL}${NL}"
+        cd debug
+        echo_eval_run cmake "'$CHECKOUT'" $CMAKE_REQUIRED_ARGS -DENABLE_FAUDIO=ON -DENABLE_FFMPEG=ON -DENABLE_GENERIC_FILE_DIALOGS=ON -DVBAM_STATIC=ON -DENABLE_LTO=OFF -DUPSTREAM_RELEASE=TRUE $CMAKE_ARGS $PROJECT_ARGS -DCMAKE_BUILD_TYPE=Debug -DENABLE_VULKAN=ON -DENABLE_MOLTENVK=ON -G Ninja $@
+        run_ninja
+        dist_post_build project
+        cd ..
+    fi
 
     puts "${NL}[32mBuild Successful!!![0m${NL}${NL}Build results can be found in: [1;34m$BUILD_ROOT/project[0m${NL}${NL}"
 }

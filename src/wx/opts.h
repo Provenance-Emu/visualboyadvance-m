@@ -21,29 +21,49 @@ extern struct opts_t {
     wxString link_host = "127.0.0.1";
     wxString server_ip = "*";
     uint32_t link_port = 5738;
-    int link_timeout = 500;
-    int gba_link_type;
+    int32_t gba_link_type;
 
     /// General
-    int rewind_interval = 0;
+    int32_t rewind_interval = 0;
 
     /// Joypad
-    int autofire_rate = 1;
+    int32_t autofire_rate = 1;
 
     /// Core
-    int gdb_port = 55555;
-    int link_num_players = 2;
-    int max_scale = 0;
+    int32_t gdb_port = 55555;
+    int32_t link_num_players = 2;
+    int32_t max_scale = 0;
 
     /// Sound
-    int sound_en = 0x30f; // soundSetEnable()
+    int32_t sound_en = 0x30f; // soundSetEnable()
 
     /// Recent
     wxFileHistory* recent = NULL;
 
     /// UI Config
+#if defined(__ANDROID__)
+    // The menu bar is the activity's action bar, a strip taken off an already
+    // small screen; hide it by default and leave the on-screen controller's
+    // MENU button (and its popup's check item) as the way to the menus.
+    bool hide_menu_bar = true;
+#else
     bool hide_menu_bar = false;
+#endif
+#if defined(__ANDROID__)
+    // On touch devices there is no physical keyboard or gamepad, so the
+    // on-screen controller is on by default. It is optional elsewhere.
+    bool show_onscreen_controller = true;
+#else
+    bool show_onscreen_controller = false;
+#endif
+#if defined(__ANDROID__)
+    // A phone blanks and locks its screen after a minute or two of no touches,
+    // which is fatal while playing with a gamepad or the on-screen controller,
+    // so hold the display awake by default. Off by default elsewhere.
+    bool suspend_screensaver = true;
+#else
     bool suspend_screensaver = false;
+#endif
 
     /// wxWindows
     // wxWidgets-generated options (opaque)

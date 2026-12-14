@@ -131,7 +131,7 @@ wchar etoupperw(wchar ch)
     return('I');
 #if defined(__APPLE__) || defined(_MSC_VER) || defined(__MINGW32__) || \
     defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
-    defined(__OpenBSD__)
+    defined(__OpenBSD__) || defined(__DJGPP__) || defined(macintosh)
   return(toupper(ch));
 #else
   return(toupperw(ch));
@@ -163,10 +163,12 @@ bool IsSpace(int ch)
 // isalpha, so we implement the replacement. Shall work for Unicode too.
 // If chars are signed, conversion from char to int could generate negative
 // values, resulting in undefined behavior in standard function.
-bool IsAlpha(int ch)
-{
-  return((ch>='A' && ch<='Z') || (ch>='a' && ch<='z'));
-}
+namespace {
+    bool IsAlpha(int ch)
+    {
+        return((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'));
+    }
+}  // anonymous namespace
 
 
 
@@ -238,7 +240,7 @@ int wcsicompc(const wchar *Str1,const wchar *Str2)
 {
 #if defined(_UNIX) || defined(_MSC_VER) || defined(__APPLE__) || \
     defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
-    defined(__OpenBSD__)
+    defined(__OpenBSD__) || defined(__DJGPP__) || defined(macintosh)
   return my_wcscmp(Str1,Str2);
 #elif defined(__MINGW32__)
   return _wcsicmp(Str1,Str2);

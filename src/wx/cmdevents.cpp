@@ -1,9 +1,15 @@
 #include "wx/wxvbam.h"
 
 #include <wx/aboutdlg.h>
+#include <wx/dir.h>
+#if defined(__WXQT__) && defined(__ANDROID__)
+#include <wx/generic/aboutdlgg.h>
+#endif
+#include <wx/dynlib.h>
 #include <wx/ffile.h>
+#include <wx/filename.h>
 #include <wx/numdlg.h>
-#include <wx/progdlg.h>
+#include "wx/widgets/pulse-action-dialog.h"
 #include <wx/regex.h>
 #include <wx/sstream.h>
 #include <wx/url.h>
@@ -11,6 +17,9 @@
 #include <wx/msgdlg.h>
 
 #include "components/filters_interframe/interframe.h"
+#include "wx/language-compat.h"
+#include "wx/rpi.h"
+#include "wx/widgets/render-plugin.h"
 #include "core/base/check.h"
 #include "core/base/version.h"
 #include "core/gb/gb.h"
@@ -23,17 +32,21 @@
 #include "core/gba/gbaGlobals.h"
 #include "core/gba/gbaPrint.h"
 #include "core/gba/gbaSound.h"
+#include "wx/android-compat.h"
+#include "wx/builtin-translations.h"
 #include "wx/config/cmdtab.h"
 #include "wx/config/option-proxy.h"
 #include "wx/config/option.h"
+#include "wx/dialogs/base-dialog.h"
 #include "wx/dialogs/game-maker.h"
+#include "wx/macsandbox.h"
 #include "wx/wxvbam.h"
 #include "wx/widgets/group-check-box.h"
 #include "wx/widgets/user-input-ctrl.h"
 #include "wx/widgets/utils.h"
 
 #define GetXRCDialog(n) \
-    wxStaticCast(wxGetApp().frame->FindWindowByName(n), wxDialog)
+    wxGetApp().frame->LoadDialog(n)
 
 void RefreshFrame(void)
 {
@@ -46,12 +59,7 @@ void RefreshFrame(void)
     const bool is_fullscreen = OPTION(kGeomFullScreen);
     const bool is_maximized = OPTION(kGeomIsMaximized);
 
-    // note: if linking statically, next 2 pull in lot of unused code
-    // maybe in future if not wxSHARED, load only builtin-needed handlers
-    xr->InitAllHandlers();
-    xr->AddHandler(new widgets::GroupCheckBoxXmlHandler());
-    xr->AddHandler(new widgets::UserInputCtrlXmlHandler());
-    wxInitAllImageHandlers();
+    InitXmlResourceHandlers(xr);
 
     wxGetApp().SetExitOnFrameDelete(false);
 
@@ -140,22 +148,18 @@ void MainFrame::GetMenuOptionConfig(const wxString& menu_name,
     }
 }
 
-void MainFrame::GetMenuOptionInt(const wxString& menuName, int* field, int mask)
+bool MainFrame::IsMenuOptionChecked(const wxString& menuName, bool fallback) const
 {
-    VBAM_CHECK(field);
-    int value = mask;
-    bool is_checked = ((*field) & (mask)) != (value);
     int id = wxXmlResource::GetXRCID(menuName);
 
     for (size_t i = 0; i < checkable_mi.size(); i++) {
         if (checkable_mi[i].cmd != id)
             continue;
 
-        is_checked = checkable_mi[i].mi->IsChecked();
-        break;
+        return checkable_mi[i].mi->IsChecked();
     }
 
-    *field = ((*field) & ~(mask)) | (is_checked ? (value) : 0);
+    return fallback;
 }
 
 void MainFrame::SetMenuOption(const wxString& menuName, bool value)
@@ -179,7 +183,10 @@ static void toggleBooleanVar(bool *menuValue, bool *globalVar)
         *globalVar = *menuValue;
 }
 
-static void toggleBitVar(bool *menuValue, int *globalVar, int mask)
+// `globalVar` is an int or an int32_t, which differ where int32_t is a long
+// (Retro68).
+template <typename T>
+static void toggleBitVar(bool *menuValue, T *globalVar, int mask)
 {
     bool isEnabled = ((*globalVar) & (mask)) != (mask);
     if (*menuValue == isEnabled)
@@ -194,7 +201,21 @@ static void toggleBitVar(bool *menuValue, int *globalVar, int mask)
 EVT_HANDLER(wxID_OPEN, "Open ROM...")
 {
     static int open_ft = 0;
+    static wxString last_gba_picked_dir;
     const wxString gba_rom_dir = OPTION(kGBAROMDir);
+
+    // Hold Shift while invoking this menu item (or its accelerator) to
+    // open at the last directory a file was actually picked from,
+    // instead of the configured ROM directory.
+    const bool use_remembered =
+        wxGetKeyState(WXK_SHIFT) && !last_gba_picked_dir.empty();
+
+    wxString start_dir;
+    if (use_remembered) {
+        start_dir = last_gba_picked_dir;
+    } else if (!gba_rom_dir.empty()) {
+        start_dir = wxGetApp().GetAbsolutePath(gba_rom_dir);
+    }
 
     // FIXME: ignore if non-existent or not a dir
     wxString pats = _(
@@ -216,16 +237,18 @@ EVT_HANDLER(wxID_OPEN, "Open ROM...")
         "*.tar;*.zip;*.7z;*.rar|");
     pats.append(wxALL_FILES);
 
-    wxFileDialog dlg(this, _("Open ROM file"), gba_rom_dir, "",
+    wxFileDialog dlg(this, _("Open ROM file"), start_dir, "",
         pats,
         wxFD_OPEN | wxFD_FILE_MUST_EXIST);
 
-    SetGenericPath(dlg, gba_rom_dir);
+    SetGenericPath(dlg, start_dir);
 
     dlg.SetFilterIndex(open_ft);
 
-    if (ShowModal(&dlg) == wxID_OK)
+    if (ShowModal(&dlg) == wxID_OK) {
+        last_gba_picked_dir = dlg.GetDirectory();
         wxGetApp().pending_load = dlg.GetPath();
+    }
 
     open_ft = dlg.GetFilterIndex();
     if (gba_rom_dir.empty()) {
@@ -236,7 +259,18 @@ EVT_HANDLER(wxID_OPEN, "Open ROM...")
 EVT_HANDLER(OpenGB, "Open GB...")
 {
     static int open_ft = 0;
+    static wxString last_gb_picked_dir;
     const wxString gb_rom_dir = OPTION(kGBROMDir);
+
+    const bool use_remembered =
+        wxGetKeyState(WXK_SHIFT) && !last_gb_picked_dir.empty();
+
+    wxString start_dir;
+    if (use_remembered) {
+        start_dir = last_gb_picked_dir;
+    } else if (!gb_rom_dir.empty()) {
+        start_dir = wxGetApp().GetAbsolutePath(gb_rom_dir);
+    }
 
     // FIXME: ignore if non-existent or not a dir
     wxString pats = _(
@@ -249,15 +283,17 @@ EVT_HANDLER(OpenGB, "Open GB...")
         "*.dmg.z;*.gb.z;*.gbc.z;*.cgb.z;*.sgb.z;"
         "*.tar;*.zip;*.7z;*.rar|");
     pats.append(wxALL_FILES);
-    wxFileDialog dlg(this, _("Open GB ROM file"), gb_rom_dir, "",
+    wxFileDialog dlg(this, _("Open GB ROM file"), start_dir, "",
         pats,
         wxFD_OPEN | wxFD_FILE_MUST_EXIST);
     dlg.SetFilterIndex(open_ft);
 
-    SetGenericPath(dlg, gb_rom_dir);
+    SetGenericPath(dlg, start_dir);
 
-    if (ShowModal(&dlg) == wxID_OK)
+    if (ShowModal(&dlg) == wxID_OK) {
+        last_gb_picked_dir = dlg.GetDirectory();
         wxGetApp().pending_load = dlg.GetPath();
+    }
 
     open_ft = dlg.GetFilterIndex();
     if (gb_rom_dir.empty()) {
@@ -268,7 +304,18 @@ EVT_HANDLER(OpenGB, "Open GB...")
 EVT_HANDLER(OpenGBC, "Open GBC...")
 {
     static int open_ft = 0;
+    static wxString last_gbc_picked_dir;
     const wxString gbc_rom_dir = OPTION(kGBGBCROMDir);
+
+    const bool use_remembered =
+        wxGetKeyState(WXK_SHIFT) && !last_gbc_picked_dir.empty();
+
+    wxString start_dir;
+    if (use_remembered) {
+        start_dir = last_gbc_picked_dir;
+    } else if (!gbc_rom_dir.empty()) {
+        start_dir = wxGetApp().GetAbsolutePath(gbc_rom_dir);
+    }
 
     // FIXME: ignore if non-existent or not a dir
     wxString pats = _(
@@ -281,15 +328,17 @@ EVT_HANDLER(OpenGBC, "Open GBC...")
         "*.dmg.z;*.gb.z;*.gbc.z;*.cgb.z;*.sgb.z;"
         "*.tar;*.zip;*.7z;*.rar|");
     pats.append(wxALL_FILES);
-    wxFileDialog dlg(this, _("Open GBC ROM file"), gbc_rom_dir, "",
+    wxFileDialog dlg(this, _("Open GBC ROM file"), start_dir, "",
         pats,
         wxFD_OPEN | wxFD_FILE_MUST_EXIST);
     dlg.SetFilterIndex(open_ft);
 
-    SetGenericPath(dlg, gbc_rom_dir);
+    SetGenericPath(dlg, start_dir);
 
-    if (ShowModal(&dlg) == wxID_OK)
+    if (ShowModal(&dlg) == wxID_OK) {
+        last_gbc_picked_dir = dlg.GetDirectory();
         wxGetApp().pending_load = dlg.GetPath();
+    }
 
     open_ft = dlg.GetFilterIndex();
     if (gbc_rom_dir.empty()) {
@@ -509,16 +558,18 @@ EVT_HANDLER_MASK(ImportBatteryFile, "Import battery file...", CMDEN_GB | CMDEN_G
         return;
 
     wxString fn = dlg.GetPath();
-    ret = wxMessageBox(_("Importing a battery file will erase any saved games (permanently after the next write). Do you want to continue?"),
+    ret = wxMessageBox(_("Importing a battery file will overwrite the current .sav file and reset the current running game. Do you want to continue?"),
         _("Confirm import"), wxYES_NO | wxICON_EXCLAMATION);
 
     if (ret == wxYES) {
         wxString msg;
 
-        if (panel->emusys->emuReadBattery(UTF8(fn)))
+        if (panel->emusys->emuReadBattery(UTF8(fn))) {
+            panel->emusys->emuReset();
             msg.Printf(_("Loaded battery %s"), fn.wc_str());
-        else
+        } else {
             msg.Printf(_("Error loading battery %s"), fn.wc_str());
+        }
 
         systemScreenMessage(msg);
     }
@@ -795,20 +846,37 @@ EVT_HANDLER_MASK(ScreenCapture, "Screen capture...", CMDEN_GB | CMDEN_GBA)
     wxString fn = dlg.GetPath();
     int fmt = dlg.GetFilterIndex();
 
-    if (fn.size() >= 4) {
-        if (wxString(fn.substr(fn.size() - 4)).IsSameAs(wxT(".bmp"), false))
+    // The Android file picker hands back a Storage-Access-Framework content://
+    // URI, which the stdio-based image writers cannot open. Write to a local
+    // staging file -- named after the picked document, so the format check
+    // below still has an extension to read -- and transfer it once written.
+    const wxString out_name =
+        VbamStageAndroidOutputFile(fn, fmt == 0 ? wxT("png") : wxT("bmp"));
+
+    if (out_name.size() >= 4) {
+        if (wxString(out_name.substr(out_name.size() - 4)).IsSameAs(wxT(".bmp"), false))
             fmt = 1;
-        else if (wxString(fn.substr(fn.size() - 4)).IsSameAs(wxT(".png"), false))
+        else if (wxString(out_name.substr(out_name.size() - 4)).IsSameAs(wxT(".png"), false))
             fmt = 0;
     }
 
-    if (fmt == 0)
-        panel->emusys->emuWritePNG(UTF8(fn));
+    bool ok = fmt == 0 ? panel->emusys->emuWritePNG(UTF8(out_name))
+                       : panel->emusys->emuWriteBMP(UTF8(out_name));
+
+    if (ok)
+        ok = VbamCommitAndroidOutputFile(out_name);
     else
-        panel->emusys->emuWriteBMP(UTF8(fn));
+        VbamDiscardAndroidOutputFile(out_name);
 
     wxString msg;
-    msg.Printf(_("Wrote snapshot %s"), fn.wc_str());
+
+    // The write was previously reported as successful whatever happened, so a
+    // failure left no trace at all.
+    if (ok)
+        msg.Printf(_("Wrote snapshot %s"), fn.wc_str());
+    else
+        msg.Printf(_("Error saving snapshot file %s"), fn.wc_str());
+
     systemScreenMessage(msg);
 }
 
@@ -1394,7 +1462,10 @@ EVT_HANDLER_MASK(Load, "Load state...", CMDEN_GB | CMDEN_GBA)
     if (ret != wxID_OK)
         return;
 
-    panel->LoadState(dlg.GetPath());
+    // LoadState() takes a wxFileName, which mangles an Android content:// URI
+    // (and the state reader could not open one anyway), so resolve it to a
+    // local copy first. A no-op for a real path.
+    panel->LoadState(VbamResolveAndroidContentUri(dlg.GetPath()));
 }
 
 // new
@@ -1490,7 +1561,24 @@ EVT_HANDLER_MASK(Save, "Save state as...", CMDEN_GB | CMDEN_GBA)
     if (ret != wxID_OK)
         return;
 
-    panel->SaveState(dlg.GetPath());
+    // SaveState() takes a wxFileName, which mangles an Android content:// URI
+    // (and the state writer could not open one anyway), so write to a local
+    // staging file and transfer it to the picked document. A no-op for a real
+    // path.
+    const wxString out_name = VbamStageAndroidOutputFile(dlg.GetPath(), wxT("sgm"));
+
+    if (!panel->SaveState(out_name)) {
+        VbamDiscardAndroidOutputFile(out_name);
+        return;
+    }
+
+    if (!VbamCommitAndroidOutputFile(out_name)) {
+        // SaveState() already reported success for the staging file, so say
+        // that the state did not reach the file the user actually picked.
+        wxString msg;
+        msg.Printf(_("Error saving state %s"), dlg.GetPath().wc_str());
+        systemScreenMessage(msg);
+    }
 }
 
 static int state_slot = 0;
@@ -1841,7 +1929,7 @@ EVT_HANDLER_MASK(Disassemble, "Disassemble...", CMDEN_GB | CMDEN_GBA)
 
 EVT_HANDLER(Logging, "Logging...")
 {
-    wxDialog* dlg = wxGetApp().frame->logdlg.get();
+    wxDialog* dlg = wxGetApp().frame->GetLogDialog();
     dlg->SetWindowStyle(wxCAPTION | wxRESIZE_BORDER);
     dlg->Show();
     dlg->Raise();
@@ -1876,6 +1964,47 @@ EVT_HANDLER_MASK(TileViewer, "Tile Viewer...", CMDEN_GB | CMDEN_GBA)
 {
     TileViewer();
 }
+
+#ifdef ENABLE_LUA
+#include "wx/lua/lua_console.h"
+#include "wx/lua/lua_editor.h"
+#include "wx/lua/lua_engine.h"
+
+EVT_HANDLER(LuaRunScript, "Run Lua script...")
+{
+    wxFileDialog dlg(this, _("Run Lua script"), "", "",
+        _("Lua scripts (*.lua)|*.lua|All files|*"),
+        wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+    if (dlg.ShowModal() != wxID_OK)
+        return;
+    auto* console = vbam::wx::LuaConsoleEnsure(this);
+    console->Show();
+    vbam::wx::LuaConsoleHookLog();
+    if (!vbam::wx::LuaInstance().LoadFile(std::string(dlg.GetPath().mb_str())))
+        wxLogError(_("Lua script failed to load — see console"));
+}
+
+EVT_HANDLER(LuaStopScript, "Stop Lua script")
+{
+    vbam::wx::LuaInstance().Stop();
+    if (auto* c = vbam::wx::LuaConsoleIfAny())
+        c->Append("[lua] script stopped");
+}
+
+EVT_HANDLER(LuaConsole, "Show Lua console")
+{
+    auto* console = vbam::wx::LuaConsoleEnsure(this);
+    vbam::wx::LuaConsoleHookLog();
+    console->Show(!console->IsShown());
+}
+
+EVT_HANDLER(LuaEditor, "Show Lua editor")
+{
+    auto* editor = vbam::wx::LuaEditorEnsure(this);
+    editor->Show(!editor->IsShown());
+    if (editor->IsShown()) editor->Raise();
+}
+#endif  // ENABLE_LUA
 
 #if defined(VBAM_ENABLE_DEBUGGER)
 extern int remotePort;
@@ -1952,25 +2081,18 @@ void MainFrame::GDBBreak()
                 msg.Printf(_("Waiting for connection on port %d"), gopts.gdb_port);
             }
 
-            wxProgressDialog dlg(_("Waiting for GDB..."), msg, 100, this,
-                wxPD_APP_MODAL | wxPD_CAN_ABORT | wxPD_ELAPSED_TIME);
             bool connected = false;
-
-            while (dlg.Pulse()) {
+            widgets::PulseActionDialog dlg(this, _("Waiting for GDB..."), msg,
+                [&](wxString&) {
 #ifndef __WXMSW__
-
-                if (!gopts.gdb_port)
-                    connected = debugWaitPty();
-                else
+                    if (!gopts.gdb_port)
+                        connected = debugWaitPty();
+                    else
 #endif
-                    connected = debugWaitSocket();
-
-                if (connected)
-                    break;
-
-                // sleep a bit more in case of infinite loop
-                wxMilliSleep(10);
-            }
+                        connected = debugWaitSocket();
+                    return !connected;
+                });
+            dlg.ShowModal();
 
             if (connected) {
                 remotePort = gopts.gdb_port;
@@ -2105,9 +2227,32 @@ EVT_HANDLER(SetSize6x, "6x")
     OPTION(kDispScale) = 6;
 }
 
+
+// Returns a valid override key for the loaded GBA ROM.
+// Uses the 4-char game code if all bytes are printable ASCII,
+// otherwise falls back to "CRC_XXXXXXXX" using zlib crc32.
+static wxString gbaGetOverrideId() {
+    bool valid = true;
+    for (int i = 0; i < 4; i++) {
+        uint8_t c = g_rom[0xac + i];
+        if (c < 0x21 || c > 0x7e) { valid = false; break; }
+    }
+    if (valid)
+        return wxString((const char*)&g_rom[0xac], wxConvLibc, 4);
+    uint32_t romcrc = crc32(0L, g_rom, gbaGetRomSize());
+    return wxString::Format(wxT("CRC_%08X"), romcrc);
+}
+
 EVT_HANDLER(GameBoyAdvanceConfigure, "Game Boy Advance options...")
 {
     wxDialog* dlg = GetXRCDialog("GameBoyAdvanceConfig");
+    // The dialog's notebook tabs are lazily parsed; force-load them all so
+    // the override controls below exist before we touch them.
+    auto* base = wxStaticCast(dlg, dialogs::BaseDialog);
+    const int tab_count = base->LazyTabCount();
+    for (int i = 0; i < tab_count; ++i)
+        base->LoadLazyTab(i);
+
     wxTextCtrl* ovcmt = XRCCTRL(*dlg, "Comment", wxTextCtrl);
     wxString cmt;
     wxChoice *ovrtc = XRCCTRL(*dlg, "OvRTC", wxChoice),
@@ -2116,7 +2261,7 @@ EVT_HANDLER(GameBoyAdvanceConfigure, "Game Boy Advance options...")
              *ovmir = XRCCTRL(*dlg, "OvMirroring", wxChoice);
 
     if (panel->game_type() == IMAGE_GBA) {
-        wxString s = wxString((const char*)&g_rom[0xac], wxConvLibc, 4);
+        wxString s = gbaGetOverrideId();
         XRCCTRL(*dlg, "GameCode", wxControl)
             ->SetLabel(s);
         cmt = wxString((const char*)&g_rom[0xa0], wxConvLibc, 12);
@@ -2153,7 +2298,7 @@ EVT_HANDLER(GameBoyAdvanceConfigure, "Game Boy Advance options...")
 
     if (panel->game_type() == IMAGE_GBA) {
         agbPrintEnable(OPTION(kPrefAgbPrint));
-        wxString s = wxString((const char*)&g_rom[0xac], wxConvLibc, 4);
+        wxString s = gbaGetOverrideId();
         wxFileConfig* cfg = wxGetApp().overrides_.get();
         bool chg;
 
@@ -2265,7 +2410,11 @@ EVT_HANDLER_MASK(DisplayConfigure, "Display options...", CMDEN_NREC_ANY)
     }
 
     const uint32_t bitdepth = OPTION(kBitDepth);
-    systemColorDepth = (int)((bitdepth + 1) << 3);
+    // Don't override systemColorDepth if a plugin filter is active
+    // Plugin filters have specific color depth requirements
+    if (OPTION(kDispFilter) != config::Filter::kPlugin) {
+        systemColorDepth = (int)((bitdepth + 1) << 3);
+    }
 
     const int frame_skip = OPTION(kPrefFrameSkip);
     if (frame_skip != -1) {
@@ -2275,14 +2424,87 @@ EVT_HANDLER_MASK(DisplayConfigure, "Display options...", CMDEN_NREC_ANY)
     update_opts();
 }
 
+// Helper function to get list of valid plugin paths.
+// Uses the app-level cache (pre-populated on startup via CallAfter).
+// If not yet enumerated, triggers enumeration now.
+static wxArrayString GetValidPluginPaths() {
+    wxvbamApp& app = wxGetApp();
+    if (!app.ArePluginsEnumerated()) {
+        app.EnumeratePlugins();
+    }
+    return app.GetValidPlugins();
+}
+
 EVT_HANDLER_MASK(ChangeFilter, "Change Pixel Filter", CMDEN_NREC_ANY)
 {
-    OPTION(kDispFilter).Next();
+    const config::Filter current_filter = OPTION(kDispFilter);
+    const wxString current_plugin = OPTION(kDispFilterPlugin);
+    wxString msg;
+
+    if (current_filter == config::Filter::kPlugin) {
+        // Currently on a plugin - cycle to next plugin or wrap to kNone
+        wxArrayString plugins = GetValidPluginPaths();
+
+        if (plugins.empty()) {
+            // No plugins available, go to None
+            OPTION(kDispFilter) = config::Filter::kNone;
+            OPTION(kDispFilterPlugin) = wxEmptyString;
+            msg.Printf(_("Filter: %s"), config::Option::ByID(config::OptionID::kDispFilter)->GetEnumString());
+        } else {
+            // Find current plugin index
+            int current_index = plugins.Index(current_plugin);
+            if (current_index == wxNOT_FOUND) {
+                current_index = -1;  // Will become 0 after increment
+            }
+
+            int next_index = current_index + 1;
+            if (next_index >= static_cast<int>(plugins.size())) {
+                // Wrapped past last plugin, go to None
+                OPTION(kDispFilter) = config::Filter::kNone;
+                OPTION(kDispFilterPlugin) = wxEmptyString;
+                msg.Printf(_("Filter: %s"), config::Option::ByID(config::OptionID::kDispFilter)->GetEnumString());
+            } else {
+                // Go to next plugin
+                OPTION(kDispFilterPlugin) = plugins[next_index];
+                wxFileName fn(plugins[next_index]);
+                msg.Printf(_("Filter: Plugin (%s)"), fn.GetName());
+            }
+        }
+    } else {
+        // Not on plugin - cycle through built-in filters
+        const int old_value = static_cast<int>(current_filter);
+        const int max_builtin = static_cast<int>(config::Filter::kPlugin);
+        int new_value = old_value + 1;
+        if (new_value >= max_builtin) {
+            // Reached kPlugin - check if plugins are available
+            wxArrayString plugins = GetValidPluginPaths();
+            if (!plugins.empty()) {
+                // Switch to first plugin
+                OPTION(kDispFilter) = config::Filter::kPlugin;
+                OPTION(kDispFilterPlugin) = plugins[0];
+                wxFileName fn(plugins[0]);
+                msg.Printf(_("Filter: Plugin (%s)"), fn.GetName());
+            } else {
+                // No plugins, wrap to None
+                OPTION(kDispFilter) = config::Filter::kNone;
+                msg.Printf(_("Filter: %s"), config::Option::ByID(config::OptionID::kDispFilter)->GetEnumString());
+            }
+        } else {
+            // Normal filter cycling
+            OPTION(kDispFilter) = static_cast<config::Filter>(new_value);
+            msg.Printf(_("Filter: %s"), config::Option::ByID(config::OptionID::kDispFilter)->GetEnumString());
+        }
+    }
+
+    systemScreenMessage(msg);
 }
 
 EVT_HANDLER_MASK(ChangeIFB, "Change Interframe Blending", CMDEN_NREC_ANY)
 {
     OPTION(kDispIFB).Next();
+    wxString msg;
+    msg.Printf(_("Interframe Blending: %s"), config::Option::ByID(config::OptionID::kDispIFB)->GetEnumString());
+    systemScreenMessage(msg);
 }
 
 EVT_HANDLER_MASK(SoundConfigure, "Sound options...", CMDEN_NREC_ANY)
@@ -2335,8 +2557,28 @@ EVT_HANDLER(FactoryReset, "Factory Reset...")
 
     if (dlg.ShowModal() == wxID_YES) {
         wxConfigBase::Get()->DeleteAll();
-        wxExecute(wxStandardPaths::Get().GetExecutablePath(), wxEXEC_ASYNC);
-        Close(true);
+
+        // The new instance gets this one's command line.
+        wxArrayString args = wxTheApp->argv.GetArguments();
+        if (!args.empty())
+            args.RemoveAt(0);
+
+        // On macOS it goes through Launch Services: executed directly it would
+        // be a child of this sandboxed process, and die.
+        macsandbox::LaunchNewInstance(args, [this, args](bool launched) {
+            if (!launched && !macsandbox::Active()) {
+                std::vector<wxWCharBuffer> strings;
+                strings.push_back(wxStandardPaths::Get().GetExecutablePath().wc_str());
+                for (const wxString& arg : args)
+                    strings.push_back(arg.wc_str());
+                std::vector<const wchar_t*> argv;
+                for (const wxWCharBuffer& s : strings)
+                    argv.push_back(s.data());
+                argv.push_back(nullptr);
+                wxExecute(argv.data(), wxEXEC_ASYNC);
+            }
+            Close(true);
+        });
     }
 }
 
@@ -2365,7 +2607,11 @@ EVT_HANDLER(wxID_ABOUT, "About...")
     // setting website, icon, license uses custom aboutbox on win32 & macosx
     // but at least win32 standard about is nothing special
     ai.SetWebSite(wxT("http://visualboyadvance-m.org/"));
-    ai.SetIcon(GetIcons().GetIcon(wxSize(32, 32), wxIconBundle::FALLBACK_NEAREST_LARGER));
+    // wxIconBundle::GetIcon() dereferences its ref data without checking it,
+    // so it cannot be called on a bundle that was never given an icon.
+    if (GetIcons().GetIconCount() != 0) {
+        ai.SetIcon(GetIcons().GetIcon(wxSize(32, 32), wxIconBundle::FALLBACK_NEAREST_LARGER));
+    }
     ai.SetDescription(_("Nintendo Game Boy / Color / Advance emulator."));
     ai.SetCopyright(_("Copyright (C) 1999-2003 Forgotten\nCopyright (C) 2004-2006 VBA development team\nCopyright (C) 2007-2020 VBA-M development team"));
     ai.SetLicense(_(
@@ -2413,9 +2659,26 @@ EVT_HANDLER(wxID_ABOUT, "About...")
     ai.AddDeveloper(wxT("retro-wertz"));
     ai.AddDeveloper(wxT("denisfa"));
     ai.AddDeveloper(wxT("orbea"));
+    ai.AddDeveloper(wxT("andyvand"));
+    ai.AddDeveloper(wxT("mGBA"));
     ai.AddDeveloper(wxT("Orig. VBA team"));
     ai.AddDeveloper(wxT("... many contributors who send us patches/PRs"));
+#if defined(__WXQT__) && defined(__ANDROID__)
+    // wxAboutBox() creates the dialog and shows it itself, so it never passes
+    // through MainFrame::ShowModal() and is neither fitted to the screen nor
+    // made scrollable: on a phone the license text runs off the bottom, and the
+    // dialog's own button goes with it, leaving nothing to dismiss it with.
+    // Build the same generic dialog here so it goes through the Android
+    // adaptation, which scrolls the text and pins the button row along the
+    // bottom, and label that button Close, which is all it does.
+    wxGenericAboutDialog dlg(ai, this);
+    if (wxWindow* const button = dlg.FindWindow(wxID_OK)) {
+        button->SetLabel(_("Close"));
+    }
+    ShowModal(&dlg);
+#else
     wxAboutBox(ai);
+#endif
 }
 
 EVT_HANDLER(Bilinear, "Use bilinear filter with 3d renderer")
@@ -2428,15 +2691,32 @@ EVT_HANDLER(RetainAspect, "Retain aspect ratio when resizing")
     GetMenuOptionConfig("RetainAspect", config::OptionID::kDispStretch);
 }
 
-EVT_HANDLER(Printer, "Enable printer emulation")
+#ifndef NO_LINK
+// The Game Boy printer and a link session are mutually exclusive uses of the
+// serial port, so the printer is turned off for the duration of a session.
+// Remembered here rather than written through to the option, so an enforced
+// off does not become the user's saved preference.
+static bool printer_enabled_before_link = false;
+static bool printer_suspended_by_link = false;
+
+// Reattaches the GB serial handler to whichever of the two owns it now.
+static void UpdateGbSerialFunction()
+{
+    gbSerialFunction = coreOptions.gbPrinterEnabled ? gbPrinterSend : gbStartLink;
+}
+
+#endif  // NO_LINK
+
+EVT_HANDLER_MASK(Printer, "Enable printer emulation", CMDEN_LINK_OFF)
 {
     GetMenuOptionInt("Printer", &coreOptions.gbPrinterEnabled, 1);
-#if (defined __WIN32__ || defined _WIN32)
 #ifndef NO_LINK
     gbSerialFunction = gbStartLink;
+    // An explicit toggle is the user's preference, so it survives the next
+    // link session rather than being overwritten when that session ends.
+    printer_enabled_before_link = coreOptions.gbPrinterEnabled != 0;
 #else
     gbSerialFunction = NULL;
-#endif
 #endif
     if (coreOptions.gbPrinterEnabled)
         gbSerialFunction = gbPrinterSend;
@@ -2489,11 +2769,6 @@ EVT_HANDLER_MASK(GBLcdFilter, "Enable LCD filter", CMDEN_GB)
     GetMenuOptionConfig("GBLcdFilter", config::OptionID::kGBLCDFilter);
 }
 
-EVT_HANDLER(GBColorOption, "Enable GB color option")
-{
-    GetMenuOptionConfig("GBColorOption", config::OptionID::kGBColorOption);
-}
-
 EVT_HANDLER(ApplyPatches, "Apply IPS/UPS/IPF patches if found")
 {
     GetMenuOptionConfig("ApplyPatches", config::OptionID::kPrefAutoPatch);
@@ -2540,11 +2815,6 @@ EVT_HANDLER(RTC, "Enable RTC (vba-over.ini override is rtcEnabled")
     update_opts();
 }
 
-EVT_HANDLER(Transparent, "Draw on-screen messages transparently")
-{
-    GetMenuOptionConfig("Transparent", config::OptionID::kPrefShowSpeedTransparent);
-}
-
 EVT_HANDLER(SkipIntro, "Skip BIOS initialization")
 {
     GetMenuOptionConfig("SkipIntro", config::OptionID::kPrefSkipBios);
@@ -2580,24 +2850,137 @@ EVT_HANDLER(HideMenuBar, "Hide menu bar when mouse is inactive")
     GetMenuOptionConfig("HideMenuBar", config::OptionID::kUIHideMenuBar);
 }
 
+EVT_HANDLER(OnScreenController, "Show the on-screen touch controller")
+{
+    GetMenuOptionConfig("OnScreenController", config::OptionID::kUIShowOnScreenController);
+}
+
 EVT_HANDLER(SuspendScreenSaver, "Suspend screensaver when game is running")
 {
     GetMenuOptionConfig("SuspendScreenSaver", config::OptionID::kUISuspendScreenSaver);
+
+    // Apply right away rather than at the next pause/resume: on Android this
+    // toggle holds the wake lock that keeps the screen from locking, and the
+    // user expects the change to take effect while the game keeps running.
+    if (panel) {
+        if (gopts.suspend_screensaver)
+            panel->SuspendScreenSaver();
+        else
+            panel->UnsuspendScreenSaver();
+    }
 }
 
 #ifndef NO_LINK
 
 void MainFrame::EnableNetworkMenu()
 {
-    cmd_enable &= ~CMDEN_LINK_ANY;
+    const bool linked = GetOpenLinkMode() != LINK_DISCONNECTED;
 
+    cmd_enable &= ~(CMDEN_LINK_ANY | CMDEN_LINK_OFF);
+
+    // "Start Link..." attaches either transport: the NetLink dialog in
+    // network mode, or a direct IPC attach in local mode. It only stays
+    // disabled while the link type is "Nothing".
     if (gopts.gba_link_type != 0)
         cmd_enable |= CMDEN_LINK_ANY;
 
-    if (OPTION(kGBALinkProto))
-        cmd_enable &= ~CMDEN_LINK_ANY;
+    if (!linked)
+        cmd_enable |= CMDEN_LINK_OFF;
+
+    // Suspend the printer for the session, restoring the user's setting when
+    // the session ends.
+    if (linked && !printer_suspended_by_link) {
+        printer_enabled_before_link = coreOptions.gbPrinterEnabled != 0;
+        printer_suspended_by_link = true;
+        coreOptions.gbPrinterEnabled = 0;
+        SetMenuOption("Printer", 0);
+        UpdateGbSerialFunction();
+    } else if (!linked && printer_suspended_by_link) {
+        printer_suspended_by_link = false;
+        coreOptions.gbPrinterEnabled = printer_enabled_before_link ? 1 : 0;
+        SetMenuOption("Printer", coreOptions.gbPrinterEnabled ? 1 : 0);
+        UpdateGbSerialFunction();
+    }
+
+    // The one menu entry both starts and stops, so it says which it will do.
+    // XRC turns '_' into wx's '&' mnemonic marker when it loads a label; a
+    // label set from code has to use '&' itself. Any accelerator text the
+    // binding code appended is carried across, since SetItemLabel replaces the
+    // whole string.
+    for (const cmditem& cmd_item : cmdtab) {
+        if (cmd_item.cmd_id != XRCID("LanLink") || !cmd_item.mi)
+            continue;
+
+        const wxString old_label = cmd_item.mi->GetItemLabel();
+        wxString accel;
+        const size_t tab_index = old_label.find('\t');
+        if (tab_index != wxString::npos) {
+            accel = old_label.substr(tab_index);
+        } else {
+            const size_t paren_index = old_label.rfind(" (");
+            if (paren_index != wxString::npos && old_label.Last() == ')')
+                accel = old_label.substr(paren_index);
+        }
+
+        const wxString label =
+            (linked ? _("Stop &Link") : _("Start &Link...")) + accel;
+        if (label != old_label)
+            cmd_item.mi->SetItemLabel(label);
+        break;
+    }
 
     enable_menus();
+}
+
+// Brings a link session up for the configured mode without going through the
+// menu handler. Returns true if a session is running afterwards. Network and
+// Dolphin modes need the NetLink dialog, so they are not restarted silently.
+static bool RestartLinkSession()
+{
+    MainFrame* mf = wxGetApp().frame;
+    const LinkMode configured = mf->GetConfiguredLinkMode();
+
+    if (configured == LINK_DISCONNECTED)
+        return false;
+
+    if (configured == LINK_GAMECUBE_DOLPHIN || !OPTION(kGBALinkProto))
+        return false;
+
+    EnableSpeedHacks(OPTION(kGBALinkFast));
+
+    if (InitLink(configured) != LINK_OK) {
+        // InitIPC already reported the specific failure.
+        CloseLink();
+        return false;
+    }
+
+    if (configured == LINK_GAMEBOY_IPC)
+        gbInitLink();
+
+    systemScreenMessage(
+        wxString::Format(_("Started local link as player %d"), GetLinkPlayerId() + 1));
+    return true;
+}
+
+// Drops the current session and brings it back up under the settings that just
+// changed. Nothing to do when no session was running.
+static void RelinkAfterSettingChange()
+{
+    MainFrame* mf = wxGetApp().frame;
+
+    if (GetOpenLinkMode() == LINK_DISCONNECTED) {
+        mf->EnableNetworkMenu();
+        return;
+    }
+
+    CloseLink();
+
+    if (!RestartLinkSession()) {
+        systemScreenMessage(_("Link stopped: restart it to apply the new settings"));
+    }
+
+    mf->GetPanel()->SetFrameTitle();
+    mf->EnableNetworkMenu();
 }
 
 void SetLinkTypeMenu(const char* type, int value)
@@ -2611,33 +2994,47 @@ void SetLinkTypeMenu(const char* type, int value)
     mf->SetMenuOption(type, 1);
     gopts.gba_link_type = value;
     update_opts();
-    CloseLink();
-    mf->EnableNetworkMenu();
+    // The mode is part of the session, so an open one is rebuilt under the new
+    // type rather than left running as the old one.
+    RelinkAfterSettingChange();
 }
 
 #endif  // NO_LINK
 
-EVT_HANDLER_MASK(LanLink, "Start Network link", CMDEN_LINK_ANY)
+EVT_HANDLER_MASK(LanLink, "Start link", CMDEN_LINK_ANY)
 {
 #ifndef NO_LINK
-    LinkMode mode = GetLinkMode();
-
-    if (mode != LINK_DISCONNECTED) {
-        // while we could deactivate the command when connected, it is more
-        // user-friendly to display a message indidcating why
-        wxLogError(_("LAN link is already active. Disable link mode to disconnect."));
+    // The menu entry reads "Stop Link" while a session is up, so acting on it
+    // is unambiguous and needs no confirmation.
+    if (GetOpenLinkMode() != LINK_DISCONNECTED) {
+        CloseLink();
+        systemScreenMessage(_("Link stopped"));
+        panel->SetFrameTitle();
+        EnableNetworkMenu();
         return;
     }
 
-    if (OPTION(kGBALinkProto)) {
-        // see above comment
-        wxLogError(_("Network is not supported in local mode."));
+    const LinkMode configured = GetConfiguredLinkMode();
+
+    if (configured == LINK_DISCONNECTED)
+        return;  // the CMDEN_LINK_ANY gate should prevent this
+
+    // Dolphin and the network modes collect host / player count in the
+    // NetLink dialog. Everything else in local mode attaches directly.
+    // The dialog's init handler clamps GB sessions to 2 players.
+    if (configured == LINK_GAMECUBE_DOLPHIN || !OPTION(kGBALinkProto)) {
+        wxDialog* dlg = GetXRCDialog("NetLink");
+        ShowModal(dlg);
+        panel->SetFrameTitle();
+        EnableNetworkMenu();
         return;
     }
 
-    wxDialog* dlg = GetXRCDialog("NetLink");
-    ShowModal(dlg);
+    // Local (IPC) mode: the attach is synchronous, no dialog needed.
+    CloseLink();
+    RestartLinkSession();
     panel->SetFrameTitle();
+    EnableNetworkMenu();
 #endif
 }
 
@@ -2694,20 +3091,8 @@ EVT_HANDLER(LinkProto, "Local host IPC")
 {
 #ifndef NO_LINK
     GetMenuOptionConfig("LinkProto", config::OptionID::kGBALinkProto);
-    EnableNetworkMenu();
-#endif
-}
-
-EVT_HANDLER(LinkConfigure, "Link options...")
-{
-#ifndef NO_LINK
-    wxDialog* dlg = GetXRCDialog("LinkConfig");
-
-    if (ShowModal(dlg) != wxID_OK)
-        return;
-
-    SetLinkTimeout(gopts.link_timeout);
-    update_opts();
+    // Local vs network is the transport, so an open session is rebuilt on it.
+    RelinkAfterSettingChange();
 #endif
 }
 
@@ -2716,739 +3101,129 @@ EVT_HANDLER(ExternalTranslations, "Use external translations")
     GetMenuOptionConfig("ExternalTranslations", config::OptionID::kExternalTranslations);
 }
 
+// Applies a language picked from the Languages menu: persists the choice,
+// rebuilds the locale and message catalog, and rebuilds the frame so that every
+// menu, dialog and label is recreated from the XRC in the new language.
+static void SetUiLanguage(int lang)
+{
+    OPTION(kLocale) = lang;
+
+    if (wxvbam_locale != NULL)
+        wxDELETE(wxvbam_locale);
+
+    wxvbam_locale = new wxLocale;
+    {
+        // Suppress the harmless "Cannot set locale" warning (see wxvbam.cpp).
+        const wxLogNull disable_logging;
+        wxvbam_locale->Init(lang, wxLOCALE_LOAD_DEFAULT);
+    }
+
+#if defined(_WIN32)
+    if (OPTION(kExternalTranslations) == false)
+        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
+#elif defined(__ANDROID__)
+    // The APK has no share/locale to read catalogs from; they are embedded in
+    // the binary. The loader has to be reinstalled after every wxLocale::Init(),
+    // which swaps in a fresh wxTranslations.
+    if (OPTION(kExternalTranslations) == false)
+        VbamInstallBuiltinTranslations();
+#endif
+
+    // No second argument: that parameter is the language the *msgids* are in,
+    // which is English. Passing the selected language there (as this code used
+    // to) tells wx the requested language IS the msgid language, so it skips
+    // loading the catalog entirely and the selection has no effect.
+    wxvbam_locale->AddCatalog("wxvbam");
+
+    update_opts();
+    RefreshFrame();
+}
+
+// The Language<N> handlers below are keyed by XRC id, and the same ids appear in
+// two other places that must agree with this list, item for item:
+//
+//   - the Language<N> menu items in xrc/MainMenu.xrc (the labels the user sees)
+//   - the MenuOptionIntRadioValue("Language<N>", ...) calls in guiinit.cpp
+//     (which item is shown as selected)
+//
+// A mismatch does not fail to build: it silently applies a different language
+// than the one clicked and checks the wrong menu item. Keep the three lists in
+// the same order as po/wxvbam/*.po, and add entries only for languages that
+// have a catalog there.
+
 EVT_HANDLER(Language0, "Default Language")
 {
-    OPTION(kLocale) = wxLANGUAGE_DEFAULT;
-    
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-    
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_DEFAULT);
-    
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_DEFAULT);
 }
 
-EVT_HANDLER(Language1, "Bulgarian")
+EVT_HANDLER(Language1, "Spanish (Latin American)")
 {
-    OPTION(kLocale) = wxLANGUAGE_BULGARIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_BULGARIAN);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_SPANISH_LATIN_AMERICA);
 }
 
-EVT_HANDLER(Language2, "Breton")
+EVT_HANDLER(Language2, "Spanish")
 {
-    OPTION(kLocale) = wxLANGUAGE_BRETON;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_BRETON);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_SPANISH);
 }
 
-EVT_HANDLER(Language3, "Czech")
+EVT_HANDLER(Language3, "French (France)")
 {
-    OPTION(kLocale) = wxLANGUAGE_CZECH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_CZECH);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_FRENCH_FRANCE);
 }
 
-EVT_HANDLER(Language5, "Greek")
+EVT_HANDLER(Language4, "Hebrew (Israel)")
 {
-    OPTION(kLocale) = wxLANGUAGE_GREEK;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_GREEK);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_HEBREW_ISRAEL);
 }
 
-EVT_HANDLER(Language6, "English (US)")
+EVT_HANDLER(Language5, "Hungarian (Hungary)")
 {
-    OPTION(kLocale) = wxLANGUAGE_ENGLISH_US;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_ENGLISH_US);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_HUNGARIAN_HUNGARY);
 }
 
-EVT_HANDLER(Language7, "Spanish (Latin American)")
+EVT_HANDLER(Language6, "Indonesian")
 {
-    OPTION(kLocale) = wxLANGUAGE_SPANISH_LATIN_AMERICA;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_SPANISH_LATIN_AMERICA);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_INDONESIAN);
 }
 
-EVT_HANDLER(Language8, "Spanish (Colombia)")
+EVT_HANDLER(Language7, "Italian")
 {
-    OPTION(kLocale) = wxLANGUAGE_SPANISH_COLOMBIA;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_SPANISH_COLOMBIA);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_ITALIAN_ITALY);
 }
 
-EVT_HANDLER(Language9, "Spanish (Peru)")
+EVT_HANDLER(Language8, "Korean (Korea)")
 {
-    OPTION(kLocale) = wxLANGUAGE_SPANISH_PERU;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_SPANISH_PERU);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_KOREAN_KOREA);
 }
 
-EVT_HANDLER(Language10, "Spanish (US)")
+EVT_HANDLER(Language9, "Polish (Poland)")
 {
-    OPTION(kLocale) = wxLANGUAGE_SPANISH_US;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_SPANISH_US);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_POLISH_POLAND);
 }
 
-EVT_HANDLER(Language11, "Spanish")
+EVT_HANDLER(Language10, "Portuguese (Brazil)")
 {
-    OPTION(kLocale) = wxLANGUAGE_SPANISH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_SPANISH);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_PORTUGUESE_BRAZILIAN);
 }
 
-EVT_HANDLER(Language12, "French (France)")
+EVT_HANDLER(Language11, "Swedish")
 {
-    OPTION(kLocale) = wxLANGUAGE_FRENCH_FRANCE;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_FRENCH_FRANCE);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_SWEDISH);
 }
 
-EVT_HANDLER(Language13, "French")
+EVT_HANDLER(Language12, "Turkish")
 {
-    OPTION(kLocale) = wxLANGUAGE_FRENCH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_FRENCH);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_TURKISH);
 }
 
-EVT_HANDLER(Language14, "Galician")
+EVT_HANDLER(Language13, "Ukrainian")
 {
-    OPTION(kLocale) = wxLANGUAGE_GALICIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_GALICIAN);
-
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_UKRAINIAN);
 }
 
-EVT_HANDLER(Language15, "Hebrew (Israel)")
+EVT_HANDLER(Language14, "Chinese (China)")
 {
-    OPTION(kLocale) = wxLANGUAGE_HEBREW_ISRAEL;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_HEBREW_ISRAEL);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language16, "Hungarian (Hungary)")
-{
-    OPTION(kLocale) = wxLANGUAGE_HUNGARIAN_HUNGARY;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_HUNGARIAN_HUNGARY);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language17, "Hungarian")
-{
-    OPTION(kLocale) = wxLANGUAGE_HUNGARIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_HUNGARIAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language18, "Indonesian")
-{
-    OPTION(kLocale) = wxLANGUAGE_INDONESIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_INDONESIAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language19, "Italian")
-{
-    OPTION(kLocale) = wxLANGUAGE_ITALIAN_ITALY;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_ITALIAN_ITALY);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language20, "Japanese")
-{
-    OPTION(kLocale) = wxLANGUAGE_JAPANESE;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_JAPANESE);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language21, "Korean (Korea)")
-{
-    OPTION(kLocale) = wxLANGUAGE_KOREAN_KOREA;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_KOREAN_KOREA);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language22, "Korean")
-{
-    OPTION(kLocale) = wxLANGUAGE_KOREAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_KOREAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language23, "Malay (Malaysia)")
-{
-    OPTION(kLocale) = wxLANGUAGE_MALAY_MALAYSIA;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_MALAY_MALAYSIA);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language24, "Norwegian")
-{
-    OPTION(kLocale) = wxLANGUAGE_NORWEGIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_NORWEGIAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language25, "Dutch")
-{
-    OPTION(kLocale) = wxLANGUAGE_DUTCH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_DUTCH);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language26, "Polish (Poland)")
-{
-    OPTION(kLocale) = wxLANGUAGE_POLISH_POLAND;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_POLISH_POLAND);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language27, "Polish")
-{
-    OPTION(kLocale) = wxLANGUAGE_POLISH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_POLISH);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language28, "Portuguese (Brazil)")
-{
-    OPTION(kLocale) = wxLANGUAGE_PORTUGUESE_BRAZILIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_PORTUGUESE_BRAZILIAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language29, "Portuguese (Portugal)")
-{
-    OPTION(kLocale) = wxLANGUAGE_PORTUGUESE_PORTUGAL;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_PORTUGUESE_PORTUGAL);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language30, "Russian (Russia)")
-{
-    OPTION(kLocale) = wxLANGUAGE_RUSSIAN_RUSSIA;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_RUSSIAN_RUSSIA);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language31, "Swedish")
-{
-    OPTION(kLocale) = wxLANGUAGE_SWEDISH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_SWEDISH);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language32, "Turkish")
-{
-    OPTION(kLocale) = wxLANGUAGE_TURKISH;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_TURKISH);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language33, "Ukrainian")
-{
-    OPTION(kLocale) = wxLANGUAGE_UKRAINIAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_UKRAINIAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language34, "Urdu (Pakistan)")
-{
-    OPTION(kLocale) = wxLANGUAGE_URDU_PAKISTAN;
-
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_URDU_PAKISTAN);
-
-    update_opts();
-    RefreshFrame();
-}
-
-EVT_HANDLER(Language35, "Chinese (China)")
-{
-    OPTION(kLocale) = wxLANGUAGE_CHINESE_CHINA;
-    
-    if (wxvbam_locale != NULL)
-        wxDELETE(wxvbam_locale);
-    
-    wxvbam_locale = new wxLocale;
-    wxvbam_locale->Init(OPTION(kLocale), wxLOCALE_LOAD_DEFAULT);
-
-#ifdef _WIN32
-    if (OPTION(kExternalTranslations) == false)
-        wxTranslations::Get()->SetLoader(new wxResourceTranslationsLoader);
-#endif
-
-    wxvbam_locale->AddCatalog("wxvbam", wxLANGUAGE_CHINESE_CHINA);
-    
-    update_opts();
-    RefreshFrame();
+    SetUiLanguage(wxLANGUAGE_CHINESE_CHINA);
 }
 
 // Dummy for disabling system key bindings

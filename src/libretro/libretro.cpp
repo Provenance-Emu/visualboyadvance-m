@@ -13,6 +13,7 @@
 #include "components/filters_cgb/filters_cgb.h"
 #include "components/filters_interframe/interframe.h"
 #include "core/base/check.h"
+#include "core/base/null_sound_driver.h"
 #include "core/base/system.h"
 #include "core/base/file_util.h"
 #include "core/base/sizes.h"
@@ -49,18 +50,26 @@ static retro_set_rumble_state_t rumble_cb;
 static retro_audio_sample_t audio_cb;
 retro_audio_sample_batch_t audio_batch_cb;
 
+// Optional libretro sensor interface — the host (RetroArch) hands us
+// accel/gyro from the active controller (SDL+hidapi on desktop,
+// platform sensor on mobile) when available. We probe for it on
+// init; if missing, the analog-stick → tilt mapping below stays in
+// charge and `g_sensor.get_sensor_input` won't be called.
+static retro_sensor_interface g_sensor = { nullptr, nullptr };
+static bool g_sensor_active = false;
+static int g_sensor_port = 0;
+
 static char retro_system_directory[2048];
 static char biosfile[4096];
 static bool can_dupe = false;
 
 // core options
-static bool option_sndInterpolation = true;
 static bool option_useBios = false;
 static bool option_colorizerHack = false;
 static bool option_forceRTCenable = false;
-static double option_sndFiltering = 0.5;
 static unsigned option_gbPalette = 0;
 static bool option_lcdfilter = false;
+static unsigned option_gbBorder = 0;
 
 // filters
 typedef void (*IFBFilterFunc)(uint8_t*, uint32_t, int, int);
@@ -72,6 +81,7 @@ static unsigned systemHeight = gbaHeight;
 static EmulatedSystem* core = NULL;
 static IMAGE_TYPE type = IMAGE_UNKNOWN;
 static bool libretro_supports_bitmasks = false;
+static bool enable_variable_serialization_size;
 
 // global vars
 uint8_t  systemColorMap8[0x10000];
@@ -86,6 +96,9 @@ int systemVerbose = 0;
 int systemFrameSkip = 0;
 int systemSaveUpdateCounter = SYSTEM_SAVE_NOT_UPDATED;
 int emulating = 0;
+
+static uint8_t* serializationBuffer = nullptr;
+static const size_t serializationBufferSize = 2 * 1024 * 1024; // 2MB buffer
 
 struct CoreOptions coreOptions;
 
@@ -184,10 +197,9 @@ static void* gb_rtcdata_prt(void)
     case gbCartData::MapperType::kGameGenie:
     case gbCartData::MapperType::kGameShark:
     case gbCartData::MapperType::kUnknown:
-        VBAM_NOTREACHED();
-        return NULL;
+        VBAM_NOTREACHED_RETURN(NULL);
     }
-    return NULL;
+    VBAM_NOTREACHED_RETURN(NULL);
 }
 
 static size_t gb_rtcdata_size(void)
@@ -212,7 +224,6 @@ static size_t gb_rtcdata_size(void)
     case gbCartData::MapperType::kGameShark:
     case gbCartData::MapperType::kUnknown:
         VBAM_NOTREACHED();
-        break;
     }
     return 0;
 }
@@ -278,37 +289,37 @@ static void gbInitRTC(void)
     case gbCartData::MapperType::kGameShark:
     case gbCartData::MapperType::kUnknown:
         VBAM_NOTREACHED();
-        break;
     }
+}
+
+static bool gbUpdateGeometry = false;
+static bool gbFullReInit = false;
+static void geometry_changed() {
+    struct retro_system_av_info avinfo;
+    retro_get_system_av_info(&avinfo);
+    if (!gbFullReInit)
+        environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &avinfo);
+    else
+        environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
 }
 
 static void SetGBBorder(unsigned val)
 {
-    struct retro_system_av_info avinfo;
-    unsigned _changed = 0;
-
     switch (val) {
         case 0:
-            _changed = ((systemWidth != kGBWidth) || (systemHeight != kGBHeight)) ? 1 : 0;
+            gbFullReInit = ((systemWidth != kGBWidth) || (systemHeight != kGBHeight)) ? 1 : 0;
             systemWidth = gbBorderLineSkip = kGBWidth;
             systemHeight = kGBHeight;
             gbBorderColumnSkip = gbBorderRowSkip = 0;
             break;
         case 1:
-            _changed = ((systemWidth != kSGBWidth) || (systemHeight != kSGBHeight)) ? 1 : 0;
+            gbFullReInit = ((systemWidth != kSGBWidth) || (systemHeight != kSGBHeight)) ? 1 : 0;
             systemWidth = gbBorderLineSkip = kSGBWidth;
             systemHeight = kSGBHeight;
             gbBorderColumnSkip = (kSGBWidth - kGBWidth) >> 1;
             gbBorderRowSkip = (kSGBHeight - kGBHeight) >> 1;
             break;
     }
-
-    retro_get_system_av_info(&avinfo);
-
-    if (!_changed)
-        environ_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &avinfo);
-    else
-        environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
 }
 
 void* retro_get_memory_data(unsigned id)
@@ -585,13 +596,14 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
    info->geometry.base_height = systemHeight;
    info->geometry.max_width = maxWidth;
    info->geometry.max_height = maxHeight;
-   info->geometry.aspect_ratio = aspect;
+   info->geometry.aspect_ratio = static_cast<float>(aspect);
    info->timing.fps = FRAMERATE;
    info->timing.sample_rate = SAMPLERATE;
 }
 
 void retro_init(void)
 {
+    uint64_t serialization_quirks = RETRO_SERIALIZATION_QUIRK_CORE_VARIABLE_SIZE;
     // The libretro core uses a few different defaults.
     coreOptions.mirroringEnable = false;
     coreOptions.parseDebug = true;
@@ -612,7 +624,7 @@ void retro_init(void)
     if (environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir)
         snprintf(retro_system_directory, sizeof(retro_system_directory), "%s", dir);
 
-#ifdef FRONTEND_SUPPORT_BGR1555
+#ifdef FRONTEND_SUPPORTS_BGR1555
     systemColorDepth = 16;
     systemRedShift = 0;
     systemGreenShift = 5;
@@ -646,139 +658,165 @@ void retro_init(void)
    else
       rumble_cb = NULL;
 
+   // Probe for the host sensor interface — RetroArch hands us
+   // accel/gyro from the active gamepad (SDL+hidapi on desktop, the
+   // device's IMU on mobile). Enable accel + gyro on port 0; if
+   // either fails, g_sensor_active stays false and we fall back to
+   // the analog-stick mapping further down.
+   g_sensor_active = false;
+   g_sensor.set_sensor_state = nullptr;
+   g_sensor.get_sensor_input = nullptr;
+   if (environ_cb(RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE, &g_sensor) &&
+       g_sensor.set_sensor_state && g_sensor.get_sensor_input) {
+      const unsigned kSensorRate = 60;
+      bool ok_a = g_sensor.set_sensor_state(g_sensor_port,
+          RETRO_SENSOR_ACCELEROMETER_ENABLE, kSensorRate);
+      bool ok_g = g_sensor.set_sensor_state(g_sensor_port,
+          RETRO_SENSOR_GYROSCOPE_ENABLE, kSensorRate);
+      g_sensor_active = ok_a || ok_g;
+      if (g_sensor_active && log_cb) {
+         log_cb(RETRO_LOG_INFO,
+             "vbam: sensor interface acquired (accel=%s, gyro=%s)\n",
+             ok_a ? "yes" : "no", ok_g ? "yes" : "no");
+      }
+   }
+
    if (environ_cb(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
    {
       libretro_supports_bitmasks = true;
       log_cb(RETRO_LOG_INFO, "SET_SUPPORT_INPUT_BITMASK: yes\n");
    }
+   if (environ_cb(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &serialization_quirks) &&
+       (serialization_quirks & RETRO_SERIALIZATION_QUIRK_FRONT_VARIABLE_SIZE))
+      enable_variable_serialization_size = true;
 }
 
 static const char *gbGetCartridgeType(void)
 {
-    const char *type = "Unknown";
+    const char *cart_type = "Unknown";
 
     switch (g_gbCartData.mapper_flag()) {
     case 0x00:
-        type = "ROM";
+        cart_type = "ROM";
         break;
     case 0x01:
-        type = "ROM+MBC1";
+        cart_type = "ROM+MBC1";
         break;
     case 0x02:
-        type = "ROM+MBC1+RAM";
+        cart_type = "ROM+MBC1+RAM";
         break;
     case 0x03:
-        type = "ROM+MBC1+RAM+BATTERY";
+        cart_type = "ROM+MBC1+RAM+BATTERY";
         break;
     case 0x05:
-        type = "ROM+MBC2";
+        cart_type = "ROM+MBC2";
         break;
     case 0x06:
-        type = "ROM+MBC2+BATTERY";
+        cart_type = "ROM+MBC2+BATTERY";
         break;
     case 0x0b:
-        type = "ROM+MMM01";
+        cart_type = "ROM+MMM01";
         break;
     case 0x0c:
-        type = "ROM+MMM01+RAM";
+        cart_type = "ROM+MMM01+RAM";
         break;
     case 0x0d:
-        type = "ROM+MMM01+RAM+BATTERY";
+        cart_type = "ROM+MMM01+RAM+BATTERY";
         break;
     case 0x0f:
-        type = "ROM+MBC3+TIMER+BATTERY";
+        cart_type = "ROM+MBC3+TIMER+BATTERY";
         break;
     case 0x10:
-        type = "ROM+MBC3+TIMER+RAM+BATTERY";
+        cart_type = "ROM+MBC3+TIMER+RAM+BATTERY";
         break;
     case 0x11:
-        type = "ROM+MBC3";
+        cart_type = "ROM+MBC3";
         break;
     case 0x12:
-        type = "ROM+MBC3+RAM";
+        cart_type = "ROM+MBC3+RAM";
         break;
     case 0x13:
-        type = "ROM+MBC3+RAM+BATTERY";
+        cart_type = "ROM+MBC3+RAM+BATTERY";
         break;
     case 0x19:
-        type = "ROM+MBC5";
+        cart_type = "ROM+MBC5";
         break;
     case 0x1a:
-        type = "ROM+MBC5+RAM";
+        cart_type = "ROM+MBC5+RAM";
         break;
     case 0x1b:
-        type = "ROM+MBC5+RAM+BATTERY";
+        cart_type = "ROM+MBC5+RAM+BATTERY";
         break;
     case 0x1c:
-        type = "ROM+MBC5+RUMBLE";
+        cart_type = "ROM+MBC5+RUMBLE";
         break;
     case 0x1d:
-        type = "ROM+MBC5+RUMBLE+RAM";
+        cart_type = "ROM+MBC5+RUMBLE+RAM";
         break;
     case 0x1e:
-        type = "ROM+MBC5+RUMBLE+RAM+BATTERY";
+        cart_type = "ROM+MBC5+RUMBLE+RAM+BATTERY";
         break;
     case 0x22:
-        type = "ROM+MBC7+BATTERY";
+        cart_type = "ROM+MBC7+BATTERY";
         break;
     case 0x55:
-        type = "GameGenie";
+        cart_type = "GameGenie";
         break;
     case 0x56:
-        type = "GameShark V3.0";
+        cart_type = "GameShark V3.0";
         break;
     case 0xfc:
-        type = "ROM+POCKET CAMERA";
+        cart_type = "ROM+POCKET CAMERA";
         break;
     case 0xfd:
-        type = "ROM+BANDAI TAMA5";
+        cart_type = "ROM+BANDAI TAMA5";
         break;
     case 0xfe:
-        type = "ROM+HuC-3";
+        cart_type = "ROM+HuC-3";
         break;
     case 0xff:
-        type = "ROM+HuC-1";
+        cart_type = "ROM+HuC-1";
         break;
     }
 
-    return (type);
+    return (cart_type);
 }
 
 static const char *gbGetSaveRamSize(void)
 {
-    const char *type = "Unknown";
+    const char *ram_size = "Unknown";
 
     switch (g_gbCartData.ram_size()) {
     case 0:
-        type = "None";
+        ram_size = "None";
         break;
     case k256B:
-        type = "256B";
+        ram_size = "256B";
         break;
     case k512B:
-        type = "512B";
+        ram_size = "512B";
         break;
     case k2KiB:
-        type = "2K";
+        ram_size = "2K";
         break;
     case k8KiB:
-        type = "8K";
+        ram_size = "8K";
         break;
     case k32KiB:
-        type = "32K";
+        ram_size = "32K";
         break;
     case k64KiB:
-        type = "64K";
+        ram_size = "64K";
         break;
     case k128KiB:
-        type = "128K";
+        ram_size = "128K";
         break;
     default:
-        type = "Unknown";
+        ram_size = "Unknown";
         break;
     }
 
-    return (type);
+    return (ram_size);
 }
 
 typedef struct {
@@ -795,6 +833,35 @@ static const ini_t gbaover[512] = {
     #include "gba-over.inc"
 };
 
+/* --------------------------------------------------------------
+   RARE / NON-STANDARD IDENTIFIER CASES
+   These games do NOT use the normal "SRAM_", "FLASH1M_", etc.
+   signatures found in commercial GBA titles.
+   They must be explicitly detected by name or unique byte strings.
+   -------------------------------------------------------------- */
+bool find_string(const uint8_t* buf, size_t size, const char* str) {
+    if (!buf || !str) return false;
+
+    size_t len = strlen(str);
+    if (len == 0 || size < len) return false;
+
+    // Build bad-character shift table
+    size_t shift[256];
+    for (size_t i = 0; i < 256; ++i) shift[i] = len;
+    for (size_t i = 0; i < len - 1; ++i)
+        shift[(unsigned char)str[i]] = len - 1 - i;
+
+    size_t i = 0;
+    while (i <= size - len) {
+        size_t j = len - 1;
+        while (j < len && buf[i + j] == (unsigned char)str[j])
+            if (j-- == 0) return true; // found
+        i += shift[buf[i + len - 1]];
+    }
+
+    return false;
+}
+
 static int romSize = 0;
 
 static void load_image_preferences(void)
@@ -809,13 +876,16 @@ static void load_image_preferences(void)
     };
 
     bool found = false;
+    int saveType = GBA_SAVE_AUTO;
+    int saveSize = 0;
+    bool hasRtc = false;
     bool hasRumble = false;
     char buffer[12 + 1];
     unsigned i = 0, found_no = 0;
     unsigned long romCrc32 = crc32(0, g_rom, romSize);
 
-    coreOptions.cpuSaveType = GBA_SAVE_AUTO;
-    g_flashSize = SIZE_FLASH512;
+    coreOptions.saveType = GBA_SAVE_AUTO;
+    g_flashSize = SIZE_FLASH1M;
     eepromSize = SIZE_EEPROM_512;
     coreOptions.rtcEnabled = false;
     coreOptions.mirroringEnable = false;
@@ -840,7 +910,7 @@ static void load_image_preferences(void)
     log("Game Code       : %s\n", buffer);
 
     for (i = 0; i < 512; i++) {
-        if (!strcmp(gbaover[i].romid, buffer)) {
+        if (gbaover[i].romid[0] && !strcmp(gbaover[i].romid, buffer)) {
             found = true;
             found_no = i;
             break;
@@ -848,50 +918,123 @@ static void load_image_preferences(void)
     }
 
     if (found) {
+        log("Found game in gba-over.ini\n");
         log("Name            : %s\n", gbaover[found_no].romtitle);
 
-        coreOptions.rtcEnabled = gbaover[found_no].rtcEnabled;
-        coreOptions.cpuSaveType = gbaover[found_no].saveType;
+        saveType = gbaover[found_no].saveType;
+        saveSize = gbaover[found_no].saveSize;
+        hasRtc   = gbaover[found_no].rtcEnabled;
 
-        unsigned size = gbaover[found_no].saveSize;
-        if (coreOptions.cpuSaveType == GBA_SAVE_SRAM)
-            g_flashSize = SIZE_SRAM;
-        else if (coreOptions.cpuSaveType == GBA_SAVE_FLASH)
-            g_flashSize = (size == SIZE_FLASH1M) ? SIZE_FLASH1M : SIZE_FLASH512;
-        else if ((coreOptions.cpuSaveType == GBA_SAVE_EEPROM) || (coreOptions.cpuSaveType == GBA_SAVE_EEPROM_SENSOR))
-            eepromSize = (size == SIZE_EEPROM_8K) ? SIZE_EEPROM_8K : SIZE_EEPROM_512;
+        if ((saveType != 5) && !saveSize) {
+            if (saveType == GBA_SAVE_EEPROM || saveType == GBA_SAVE_EEPROM_SENSOR)
+                saveSize = SIZE_EEPROM_512;
+            if (saveType == GBA_SAVE_FLASH)
+                saveSize = SIZE_FLASH512;
+        }
     }
 
-    // gameID that starts with 'F' are classic/famicom games
-    coreOptions.mirroringEnable = (buffer[0] == 'F') ? true : false;
+    /* --------------------------------------------------------------
+       SHANTAE ADVANCE (PROTOTYPE)  —  VERY RARE CASE
+       Does NOT contain standard save signatures, mostly detected to be
+       using EEPROM.
+       -------------------------------------------------------------- */
+    if (find_string(g_rom, romSize, "Shantae Advance") ||
+        find_string(g_rom, romSize, "Shantae") /* fallback */ )
+    {
+        saveType = GBA_SAVE_SRAM; /* SRAM */
+    }
+    
+    // Autodetect save type is needed
+    if (saveType == GBA_SAVE_AUTO) {
+        log("Autodetecting save type...\n");
+        // FLASH 1M Sanyo
+        if (find_string(g_rom, romSize, "FLASH1M_"))
+        {
+            log("Found FLASH1M_\n");
+            saveType = GBA_SAVE_FLASH;
+            saveSize = SIZE_FLASH1M;
+        } else
+        
+        // FLASH 512K Panasonic
+        if (find_string(g_rom, romSize, "FLASH_") ||
+            find_string(g_rom, romSize, "FLASH512_"))
+        {
+            log("Found FLASH512_\n");
+            saveType = GBA_SAVE_FLASH;
+            saveSize = SIZE_FLASH512;
+        } else
 
-    if (!coreOptions.cpuSaveType)
-        flashDetectSaveType(romSize);
+        // EEPROM
+        if (find_string(g_rom, romSize, "EEPROM_"))
+        {
+            log("Found EEPROM_ (8K default)\n");
+            saveType = GBA_SAVE_EEPROM;
+            saveSize = SIZE_EEPROM_8K; // set as default
+        } else
 
-    coreOptions.saveType = coreOptions.cpuSaveType;
+        // SRAM
+        if (find_string(g_rom, romSize, "SRAM_F") ||
+            find_string(g_rom, romSize, "SRAM_"))
+        {
+            log("Found SRAM_\n");
+            saveType = GBA_SAVE_SRAM;
+        } else
+        
+        // no save type found
+        {
+            saveType = GBA_SAVE_NONE;
+        }
 
-    if (g_flashSize == SIZE_FLASH512 || g_flashSize == SIZE_FLASH1M)
-        flashSetSize(g_flashSize);
+        // RTC flag
+        if (find_string(g_rom, romSize, "SIIRTC_V")) {
+            log("Found RTC\n");
+            hasRtc = true;
+        }
+    }
+
+    switch (saveType) {
+    case GBA_SAVE_SRAM:
+        coreOptions.saveType = GBA_SAVE_SRAM;
+        g_flashSize = SIZE_SRAM;
+        break;
+    case GBA_SAVE_FLASH:
+        coreOptions.saveType = GBA_SAVE_FLASH;
+        flashSetSize(saveSize);
+        break;
+    case GBA_SAVE_EEPROM:
+    case GBA_SAVE_EEPROM_SENSOR:
+        coreOptions.saveType = saveType;
+        eepromSetSize(saveSize);
+        break;
+    case GBA_SAVE_NONE:
+        coreOptions.saveType = GBA_SAVE_NONE;
+        break;
+    default:
+    case GBA_SAVE_AUTO:
+        coreOptions.saveType = GBA_SAVE_AUTO;
+        break;
+    }
 
     if (option_forceRTCenable)
-        coreOptions.rtcEnabled = true;
-
+        hasRtc = true;
+    
+    coreOptions.rtcEnabled = hasRtc;
     rtcEnable(coreOptions.rtcEnabled);
 
     // game code starting with 'R' or 'V' has rumble support
-    if ((buffer[0] == 'R') || (buffer[0] == 'V'))
-        hasRumble = true;
-
+    if ((buffer[0] == 'R') || (buffer[0] == 'V')) hasRumble = true;
     rtcEnableRumble(!coreOptions.rtcEnabled && hasRumble);
 
+    // gameID that starts with 'F' are classic/famicom games
+    coreOptions.mirroringEnable = (buffer[0] == 'F') ? true : false;
     doMirroring(coreOptions.mirroringEnable);
 
     log("romSize         : %dKB\n", (romSize + 1023) / 1024);
     log("has RTC         : %s.\n", coreOptions.rtcEnabled ? "Yes" : "No");
-    log("cpuSaveType     : %s.\n", savetype[coreOptions.cpuSaveType]);
-    if (coreOptions.cpuSaveType == 3)
-        log("g_flashSize       : %d.\n", g_flashSize);
-    else if (coreOptions.cpuSaveType == 1)
+    log("saveType        : %s.\n", savetype[coreOptions.saveType]);
+    if (coreOptions.saveType == 3)
+        log("flashSize       : %d.\n", g_flashSize);
+    else if (coreOptions.saveType == 1)
         log("eepromSize      : %d.\n", eepromSize);
     log("mirroringEnable : %s.\n", coreOptions.mirroringEnable ? "Yes" : "No");
 }
@@ -907,7 +1050,7 @@ static void gba_init(void)
     log("Loading VBA-M Core (GBA)...\n");
 
     load_image_preferences();
-    soundSetSampleRate(SAMPLERATE);
+    soundSetSampleRate(static_cast<long>(SAMPLERATE));
 
     if (option_useBios) {
         snprintf(biosfile, sizeof(biosfile), "%s%c%s", retro_system_directory, SLASH, "gba_bios.bin");
@@ -935,13 +1078,26 @@ static void gb_init(void)
     if (option_colorizerHack)
         option_useBios = false;
 
-    if (option_useBios) {
+    // Load BIOS for the actual system being emulated
+    // gbHardware: 1=GB, 2=GBC, 4=SGB/SGB2, 8=GBA
+    // Only load BIOS for GB and GBC modes
+    bool useBios = false;
+    if (option_useBios && (gbHardware == 1 || gbHardware == 2)) {
+        int biosIndex;
+        if (gbHardware == 2) {
+            // Game Boy Color
+            biosIndex = 1;  // gbc_bios.bin
+        } else {
+            // Game Boy
+            biosIndex = 0;  // gb_bios.bin
+        }
         snprintf(biosfile, sizeof(biosfile), "%s%c%s",
-            retro_system_directory, SLASH, biosname[gbCgbMode ? 1 : 0]);
+            retro_system_directory, SLASH, biosname[biosIndex]);
         log("Loading bios: %s\n", biosfile);
+        useBios = true;
     }
-
-    gbCPUInit(biosfile, option_useBios);
+    // For SGB/SGB2 (4) and GBA (8), no BIOS is loaded
+    gbCPUInit(biosfile, useBios);
 
     if (gbBorderOn) {
         systemWidth = gbBorderLineSkip = kSGBWidth;
@@ -954,7 +1110,7 @@ static void gb_init(void)
         gbBorderColumnSkip = gbBorderRowSkip = 0;
     }
 
-    gbSoundSetSampleRate(SAMPLERATE);
+    gbSoundSetSampleRate(static_cast<long>(SAMPLERATE));
     gbSoundSetDeclicking(1);
 
     gbReset(); // also resets sound;
@@ -978,6 +1134,11 @@ static void gb_init(void)
 
 void retro_deinit(void)
 {
+    if (serializationBuffer) {
+        free(serializationBuffer);
+        serializationBuffer = nullptr;
+    }
+    
     emulating = 0;
     if (core)
         core->emuCleanUp();
@@ -1016,6 +1177,65 @@ static const unsigned turbo_binds[TURBO_BUTTONS] = {
     RETRO_DEVICE_ID_JOYPAD_Y
 };
 
+enum LayerMask {
+    LAYER_BG0     = (0x100 << 0),
+    LAYER_BG1     = (0x100 << 1),
+    LAYER_BG2     = (0x100 << 2),
+    LAYER_BG3     = (0x100 << 3),
+    LAYER_OBJ     = (0x100 << 4),
+    LAYER_WIN0    = (0x100 << 5),
+    LAYER_WIN1    = (0x100 << 6),
+    LAYER_OBJWIN  = (0x100 << 7)
+};
+
+enum SoundMask {
+    SOUND_CH1_SQUARE1  = (1 << 0),
+    SOUND_CH2_SQUARE2  = (1 << 1),
+    SOUND_CH3_WAVE     = (1 << 2),
+    SOUND_CH4_NOISE    = (1 << 3),
+    SOUND_CH5_DIRECTA  = (1 << 8),
+    SOUND_CH6_DIRECTB  = (1 << 9)
+};
+
+/* ================================
+ * OPTION STRUCTS
+ * ================================ */
+struct LayerOption {
+    const char *key;
+    uint16_t mask;
+};
+
+struct SoundOption {
+    const char *key;
+    uint16_t mask;
+};
+
+/* ================================
+ * OPTION TABLES
+ * ================================ */
+static const LayerOption layerOptions[] = {
+    { "vbam_layer_1", LAYER_BG0 },
+    { "vbam_layer_2", LAYER_BG1 },
+    { "vbam_layer_3", LAYER_BG2 },
+    { "vbam_layer_4", LAYER_BG3 },
+    { "vbam_layer_5", LAYER_OBJ },
+    { "vbam_layer_6", LAYER_WIN0 },
+    { "vbam_layer_7", LAYER_WIN1 },
+    { "vbam_layer_8", LAYER_OBJWIN }
+};
+
+static const SoundOption soundOptions[] = {
+    { "vbam_sound_1", SOUND_CH1_SQUARE1 },
+    { "vbam_sound_2", SOUND_CH2_SQUARE2 },
+    { "vbam_sound_3", SOUND_CH3_WAVE },
+    { "vbam_sound_4", SOUND_CH4_NOISE },
+    { "vbam_sound_5", SOUND_CH5_DIRECTA },
+    { "vbam_sound_6", SOUND_CH6_DIRECTB }
+};
+
+/* ================================
+ * MAIN FUNCTION
+ * ================================ */
 static void systemUpdateSolarSensor(int level);
 static uint8_t sensorDarkness = 0xE8;
 static uint8_t sensorDarknessLevel = 0; // so we can adjust sensor from gamepad
@@ -1026,104 +1246,81 @@ static bool option_swapAnalogSticks;
 static int color_mode = 0;
 static int prev_color_mode = 0;
 static float color_change = 0.0f;
+static int gba_panel = kGbaFilterGba;
+static int gbc_panel = kGbcFilterCgb;
 static float prev_color_change = 0.0f;
 
-static void update_variables(bool startup)
+static void ApplyLayerAndSoundSettings(void)
 {
     struct retro_variable var = { NULL, NULL };
-    char key[256] = {0};
-    int disabled_layers = 0;
-    int sound_enabled = 0x30F;
-    bool sound_changed = false;
 
-    var.key = key;
-    strcpy(key, "vbam_layer_x");
-    for (int i = 0; i < 8; i++) {
-        key[strlen("vbam_layer_")] = '1' + i;
+    /* --- LAYERS --- */
+    uint16_t disabled_layers = 0; // all layers enabled
+    for (int i = 0; i < (int)(sizeof(layerOptions)/sizeof(layerOptions[0])); i++) {
+        var.key = layerOptions[i].key;
         var.value = NULL;
-        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && var.value[0] == 'd')
-            disabled_layers |= 0x100 << i;
+
+        if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && var.value[0] == 'd') {
+            disabled_layers |= layerOptions[i].mask;
+        }
     }
 
-    coreOptions.layerSettings = 0xFF00 ^ disabled_layers;
-    coreOptions.layerEnable = DISPCNT & coreOptions.layerSettings;
+    coreOptions.layerSettings = ~disabled_layers & 0xFF00;
+    coreOptions.layerEnable   = DISPCNT & coreOptions.layerSettings;
     CPUUpdateRenderBuffers(false);
 
-    strcpy(key, "vbam_sound_x");
-    for (unsigned i = 0; i < 6; i++) {
-        key[strlen("vbam_sound_")] = '1' + i;
+    /* --- SOUND --- */
+    uint16_t sound_enabled = 0x3FF; /* assume all on by default */
+    for (int i = 0; i < (int)(sizeof(soundOptions)/sizeof(soundOptions[0])); i++) {
+        var.key = soundOptions[i].key;
         var.value = NULL;
+
         if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && var.value[0] == 'd') {
-            int which = (i < 4) ? (1 << i) : (0x100 << (i - 4));
-            sound_enabled &= ~(which);
+            sound_enabled &= ~soundOptions[i].mask;
         }
     }
 
-    if (soundGetEnable() != sound_enabled)
-        soundSetEnable(sound_enabled & 0x30F);
+    // Write back into the emulator's sound control
+    soundSetEnable(sound_enabled);
+}
 
-    var.key = "vbam_soundinterpolation";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        bool newval = (!strcmp(var.value, "enabled"));
-        if (option_sndInterpolation != newval) {
-            option_sndInterpolation = newval;
-            sound_changed = true;
-        }
-    }
-
-    var.key = "vbam_soundfiltering";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        double newval = atof(var.value) * 0.1f;
-        if (option_sndFiltering != newval) {
-            option_sndFiltering = newval;
-            sound_changed = true;
-        }
-    }
-
-    if (sound_changed) {
-        g_gbaSoundInterpolation = option_sndInterpolation;
-        soundFiltering          = option_sndFiltering;
-    }
-
-    var.key = "vbam_usebios";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        option_useBios = (!strcmp(var.value, "enabled")) ? true : false;
-    }
-
-    var.key = "vbam_forceRTCenable";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        option_forceRTCenable = (!strcmp(var.value, "enabled")) ? true : false;
-    }
-
-    var.key = "vbam_solarsensor";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        sensorDarknessLevel = atoi(var.value);
-        systemUpdateSolarSensor(sensorDarknessLevel);
-    }
+static void update_variables_gb(bool startup) {
+    struct retro_variable var = { NULL, NULL };
 
     var.key = "vbam_showborders";
     var.value = NULL;
 
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        if (strcmp(var.value, "auto") == 0) {
-            gbBorderAutomatic = true;
+        unsigned val;
+        if (strcmp(var.value, "disabled") == 0) {
+            val = 0;
+        } if (strcmp(var.value, "enabled") == 0) {
+            val = 1;
         } else {
-            gbBorderAutomatic = false;
-            gbBorderOn = (bool)(!strcmp(var.value, "enabled"));
+            val = 2;
         }
 
-        if ((type == IMAGE_GB) && !startup)
-            SetGBBorder(gbBorderOn);
+        if ((type == IMAGE_GB) && !startup) {
+            if (option_gbBorder != val) {
+                option_gbBorder = val;
+                switch (val) {
+                default:
+                case 0:
+                    gbBorderOn = false;
+                    gbBorderAutomatic = false;
+                    break;
+                case 1:
+                    gbBorderOn = true;
+                    break;
+                case 2:
+                    gbBorderOn = false;
+                    gbBorderAutomatic = true;
+                    break;
+                }
+                SetGBBorder(gbBorderOn);
+                gbUpdateGeometry = true;
+            }
+        }
     }
 
     var.key = "vbam_gbHardware";
@@ -1149,6 +1346,142 @@ static void update_variables(bool startup)
 
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
         option_colorizerHack = (!strcmp(var.value, "enabled")) ? true : false;
+    }
+
+    var.key = "vbam_gb_effects_enabled";
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        gb_effects_config.enabled = (!strcmp(var.value, "enabled")) ? true : false;
+    }
+
+    var.key = "vbam_gb_effects_echo_enabled";
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        gb_effects_config.echo = atoi(var.value) / 10.0f;
+    }
+    
+    var.key = "vbam_gb_effects_stereo_enabled";
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        gb_effects_config.stereo = atoi(var.value) / 10.0f;
+    }
+
+    var.key = "vbam_gb_effects_surround_enabled";
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        gb_effects_config.surround = (!strcmp(var.value, "enabled")) ? true : false;
+    }
+
+    var.key = "vbam_palettes";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        unsigned lastpal = option_gbPalette;
+
+        if (!strcmp(var.value, "black and white"))
+            option_gbPalette = 0;
+        else if (!strcmp(var.value, "blue sea"))
+            option_gbPalette = 1;
+        else if (!strcmp(var.value, "dark knight"))
+            option_gbPalette = 2;
+        else if (!strcmp(var.value, "green forest"))
+            option_gbPalette = 3;
+        else if (!strcmp(var.value, "hot desert"))
+            option_gbPalette = 4;
+        else if (!strcmp(var.value, "pink dreams"))
+            option_gbPalette = 5;
+        else if (!strcmp(var.value, "wierd colors"))
+            option_gbPalette = 6;
+        else if (!strcmp(var.value, "original gameboy"))
+            option_gbPalette = 7;
+        else if (!strcmp(var.value, "gba sp"))
+            option_gbPalette = 8;
+
+        if (lastpal != option_gbPalette)
+            set_gbPalette();
+    }
+    char options[9][35] = {
+        "vbam_showborders",
+        "vbam_gbHardware",
+        "vbam_allowcolorizerhack",
+        "vbam_gb_effects_enabled",
+        "vbam_gb_effects_echo_enabled",
+        "vbam_gb_effects_stereo_enabled",
+        "vbam_gb_effects_surround_enabled",
+        "vbam_palettes",
+        "vbam_gbcoloroption",
+    };
+
+    struct retro_core_option_display option_display_gb;
+    option_display_gb.visible = (type == IMAGE_GB) ? true : false;
+    size_t array_size = sizeof(options) / sizeof(options[0]);
+    for (size_t i = 0; i < array_size; i++) {
+        option_display_gb.key = options[i];
+        environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display_gb);
+    }
+}
+
+static void update_variables_gba() {
+    struct retro_variable var = { NULL, NULL };
+
+    var.key = "vbam_soundinterpolation";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        g_gbaSoundInterpolation = (bool)(!strcmp(var.value, "enabled"));
+    }
+
+    var.key = "vbam_soundfiltering";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        soundFiltering = static_cast<float>(atof(var.value) * 0.1);
+    }
+
+    var.key = "vbam_forceRTCenable";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        option_forceRTCenable = (!strcmp(var.value, "enabled")) ? true : false;
+    }
+
+    var.key = "vbam_solarsensor";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        sensorDarknessLevel = static_cast<uint8_t>(atoi(var.value));
+        systemUpdateSolarSensor(sensorDarknessLevel);
+    }
+
+    char options[4][35] = {
+        "vbam_soundinterpolation",
+        "vbam_soundfiltering",
+        "vbam_forceRTCenable",
+        "vbam_solarsensor",
+    };
+
+    struct retro_core_option_display option_display_gba;
+    option_display_gba.visible = (type == IMAGE_GBA) ? true : false;
+    size_t array_size = sizeof(options) / sizeof(options[0]);
+    for (size_t i = 0; i < array_size; i++) {
+        option_display_gba.key = options[i];
+        environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display_gba);
+    }
+}
+
+static void update_variables(bool startup)
+{
+    struct retro_variable var = { NULL, NULL };
+
+    ApplyLayerAndSoundSettings();
+    update_variables_gb(startup);
+    update_variables_gba();
+
+    var.key = "vbam_usebios";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        option_useBios = (!strcmp(var.value, "enabled")) ? true : false;
     }
 
     var.key = "vbam_turboenable";
@@ -1191,42 +1524,6 @@ static void update_variables(bool startup)
         option_swapAnalogSticks = (!strcmp(var.value, "enabled")) ? true : false;
     }
 
-    var.key = "vbam_palettes";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        unsigned lastpal = option_gbPalette;
-
-        if (!strcmp(var.value, "black and white"))
-            option_gbPalette = 0;
-        else if (!strcmp(var.value, "blue sea"))
-            option_gbPalette = 1;
-        else if (!strcmp(var.value, "dark knight"))
-            option_gbPalette = 2;
-        else if (!strcmp(var.value, "green forest"))
-            option_gbPalette = 3;
-        else if (!strcmp(var.value, "hot desert"))
-            option_gbPalette = 4;
-        else if (!strcmp(var.value, "pink dreams"))
-            option_gbPalette = 5;
-        else if (!strcmp(var.value, "wierd colors"))
-            option_gbPalette = 6;
-        else if (!strcmp(var.value, "original gameboy"))
-            option_gbPalette = 7;
-        else if (!strcmp(var.value, "gba sp"))
-            option_gbPalette = 8;
-
-        if (lastpal != option_gbPalette)
-            set_gbPalette();
-    }
-
-    var.key = "vbam_gbcoloroption";
-    var.value = NULL;
-
-    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
-        gbColorOption = (!strcmp(var.value, "enabled"));
-    }
-
     var.key = "vbam_lcdfilter_type";
     var.value = NULL;
 
@@ -1248,24 +1545,66 @@ static void update_variables(bool startup)
         color_change = ((float)atoi(var.value)) / 100;
     }
 
+    static const struct { const char* name; int value; } gba_panels[] = {
+        { "GBA", kGbaFilterGba },
+        { "GBASP Backlit", kGbaFilterGbaSpBacklit },
+        { "Micro", kGbaFilterMicro },
+        { "DS", kGbaFilterDs },
+        { "DS-Lite", kGbaFilterDsLite },
+        { "NSO", kGbaFilterNso },
+    };
+    static const struct { const char* name; int value; } gbc_panels[] = {
+        { "GBC", kGbcFilterCgb },
+        { "NSO", kGbcFilterNso },
+    };
+
+    int prev_gba_panel = gba_panel;
+    int prev_gbc_panel = gbc_panel;
+
+    var.key = "vbam_lcdfilter_gba_panel";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        for (size_t i = 0; i < sizeof(gba_panels) / sizeof(gba_panels[0]); i++) {
+            if (!strcmp(var.value, gba_panels[i].name)) {
+                gba_panel = gba_panels[i].value;
+                break;
+            }
+        }
+    }
+
+    var.key = "vbam_lcdfilter_gbc_panel";
+    var.value = NULL;
+
+    if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
+        for (size_t i = 0; i < sizeof(gbc_panels) / sizeof(gbc_panels[0]); i++) {
+            if (!strcmp(var.value, gbc_panels[i].name)) {
+                gbc_panel = gbc_panels[i].value;
+                break;
+            }
+        }
+    }
+
+    bool panel_changed = (prev_gba_panel != gba_panel) || (prev_gbc_panel != gbc_panel);
+
     var.key = "vbam_lcdfilter";
     var.value = NULL;
 
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value) {
         bool prev_lcdfilter = option_lcdfilter;
         option_lcdfilter = (!strcmp(var.value, "enabled")) ? true : false;
-        if ((prev_color_change != color_change) || (prev_color_mode != color_mode)) {
+        if ((prev_color_change != color_change) || (prev_color_mode != color_mode) || panel_changed) {
             if (type == IMAGE_GBA) {
-                gbafilter_set_params(color_mode, color_change);
+                gbafilter_set_params(color_mode, color_change, gba_panel);
             } else {
-                gbcfilter_set_params(color_mode, color_change);
+                gbcfilter_set_params(color_mode, color_change, gbc_panel);
             }
         }
-        if ((prev_lcdfilter != option_lcdfilter) || (prev_color_change != color_change) || (prev_color_mode != color_mode)) {
+        if ((prev_lcdfilter != option_lcdfilter) || (prev_color_change != color_change) || (prev_color_mode != color_mode) || panel_changed) {
             if (type == IMAGE_GBA) {
-                gbafilter_update_colors(option_lcdfilter);
+                gbafilter_update_colors_native(option_lcdfilter);
             } else {
-                gbcfilter_update_colors(option_lcdfilter);
+                gbcfilter_update_colors_native(option_lcdfilter);
             }
         }
     }
@@ -1293,40 +1632,6 @@ static void update_variables(bool startup)
     }
     else
         ifb_filter_func = NULL;
-
-    // Hide some core options depending on rom image type
-    if (startup) {
-        unsigned i;
-        struct retro_core_option_display option_display;
-        char gb_options[5][25] = {
-            "vbam_palettes",
-            "vbam_gbHardware",
-            "vbam_allowcolorizerhack",
-            "vbam_showborders",
-            "vbam_gbcoloroption"
-        };
-        char gba_options[3][22] = {
-            "vbam_solarsensor",
-            "vbam_gyro_sensitivity",
-            "vbam_forceRTCenable"
-        };
-
-        // Show or hide GB/GBC only options
-        option_display.visible = (type == IMAGE_GB) ? 1 : 0;
-        for (i = 0; i < 5; i++)
-        {
-            option_display.key = gb_options[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
-        }
-
-        // Show or hide GBA only options
-        option_display.visible = (type == IMAGE_GBA) ? 1 : 0;
-        for (i = 0; i < 3; i++)
-        {
-            option_display.key = gba_options[i];
-            environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
-        }
-    }
 }
 
 // System analog stick range is -0x7fff to 0x7fff
@@ -1430,11 +1735,11 @@ static void updateInput_Joypad(void)
 
         if (retropad_device[port] == RETRO_DEVICE_JOYPAD) {
             if (libretro_supports_bitmasks)
-                inbuf = input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+                inbuf = input_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
             else
             {
                 for (int i = 0; i < (RETRO_DEVICE_ID_JOYPAD_R3 + 1); i++)
-                    inbuf |= input_cb(0, RETRO_DEVICE_JOYPAD, 0, i) ? (1 << i) : 0;
+                    inbuf |= input_cb(port, RETRO_DEVICE_JOYPAD, 0, i) ? (1 << i) : 0;
             }
 
             for (unsigned button = 0; button < max_buttons; button++)
@@ -1505,7 +1810,6 @@ void retro_run(void)
             case gbCartData::MapperType::kGameShark:
             case gbCartData::MapperType::kUnknown:
                 VBAM_NOTREACHED();
-                break;
             }
             /* Initialize RTC using local time if needed */
             if (initRTC)
@@ -1515,6 +1819,11 @@ void retro_run(void)
 
     if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
         update_variables(false);
+    
+    if (gbUpdateGeometry) {
+        gbUpdateGeometry = false;
+        geometry_changed();
+    }
 
     poll_cb();
 
@@ -1532,6 +1841,17 @@ static unsigned serialize_size = 0;
 
 size_t retro_serialize_size(void)
 {
+    if (!core)
+        return 0;
+    if (!serializationBuffer) {
+        serializationBuffer = (uint8_t*)malloc(serializationBufferSize);
+        if (!serializationBuffer) {
+            return 0;
+        }
+    }
+    if (enable_variable_serialization_size) {
+        serialize_size = core->emuWriteState(serializationBuffer);
+    }
     return serialize_size;
 }
 
@@ -1541,16 +1861,16 @@ bool retro_serialize(void* data, size_t size)
         return false;
     if (size == serialize_size)
         return core->emuWriteState((uint8_t*)data);
+    if (enable_variable_serialization_size)
+        return core->emuWriteState((uint8_t*)data);
     return false;
 }
 
-bool retro_unserialize(const void* data, size_t size)
+bool retro_unserialize(const void* data, [[maybe_unused]] size_t size)
 {
     if (!core)
         return false;
-    if (size == serialize_size)
-        return core->emuReadState((uint8_t*)data);
-    return false;
+    return core->emuReadState((uint8_t*)data);
 }
 
 void retro_cheat_reset(void)
@@ -1568,7 +1888,7 @@ void retro_cheat_reset(void)
     ((code[cursor] >= 'A') && (code[cursor] <= 'F')) || \
     (code[cursor] == '-') \
 
-void retro_cheat_set(unsigned index, bool enabled, const char* code)
+void retro_cheat_set(unsigned index, [[maybe_unused]] bool enabled, const char* code)
 {
     // 2018-11-30 - retrowertz
     // added support GB/GBC multiline 6/9 digit Game Genie codes and Game Shark
@@ -1576,7 +1896,7 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
     char name[128] = {0};
     unsigned cursor = 0;
     char *codeLine = NULL;
-    int codeLineSize = strlen(code) + 5;
+    size_t codeLineSize = strlen(code) + 5;
     int codePos = 0;
     int i = 0;
 
@@ -1584,7 +1904,7 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code)
     snprintf(name, sizeof(name), "cheat_%d", index);
     for (cursor = 0;; cursor++) {
         if (ISHEXDEC) {
-            codeLine[codePos++] = toupper(code[cursor]);
+            codeLine[codePos++] = static_cast<char>(toupper(code[cursor]));
         } else {
             switch (type) {
             case IMAGE_GB:
@@ -1660,12 +1980,12 @@ bool retro_load_game(const struct retro_game_info *game)
       return false;
    }
 
-   gbafilter_update_colors(option_lcdfilter);
+   gbcfilter_update_colors_native(option_lcdfilter);
    update_variables(true);
    soundInit();
 
    if (type == IMAGE_GBA) {
-      romSize = CPULoadRomData((const char*)game->data, game->size);
+      romSize = CPULoadRomData((const char*)game->data, static_cast<int>(game->size));
 
       if (!romSize)
          return false;
@@ -1720,7 +2040,7 @@ bool retro_load_game(const struct retro_game_info *game)
       if (!gbLoadRomData((const char *)game->data, game->size))
          return false;
 
-      romSize = game->size;
+      romSize = static_cast<int>(game->size);
 
       core = &GBSystem;
 
@@ -1855,6 +2175,7 @@ void systemFrame(void)
 void systemGbBorderOn(void)
 {
     SetGBBorder(1);
+    gbUpdateGeometry = true;
 }
 
 void systemMessage(const char* fmt, ...)
@@ -1903,7 +2224,7 @@ static void systemUpdateSolarSensor(int v)
     default: break;
     }
 
-    sensorDarkness = 0xE8 - value;
+    sensorDarkness = static_cast<uint8_t>(0xE8 - value);
 }
 
 bool systemReadJoypads(void)
@@ -1946,6 +2267,46 @@ void systemUpdateMotionSensor(void)
 
     if (!sensor_tilt[1])
         sensor_tilt[1] = tilt_center;
+
+    // Prefer the host sensor interface (RetroArch's hidapi/SDL/IMU
+    // bridge) when available — that's what real motion-aware games
+    // expect. Falls through to the analog-stick mapping below if the
+    // host doesn't have a sensor on this port or returned 0 for both
+    // accel and gyro (controller without an IMU).
+    if (g_sensor_active && g_sensor.get_sensor_input) {
+        const float ax = g_sensor.get_sensor_input(g_sensor_port,
+            RETRO_SENSOR_ACCELEROMETER_X);
+        const float ay = g_sensor.get_sensor_input(g_sensor_port,
+            RETRO_SENSOR_ACCELEROMETER_Y);
+        const float gz = g_sensor.get_sensor_input(g_sensor_port,
+            RETRO_SENSOR_GYROSCOPE_Y);
+        // Same scaling used in core/base/sdl_motion.cpp so the feel
+        // is consistent across frontends:
+        //   1 g of gravity along X/Y → ±150 GBA tilt units
+        //   1 rad/s of yaw          → ~68.75 GBA gyro units
+        const float kAccelToTilt = 150.0f / 9.80665f;
+        const float kGyroToZ     = 1800.0f /
+            (1500.0f * 3.14159265f / 180.0f);
+
+        if (ax != 0.0f || ay != 0.0f) {
+            int tx = static_cast<int>(-ax * kAccelToTilt) + tilt_center;
+            int ty = static_cast<int>(-ay * kAccelToTilt) + tilt_center;
+            sensor_tilt[0] = (tx > tilt_max) ? tilt_max
+                           : (tx < tilt_min) ? tilt_min : tx;
+            sensor_tilt[1] = (ty > tilt_max) ? tilt_max
+                           : (ty < tilt_min) ? tilt_min : ty;
+        }
+        if (gz != 0.0f) {
+            int g = static_cast<int>(gz * kGyroToZ);
+            sensor_gyro = (g > gyro_thresh) ? gyro_thresh
+                        : (g < -gyro_thresh) ? -gyro_thresh : g;
+        }
+        // If the host returned exactly 0 for everything, drop through
+        // to the analog-stick mapping so a sensor-less controller is
+        // still usable.
+        if (ax != 0.0f || ay != 0.0f || gz != 0.0f)
+            return;
+    }
 
     sensor_tilt[0] = (-analog_x) + tilt_center;
     if (sensor_tilt[0] > tilt_max)
@@ -2019,6 +2380,10 @@ uint32_t systemGetClock(void)
 std::unique_ptr<SoundDriver> systemSoundInit(void)
 {
     soundShutdown();
+    struct retro_variable var = { "vbam_audio_driver", NULL };
+    if (environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+        var.value && strcmp(var.value, "null") == 0)
+        return std::make_unique<NullSoundDriver>();
     return std::make_unique<SoundRetro>();
 }
 

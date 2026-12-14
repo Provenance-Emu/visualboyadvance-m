@@ -17,6 +17,9 @@ extern int disableStatusMessages;
 extern int filter;
 extern int frameSkip;
 extern int fullScreen;
+// When set, use the null sound driver (no audio output; paces emulation with a
+// timer). Also selected automatically if the normal driver fails to init.
+extern int useNullSoundDriver;
 extern int ifbType;
 extern int openGL;
 extern int optFlashSize;
@@ -39,7 +42,12 @@ extern const char *saveDir;
 extern const char *batteryDir;
 
 // Directory within homedir to use for default save location.
+#ifdef __DJGPP__
+// DOS without long file names keeps eight characters of a name.
+#define DOT_DIR "vbam"
+#else
 #define DOT_DIR "visualboyadvance-m"
+#endif
 
 void SetHome(char *_arg0);
 void SaveConfigFile();

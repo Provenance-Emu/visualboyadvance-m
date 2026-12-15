@@ -14,7 +14,14 @@
 #define write _write
 #define strdup _strdup
 
-#else  // !defined(_WIN32)
+#elif defined(__DJGPP__)
+
+// DOS has no TCP sockets; only the stdin/stdout pipe transport is available.
+#include <unistd.h>
+#define SOCKET int
+#define INVALID_SOCKET (-1)
+
+#else  // !defined(_WIN32) && !defined(__DJGPP__)
 
 #include <netdb.h>
 #include <sys/socket.h>
@@ -31,6 +38,7 @@
 #endif // ! HAVE_ARPA_INET_H
 
 #define SOCKET int
+#define INVALID_SOCKET (-1)
 
 #endif  // defined(_WIN32)
 
@@ -43,8 +51,10 @@
 #include <sstream>
 
 #include "core/gba/gba.h"
+#include "core/gba/gbaCpu.h"
 #include "core/gba/gbaElf.h"
 #include "core/gba/gbaGlobals.h"
+#include "core/gba/gbaInline.h"
 #include "core/gba/gbaRemote.h"
 #include "core/gba/internal/gbaBreakpoint.h"
 
@@ -642,7 +652,39 @@ void debuggerEditRegister(int n, char** args)
             }
             return;
         }
-        reg[r].I = val;
+        if (r == 16) {
+            bool savedArmState = armState;
+            reg[r].I = val;
+            CPUUpdateFlags();
+            if (armState != savedArmState) {
+                if (armState) {
+                    reg[15].I &= 0xFFFFFFFC;
+                    armNextPC = reg[15].I;
+                    reg[15].I += 4;
+                    ARM_PREFETCH;
+                } else {
+                    reg[15].I &= 0xFFFFFFFE;
+                    armNextPC = reg[15].I;
+                    reg[15].I += 2;
+                    THUMB_PREFETCH;
+                }
+            }
+        } else {
+            reg[r].I = val;
+            if (r == 15) {
+                if (armState) {
+                    reg[15].I = val & 0xFFFFFFFC;
+                    armNextPC = reg[15].I;
+                    reg[15].I += 4;
+                    ARM_PREFETCH;
+                } else {
+                    reg[15].I = val & 0xFFFFFFFE;
+                    armNextPC = reg[15].I;
+                    reg[15].I += 2;
+                    THUMB_PREFETCH;
+                }
+            }
+        }
         {
             snprintf(monbuf, sizeof(monbuf), "R%02d=%08X\n", r, val);
             monprintf(monbuf);
@@ -777,7 +819,7 @@ void debuggerFillWord(int n, char** args)
         debuggerUsage("fillw");
 }
 
-unsigned int SearchStart = 0xFFFFFFFF;
+uint32_t SearchStart = 0xFFFFFFFF;
 unsigned int SearchMaxMatches = 5;
 uint8_t SearchData[64]; // It actually doesn't make much sense to search for more than 64 bytes, does it?
 unsigned int SearchLength = 0;
@@ -888,7 +930,8 @@ void debuggerDoSearch()
                 start = g_rom + (SearchStart & 0x01FFFFFF);
                 end = g_rom + 0x01FFFFFF;
                 break;
-            };
+            }
+            [[fallthrough]];
         default: {
             snprintf(monbuf, sizeof(monbuf), "Search completed.\n");
             monprintf(monbuf);
@@ -2935,6 +2978,7 @@ void executeBreakCommands(int n, char** cmd)
         } else {
             operation(address, flag, NULL, 0);
         }
+        return;
     } else if (!hasAddress && (operation == deleteBreak)) {
         {
             snprintf(monbuf, sizeof(monbuf), "Delete breakpoint operation requires at least one address;\n");
@@ -2961,24 +3005,6 @@ void executeBreakCommands(int n, char** cmd)
         operation(address, flag, cmd + 1, n - 1);
         return;
     }
-//brkcmd_special_register:
-    switch (command[4]) {
-    case 'l':
-        debuggerBreakRegisterList((n > 0) && (tolower(cmd[0][0]) == 'v'));
-        return;
-    case 'c':
-        debuggerBreakRegisterClear(n, cmd);
-        return;
-    case 'd':
-        debuggerBreakRegisterDelete(n, cmd);
-        return;
-
-    case 'm':
-        debuggerBreakRegister(n, cmd);
-    default:
-        return;
-    };
-    return;
 }
 
 void debuggerDisable(int n, char** args)
@@ -3436,6 +3462,31 @@ void dbgExecute(std::string& cmd)
     delete[] dbgCmd;
 }
 
+#if defined(__DJGPP__)
+
+int remoteTcpSend(char*, int)
+{
+    return -1;
+}
+
+int remoteTcpRecv(char*, int)
+{
+    return -1;
+}
+
+bool remoteTcpInit()
+{
+    fprintf(stderr, "The GDB stub's TCP transport is not available on DOS; "
+                    "use the pipe transport.\n");
+    return false;
+}
+
+void remoteTcpCleanUp()
+{
+}
+
+#else  // !defined(__DJGPP__)
+
 int remoteTcpSend(char* data, int len)
 {
     return send(remoteSocket, data, len, 0);
@@ -3448,7 +3499,7 @@ int remoteTcpRecv(char* data, int len)
 
 bool remoteTcpInit()
 {
-    if (remoteSocket == -1) {
+    if (remoteSocket == INVALID_SOCKET) {
 #ifdef _WIN32
         WSADATA wsaData;
 #ifdef _DEBUG
@@ -3462,7 +3513,7 @@ bool remoteTcpInit()
 
         remoteListenSocket = s;
 
-        if (s < 0) {
+        if (s == INVALID_SOCKET) {
             fprintf(stderr, "Error opening socket\n");
             exit(-1);
         }
@@ -3542,6 +3593,8 @@ void remoteTcpCleanUp()
         remoteListenSocket = (SOCKET)(-1);
     }
 }
+
+#endif  // !defined(__DJGPP__)
 
 int remotePipeSend(char* data, int len)
 {
@@ -3644,21 +3697,22 @@ void remoteOutput(const char* s, uint32_t addr)
 
     if (s) {
         char c = *s++;
-        while (c) {
-            snprintf(d, sizeof(buffer), "%02x", c);
+        while (c && sizeof(buffer) - (d - buffer) >= 3) {
+            snprintf(d, (sizeof(buffer) - (d - buffer)), "%02x", (unsigned char)c);
             d += 2;
             c = *s++;
         }
     } else {
         char c = debuggerReadByte(addr);
         addr++;
-        while (c) {
-            snprintf(d, sizeof(buffer), "%02x", c);
+        while (c && sizeof(buffer) - (d - buffer) >= 3) {
+            snprintf(d, (sizeof(buffer) - (d - buffer)), "%02x", (unsigned char)c);
             d += 2;
             c = debuggerReadByte(addr);
             addr++;
         }
     }
+    *d = 0;
     remotePutPacket(buffer);
     //  fprintf(stderr, "Output sent %s\n", buffer);
 }
@@ -3678,7 +3732,7 @@ void remoteSendStatus()
     s += 3;
     for (int i = 0; i < 15; i++) {
         uint32_t v = reg[i].I;
-        snprintf(s, sizeof(buffer), "%02x:%02x%02x%02x%02x;", i,
+        snprintf(s, (sizeof(buffer) - (s - buffer)), "%02x:%02x%02x%02x%02x;", i,
             (v & 255),
             (v >> 8) & 255,
             (v >> 16) & 255,
@@ -3686,14 +3740,14 @@ void remoteSendStatus()
         s += 12;
     }
     uint32_t v = armNextPC;
-    snprintf(s, sizeof(buffer), "0f:%02x%02x%02x%02x;", (v & 255),
+    snprintf(s, (sizeof(buffer) - (s - buffer)), "0f:%02x%02x%02x%02x;", (v & 255),
         (v >> 8) & 255,
         (v >> 16) & 255,
         (v >> 24) & 255);
     s += 12;
     CPUUpdateCPSR();
     v = reg[16].I;
-    snprintf(s, sizeof(buffer), "19:%02x%02x%02x%02x;", (v & 255),
+    snprintf(s, (sizeof(buffer) - (s - buffer)), "19:%02x%02x%02x%02x;", (v & 255),
         (v >> 8) & 255,
         (v >> 16) & 255,
         (v >> 24) & 255);
@@ -4094,7 +4148,7 @@ void remoteWriteRegister(char* p)
 
     sscanf(p, "%x=", &r);
 
-    if(r < 0 || r > 15)
+    if(r < 0 || r > 16)
     {
         remotePutPacket("E 00");
         return;
@@ -4129,13 +4183,38 @@ void remoteWriteRegister(char* p)
     v = data[0] | (data[1] << 8) | (data[2] << 16) | (data[3] << 24);
 
     //  monprintf("Write register %d=%08x\n", r, v);
-    reg[r].I = v;
-    if (r == 15) {
-        armNextPC = v;
-        if (armState)
-            reg[15].I = v + 4;
-        else
-            reg[15].I = v + 2;
+    if (r == 16) {
+        bool savedArmState = armState;
+        reg[r].I = v;
+        CPUUpdateFlags();
+        if (armState != savedArmState) {
+            if (armState) {
+                reg[15].I &= 0xFFFFFFFC;
+                armNextPC = reg[15].I;
+                reg[15].I += 4;
+                ARM_PREFETCH;
+            } else {
+                reg[15].I &= 0xFFFFFFFE;
+                armNextPC = reg[15].I;
+                reg[15].I += 2;
+                THUMB_PREFETCH;
+            }
+        }
+    } else {
+        reg[r].I = v;
+        if (r == 15) {
+            if (armState) {
+                reg[15].I = v & 0xFFFFFFFC;
+                armNextPC = reg[15].I;
+                reg[15].I += 4;
+                ARM_PREFETCH;
+            } else {
+                reg[15].I = v & 0xFFFFFFFE;
+                armNextPC = reg[15].I;
+                reg[15].I += 2;
+                THUMB_PREFETCH;
+            }
+        }
     }
     remotePutPacket("OK");
 }

@@ -1,12 +1,17 @@
 #ifndef VBAM_WX_WXVBAM_H_
 #define VBAM_WX_WXVBAM_H_
 
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <list>
 #include <memory>
+#include <set>
 #include <stdexcept>
+#include <vector>
 #include <iostream>
+
+#include <wx/arrstr.h>
 
 #include <wx/log.h>
 #include <wx/propdlg.h>
@@ -14,6 +19,7 @@
 
 #include "core/base/system.h"
 #include "wx/config/bindings.h"
+#include "wx/hdr.h"
 #include "wx/config/emulated-gamepad.h"
 #include "wx/config/option-observer.h"
 #include "wx/config/option.h"
@@ -22,6 +28,7 @@
 #include "wx/widgets/event-handler-provider.h"
 #include "wx/widgets/keep-on-top-styler.h"
 #include "wx/widgets/keyboard-input-handler.h"
+#include "wx/widgets/on-screen-controller.h"
 #include "wx/widgets/sdl-poller.h"
 #include "wx/widgets/user-input-event.h"
 #include "wx/widgets/wxmisc.h"
@@ -29,6 +36,7 @@
 
 #ifndef NO_LINK
 #include "core/gba/gbaLink.h"
+#include "core/gba/linkUpnp.h"
 #endif
 
 #ifndef NO_FFMPEG
@@ -39,6 +47,44 @@
 #include "wx/compat_generic_file_dialog.h"
 
 extern wxLocale *wxvbam_locale;
+
+// True if Vulkan is built in and a runtime instance with the Wayland surface
+// extension can be created with at least one physical device -- i.e. the native
+// Wayland Vulkan renderer can actually run. Probed at startup (before the GUI is
+// up) to decide whether an SDL2 + no-EGL-canvas build can stay a native Wayland
+// client or must fall back to XWayland. Defined in panel.cpp.
+bool VbamVulkanRuntimeUsable();
+
+// True if the Vulkan loader (vulkan-1.dll) can be loaded at run time. On MSVC the
+// loader is delay-loaded -- not bundled and not a load-time dependency -- so this
+// probes for it once before any Vulkan code runs; a missing loader must never
+// reach a delay-loaded vk* call. On other toolchains Vulkan is linked normally,
+// so availability follows the compile-time option. Defined in panel.cpp.
+bool VbamVulkanRuntimeAvailable();
+
+#if defined(__WXMSW__)
+// True if the machine has a usable hardware graphics adapter. When false (a
+// headless server or a VM/RDP session exposing only the Microsoft Basic Render
+// Driver), every GPU render method fails to initialize and only the Simple
+// renderer's software fallback works. Fails open (returns true) when it cannot
+// probe. Result is cached. Defined in panel.cpp.
+bool VbamWindowsHasHardwareGpu();
+
+// True if running on Windows 10 or newer, where Direct3D 12 is available. On
+// older Windows the D3D12 entry points are absent. Defined in panel.cpp.
+bool VbamWindowsIsWin10OrGreater();
+#endif  // defined(__WXMSW__)
+
+// Registers the XRC handlers the resources need, and the image handlers.
+// Defined in wxvbam.cpp.
+void InitXmlResourceHandlers(wxXmlResource* xr);
+
+// Set when the app fell back to XWayland (GDK_BACKEND=x11) because no native
+// Wayland renderer was available (SDL2 + no wx EGL canvas + no usable Vulkan).
+// In that state neither HDR nor 10-bit SDR can be presented. Defined in
+// wxvbam.cpp.
+void VbamSetWaylandNoNativeRenderer(bool value);
+bool VbamWaylandNoNativeRenderer();
 
 template <typename T>
 void CheckPointer(T pointer)
@@ -72,6 +118,7 @@ public:
     // wxApp implementation.
     bool OnInit() final;
     int OnRun() final;
+    int OnExit() final;
     bool OnCmdLineHelp(wxCmdLineParser&) final;
     bool OnCmdLineError(wxCmdLineParser&) final;
     void OnInitCmdLine(wxCmdLineParser&) final;
@@ -87,7 +134,7 @@ public:
             return false;
         }
     }
-#ifndef VBAM_WX_MAC_PATCHED_FOR_ALERT_SOUND
+#if defined(__WXMAC__) && !defined(VBAM_WX_MAC_PATCHED_FOR_ALERT_SOUND)
     bool ProcessEvent(wxEvent& event) final;
 #endif
 
@@ -97,14 +144,23 @@ public:
     wxString GetConfigurationPath();
     const wxString GetPluginsDir();
     wxString GetAbsolutePath(wxString path);
+
+    // Plugin enumeration cache - pre-populated on startup for fast hotkey cycling
+    void EnumeratePlugins();
+    const wxArrayString& GetValidPlugins() const { return valid_plugins_; }
+    bool ArePluginsEnumerated() const { return plugins_enumerated_; }
+    void InvalidatePluginCache() { plugins_enumerated_ = false; valid_plugins_.clear(); }
     // name of a file to load at earliest opportunity
     wxString pending_load;
     // list of options to set after config file loaded
     wxArrayString pending_optset;
     // set fullscreen mode after init
     bool pending_fullscreen;
-#if __WXMAC__
-    // I suppose making this work will require tweaking the bundle
+    // mute audio for this session without persisting to the config
+    bool mute;
+#if defined(__WXMAC__) || defined(__WXRETRO68__)
+    // A ROM opened from the Finder (on classic Mac OS: dropped on the
+    // application, or opened with it), by an 'odoc' Apple event.
     void MacOpenFile(const wxString& f) override
     {
         pending_load = f;
@@ -134,6 +190,9 @@ public:
     // Accessors for configuration data.
     config::Bindings* bindings() { return &bindings_; }
     config::EmulatedGamepad* emulated_gamepad() { return &emulated_gamepad_; }
+    widgets::KeyboardInputHandler& keyboard_input_handler() {
+        return keyboard_input_handler_;
+    }
 
     ~wxvbamApp() override;
 
@@ -155,8 +214,16 @@ private:
     widgets::SdlPoller sdl_poller_;
     widgets::KeyboardInputHandler keyboard_input_handler_;
 
+    // Closes the main window when a quit signal came (QuitSignalHandler(),
+    // wxvbam.cpp). Unused on Windows, which has none.
+    wxTimer quit_signal_timer_;
+
     // Main configuration file.
     wxFileName config_file_;
+
+    // Plugin enumeration cache
+    wxArrayString valid_plugins_;
+    bool plugins_enumerated_ = false;
 };
 
 DECLARE_APP(wxvbamApp);
@@ -202,12 +269,32 @@ public:
     ~MainFrame() override;
 
     bool BindControls();
+    // Lazy dialog loading - each dialog loaded on first access
+    wxDialog* LoadDialog(const wxString& name);  // Load and initialize a dialog by name
+    std::set<wxString> dialogs_initialized_;
+
+    // Pulls one dialog off the preload queue and loads it. Called from
+    // GameArea::OnIdle while no ROM is running so we amortize the XRC parse
+    // cost before the user opens Options. Returns true if more work remains.
+    bool PreloadOneDialog();
+    std::vector<wxString> dialogs_preload_queue_;
+    bool dialogs_preload_populated_ = false;
+    wxLongLong dialogs_preload_last_ms_ = 0;
     void MenuOptionIntMask(const wxString& menuName, int field, int mask);
     void MenuOptionIntRadioValue(const wxString& menuName, int field, int mask);
     void MenuOptionBool(const wxString& menuName, bool field);
     void GetMenuOptionConfig(const wxString& menu_name,
                              const config::OptionID& option_id);
-    void GetMenuOptionInt(const wxString& menuName, int* field, int mask);
+    // `field` is an int or an int32_t, which differ where int32_t is a long
+    // (Retro68).
+    template <typename T>
+    void GetMenuOptionInt(const wxString& menuName, T* field, int mask) {
+        const bool is_checked = IsMenuOptionChecked(menuName, ((*field) & mask) != mask);
+        *field = ((*field) & ~mask) | (is_checked ? mask : 0);
+    }
+    // Whether the checkable menu item for `menuName` is checked, `fallback` if
+    // there is no such item.
+    bool IsMenuOptionChecked(const wxString& menuName, bool fallback) const;
     void GetMenuOptionBool(const wxString& menuName, bool* field);
     void SetMenuOption(const wxString& menuName, bool value);
 
@@ -229,13 +316,9 @@ public:
     void StartModal();
     void StopModal();
 
-#if defined(__WXMSW__)
-
-    // On Windows, we need to disable the audio loop when the menu is open. We also disable
-    // shortcuts to prevent issues. This is not necessary on other systems.
+    // Menu event handler for tracking menu state on all platforms.
+    // On Windows, also disables audio loop when menu is open.
     void MenuPopped(wxMenuEvent& evt);
-
-#endif  // defined(__WXMSW__)
 
     // flags for enabling commands
     int cmd_enable;
@@ -286,6 +369,7 @@ public:
     // this won't actually be destroyed, but it needs to be tracked so only
     // one is ever up and it needs to be pinged when new messages arrive
     std::unique_ptr<LogDialog> logdlg;
+    LogDialog* GetLogDialog();  // Lazy-load the log dialog
 
     // the cheat search dialog isn't destroyed or tracked, but it needs
     // to be cleared between games
@@ -296,9 +380,7 @@ public:
 
     virtual bool MenusOpened() { return menus_opened; }
 
-#if defined(__WXMSW__)
     void SetMenusOpened(bool state);
-#endif  // defined(__WXMSW__)
 
     virtual bool DialogOpened() { return dialog_opened != 0; }
 
@@ -337,6 +419,7 @@ private:
     bool init_complete_ = false;
 #ifndef NO_LINK
     const config::OptionsObserver gba_link_observer_;
+    const config::OptionsObserver gba_link_upnp_observer_;
 #endif
     const widgets::KeepOnTopStyler keep_on_top_styler_;
     const config::OptionsObserver status_bar_observer_;
@@ -361,6 +444,7 @@ private:
     void OnMoveEnd(wxMoveEvent& event);
     void OnSize(wxSizeEvent& event);
     void OnIconize(wxIconizeEvent& event);
+    void OnMaximize(wxMaximizeEvent& event);
 
     // Load a named wxDialog from the XRC file
     wxDialog* LoadXRCDialog(const char* name);
@@ -405,6 +489,10 @@ class DrawingPanelBase;
 // For saving menu handle.
 #include <windows.h>
 #endif
+
+// Set on first launch (no config file yet) to arm the one-time runtime
+// display-filter probe; cleared once GameArea has settled on a filter.
+extern bool g_default_filter_probe_pending;
 
 class GameArea : public wxPanel {
 public:
@@ -463,6 +551,80 @@ public:
                      GBAWidth = 240, GBAHeight = 160;
     void AddBorder();
     void DelBorder();
+
+    // True if HDR is enabled AND actually being presented by the current
+    // renderer/display. False when there is no panel yet, or when HDR is on but
+    // unsupported (in which case it stays on but has no effect).
+    bool HdrEffective() const;
+
+    // While the color-correction profile is in "auto" mode (the user hasn't
+    // explicitly picked one), keep it following the output: Rec2020 for HDR,
+    // sRGB for SDR.
+    void ApplyAutoColorCorrection();
+
+    // HDR is "effectively available" when the display probed HDR-capable AND not
+    // every HDR-capable renderer has failed to present it this session.
+    bool HdrEffectivelyAvailable() const;
+
+    // Return HDR / 10-bit deep color to "auto": clear the session revert and the
+    // failed-renderer set so the feature is reconsidered (and renderers may be
+    // switched again) on the next panel init. Used when the user re-checks a
+    // toggle that had fallen back to SDR this session. The caller drives the
+    // actual panel reset (the live option write does so via the render observer),
+    // so this only resets the bookkeeping.
+    void ResetHdrRevert() {
+        hdr_reverted_to_sdr_ = false;
+        hdr_failed_renderers_.clear();
+        hdr_retried_renderers_.clear();
+    }
+    void ResetDeepColorRevert() {
+        deep_color_reverted_ = false;
+        deep_color_failed_renderers_.clear();
+    }
+
+    // The render method to use instead of `method` while DLSS NR is on, or
+    // `method` itself. On Windows SDL gives way to Direct3D 12: every SDL
+    // backend allocates fresh upload memory for each frame, and with the model
+    // keeping the GPU busy that costs it 5-10 fps at large filter scales, or
+    // most of the model's GPU time with the adaptive frame rate.
+    static config::RenderMethod RenderMethodForDlssNr(config::RenderMethod method);
+
+    // True if the render method should be hidden from the display dialog because
+    // HDR is on and effective and this renderer either can't do HDR or has
+    // failed to present it.
+    bool RenderMethodHiddenForHdr(config::RenderMethod method) const;
+
+    // True if the render method failed to initialize this session (and the
+    // fallback moved off it).
+    bool RenderMethodInitFailed(config::RenderMethod method) const {
+        return render_init_failed_.count(method) != 0;
+    }
+
+    // 10-bit deep color (X11): available when a 10-bit visual was probed AND a
+    // capable renderer has not failed to present 10-bit this session.
+    bool DeepColorEffectivelyAvailable() const;
+
+    // True if the render method can present a 10-bit SDR surface in XOrg
+    // (OpenGL via a 10-bit visual, Vulkan via a 10-bit swapchain). SDL's GL
+    // renderer only outputs 8-bit sRGB and the simple/wx renderer is software,
+    // so neither is deep-color capable.
+    bool IsDeepColorCapableRenderer(config::RenderMethod method) const;
+
+    // True if the render method should be hidden from the display dialog because
+    // the 10-bit deep color option is on and effective and this renderer can't
+    // present 10-bit (or has failed to this session).
+    bool RenderMethodHiddenForDeepColor(config::RenderMethod method) const;
+
+    // Definitive HDR / 10-bit availability probe: actually brings each capable
+    // renderer up on this (already-shown) panel with the feature forced on,
+    // renders one black frame so the renderer creates its real swapchain/visual
+    // and reports whether it presents the feature, then tears it down. The first
+    // renderer that succeeds wins; the result is published via hdr::SetAvailability
+    // so the dialog checkbox is shown only when a renderer definitely can present
+    // it -- i.e. probe and runtime use the very same test. Call once, after the
+    // main window is shown and before a ROM is loaded. No-op once a panel exists.
+    void ProbeOutputCapabilities();
+
     // Delete() & set to NULL to force reinit
     DrawingPanelBase* panel;
     struct EmulatedSystem* emusys;
@@ -479,7 +641,9 @@ public:
 
     // osdtext is displayed for 3 seconds after osdtime, and then cleared
     wxString osdtext;
-    uint32_t osdtime;
+    // Initialised so the idle handler's expiry check is well defined before the
+    // first message is posted.
+    uint32_t osdtime = 0;
 
     // Rewind: count down to 0 and rewind
     uint32_t rewind_time;
@@ -506,6 +670,22 @@ public:
     // Resets the panel, it will be re-created on the next frame.
     void ResetPanel();
 
+    // Re-initialise an existing panel WITHOUT flashing black: keep the outgoing
+    // panel (and the frame it is showing) alive while the replacement is built
+    // behind it, and retire the old one only once the replacement has drawn.
+    // Use this instead of ResetPanel() everywhere an existing panel is being
+    // rebuilt (filter/render/border/fullscreen/HDR), i.e. whenever the panel is
+    // destroyed to be re-created rather than created for the first time.
+    void ReinitPanel();
+
+    // Re-reads the displays the window is on (hdr::QueryWindowDisplays()) and,
+    // with HDR on, rebuilds the panel when they stop or start being all in HDR
+    // mode, or refreshes the encoder when only their luminance range changed.
+    // ScheduleWindowDisplaysCheck() runs it once things settle: a window being
+    // dragged sends a stream of moves.
+    void ScheduleWindowDisplaysCheck();
+    void RecheckWindowDisplays();
+
     void ShowFullScreen(bool full);
     bool IsFullScreen()
     {
@@ -516,8 +696,10 @@ public:
 #ifndef NO_FFMPEG
     void StartSoundRecording(const wxString& fname);
     void StopSoundRecording();
+    void FinishSoundRecording();
     void StartVidRecording(const wxString& fname);
     void StopVidRecording();
+    void FinishVidRecording();
     void AddFrame(const uint8_t* data); // video
     void AddFrame(const uint16_t* data, int length); // audio
     bool IsRecording()
@@ -553,6 +735,10 @@ protected:
 
 #ifndef NO_FFMPEG
     recording::MediaRecorder snd_rec, vid_rec;
+    // Local file a recording in progress is being written to, when it is not
+    // the destination the user picked (Android content:// URIs are staged and
+    // transferred on stop). Empty when nothing needs transferring.
+    wxString snd_rec_file, vid_rec_file;
 #endif
 
 public:
@@ -567,7 +753,7 @@ public:
 
 protected:
     void MouseEvent(wxMouseEvent&);
-    bool pointer_blanked, menu_bar_hidden, xscreensaver_suspended = false;
+    bool pointer_blanked = false, menu_bar_hidden = false, xscreensaver_suspended = false;
     uint32_t mouse_active_time;
     wxPoint mouse_last_pos;
 #ifdef __WXMSW__
@@ -582,8 +768,122 @@ private:
     void OnVolumeChanged(config::Option* option);
 
     bool schedule_audio_restart_ = false;
+    bool pending_resume_after_panel_ = false;
+    bool pending_panel_reset_ = false;  // Deferred panel reset to avoid mid-frame crashes
+
+    // Outgoing panel kept alive by ReinitPanel() so its last frame stays on
+    // screen while the replacement is built behind it; destroyed by
+    // RetireOldPanel() once the replacement has drawn its first real frame.
+    DrawingPanelBase* old_panel_ = nullptr;
+    void RetireOldPanel();
+    void TeardownPanel(DrawingPanelBase* p);
+    // kDispFilter observer: adopt the new filter in place when the renderer
+    // supports it (no panel rebuild, no black flash), else fall back to a full
+    // ReinitPanel().
+    void OnDispFilterChanged();
+    // Which live panel owns the window an event targets (see PaintEv). Handles
+    // the swap window where both old_panel_ and panel exist simultaneously.
+    DrawingPanelBase* PanelForWindow(wxObject* obj) const;
+
+public:
+    // The live on-screen controller overlay, or nullptr when there is none.
+    // Renderers that present into a layer of their own (the Android Vulkan panel
+    // and its SurfaceView, which covers the Qt content) composite it themselves.
+    widgets::OnScreenController* on_screen_controller() const { return osc_; }
+
+private:
+    // On-screen touch controller overlay. Created lazily and kept stacked above
+    // the render panel; on by default on Android, optional elsewhere.
+    widgets::OnScreenController* osc_ = nullptr;
+    std::unique_ptr<config::OptionsObserver> osc_observer_;
+    // Applies kUIHideMenuBar changes as they happen (see the GameArea
+    // constructor): an immediate action-bar toggle on Android, un-hiding on
+    // desktop when the auto-hide option is switched off.
+    std::unique_ptr<config::OptionsObserver> menu_bar_observer_;
+    // Creates/shows/hides and resizes the overlay to match
+    // kUIShowOnScreenController and whether a game is loaded.
+    void UpdateOnScreenController();
+    // Pops up a compact application menu (invoked by the overlay Menu button).
+    void ShowOnScreenMenu();
+
+    // Runtime display-filter auto-probe (first launch only). Once a ROM is
+    // running, this cycles candidate filters from highest to lowest quality,
+    // measures each one's real frame rate, and settles on the highest that
+    // sustains ~60fps, persisting the choice. Armed by g_default_filter_probe_
+    // pending; driven from OnIdle via StepFilterProbe(). Implementation and
+    // tuning constants live in panel.cpp.
+    enum class FilterProbeState { kInactive, kStartupDelay, kStabilize, kMeasure };
+    FilterProbeState filter_probe_state_ = FilterProbeState::kInactive;
+    int filter_probe_index_ = 0;       // index into the candidate list
+    int filter_probe_frames_ = 0;      // frames counted in the current phase
+    std::chrono::steady_clock::time_point filter_probe_phase_start_;
+    // Per-frame tracking used by the kStabilize phase to wait for steady-state
+    // frame pacing (after the panel rebuild's cold-start frames) before
+    // measuring, instead of a fixed warm-up window.
+    std::chrono::steady_clock::time_point filter_probe_last_frame_;
+    double filter_probe_min_interval_ms_ = 0.0;
+    int filter_probe_stable_count_ = 0;
+    // Per-frame intervals collected during the kMeasure window. The candidate's
+    // fps is derived from the fast quarter of these (its highest sustained rate),
+    // so the slow-frame tail from transient hitches doesn't drag it below the
+    // accept threshold when the filter otherwise holds ~60fps.
+    std::vector<double> filter_probe_intervals_;
+    void StepFilterProbe();            // called once per emulated frame
+    void BeginFilterProbeCandidate();  // switch to candidate and start stabilizing
+    void AdvanceFilterProbe(double measured_fps);  // pass/settle or step down
+    void FinishFilterProbe();          // stop probing and persist the result
+
+    // HDR renderer fallback state. When HDR is on, the active renderer is
+    // checked once its panel is initialized; a renderer that fails to present
+    // HDR is recorded here and another HDR-capable renderer is tried. If they
+    // all fail, HDR reverts to SDR for the session.
+    std::set<config::RenderMethod> hdr_failed_renderers_;
+    // An HDR-capable renderer can latch its HDR state at panel construction
+    // before the window has been composited on the HDR output (notably the very
+    // first panel at startup), reporting SDR even though it can present HDR. Each
+    // such renderer is recreated once -- recorded here -- before being treated as
+    // a genuine HDR failure, so the user's choice isn't abandoned over a timing
+    // artifact. Cleared by ResetHdrRevert() when the user re-enables HDR.
+    std::set<config::RenderMethod> hdr_retried_renderers_;
+    bool hdr_evaluated_ = false;        // current panel's HDR/deep-color checked
+    bool hdr_reverted_to_sdr_ = false;  // every HDR renderer failed this session
+    // RecheckWindowDisplays()'s: the settle timer, and the window's displays'
+    // luminance range at the last check.
+    wxTimer window_displays_timer_;
+    uint32_t window_peak_nits_ = 0;
+    float window_min_nits_ = 0.0f;
+    bool deep_color_reverted_ = false;  // no renderer could present 10-bit
+    // Deep-color renderer fallback state, mirroring the HDR set above: a capable
+    // renderer that fails to actually present 10-bit this session is recorded
+    // here so another capable renderer is tried before reverting.
+    std::set<config::RenderMethod> deep_color_failed_renderers_;
+    void EvaluateHdrRenderer();
+    void EvaluateDeepColorRenderer();
+    bool IsHdrCapableRenderer(config::RenderMethod method) const;
+
+    // Renderer-init fallback: when a panel reports DrawingInitFailed(), record
+    // the method and switch to the next renderer in the platform priority list
+    // (Windows: DX12, Vulkan, SDL, OpenGL, Simple; Linux: Vulkan, SDL, OpenGL,
+    // Simple; macOS: Metal, Vulkan, SDL, OpenGL, Simple). Mirrors the HDR
+    // fallback above. Renderers that failed to init are remembered for the
+    // session so the search converges instead of looping.
+    std::set<config::RenderMethod> render_init_failed_;
+    bool renderer_evaluated_ = false;   // current panel's renderer-init checked
+    void EvaluateRenderer();
+
+    // Construct (but do not lay out) the DrawingPanel for `method`, applying the
+    // same per-platform fallbacks as panel creation in OnIdle. Returns nullptr
+    // for kLast. Shared by OnIdle and ProbeOutputCapabilities().
+    DrawingPanelBase* NewPanelForRenderMethod(config::RenderMethod method);
+
+    // Schedule a panel reset to occur at the start of the next OnIdle
+    // This is used instead of calling ResetPanel directly from observers
+    // to avoid resetting the panel while emulation is in progress
+    void SchedulePanelReset();
 
     const config::OptionsObserver render_observer_;
+    const config::OptionsObserver disp_filter_observer_;
+    const config::OptionsObserver color_correction_auto_observer_;
     const config::OptionsObserver scale_observer_;
     const config::OptionsObserver gb_border_observer_;
     const config::OptionsObserver gb_palette_observer_;
@@ -597,8 +897,19 @@ private:
 // wxString version of OSD message
 void systemScreenMessage(const wxString& msg);
 
+// Takes the status bar copy of the last screen message down. The OSD text
+// expires on its own, but the status bar entry does not, and wx restores
+// whatever the status bar held whenever a menu closes -- so an expired message
+// keeps reappearing until it is popped. Called from the idle handler. No-op if
+// nothing is currently pushed.
+void systemClearStatusMessage();
+
 #include "wx/rpi.h"
 #include <wx/dynlib.h>
+
+#include "components/filters_dlssnr/dlssnr.h"
+
+#include "wx/widgets/render-plugin.h"
 
 class FilterThread;
 
@@ -607,27 +918,229 @@ public:
     DrawingPanelBase(int _width, int _height);
     ~DrawingPanelBase();
     void DrawArea(uint8_t** pixels);
+    // Synchronously stop filter threads - call before Destroy() to ensure
+    // threads are stopped before InterframeManager is cleaned up
+    void StopFilterThreads();
+
+    // True if this renderer can adopt a new (non-plugin) display filter in place
+    // -- recomputing scale and rebuilding its source texture on the next
+    // DrawArea -- without recreating its window/device/swapchain, so a filter
+    // change doesn't flash black. Every renderer re-specifies its source texture
+    // from `width * scale` each frame (or, for the wx software panel, rebuilds
+    // its wxImage each frame), so this is true by default; a renderer that ever
+    // cannot may override it to false to fall back to a full ReinitPanel.
+    virtual bool SupportsInPlaceFilterChange() const { return true; }
+
+    // Arm an in-place filter change: the next DrawArea() adopts the current
+    // OPTION(kDispFilter) via ApplyPendingFilterChange(). Only valid when
+    // SupportsInPlaceFilterChange() and the filter is not a plugin. See
+    // GameArea's kDispFilter observer.
+    void ApplyInPlaceFilterChange();
+
+    // Create or drop the DLSS NR processor to match OPTION(kDispFilter). Called
+    // from the constructor (the filter's initializer) and when a filter change
+    // is adopted in place. The model opens on the processor's own worker
+    // thread, so this never stalls the UI.
+    void SyncDlssNr();
+
+    // Run the DLSS NR pass from `src` to `dst`, both pointing at the first
+    // image row, with the settings the options hold; false when the pass is not
+    // running.
+    // dst may alias src.
+    bool DlssNrApply(uint8_t* src, int src_stride, uint8_t* dst, int dst_stride,
+                     int w, int h);
+
+    // Denoise a whole source frame into scratch and return it, laid out like
+    // the buffer passed in, for the filter threads to read instead.
+    uint8_t* DlssNrPreFilter(uint8_t* frame, int instride, int w, int h);
+
+    // True while the DLSS NR pass runs at display size (kDispDlssNrStage is
+    // dlssnr::kAtDisplay and the pass can run there).
+    bool DlssNrAtDisplay() const;
+
+    // The whole factor the display-size stage scales the filter's output by:
+    // the most copies that fit the panel in physical pixels, 1 when the stage
+    // is off.
+    int DlssNrDisplayFactor();
+
+    // Take `scale` from the filter's scale (in it on entry) to the full factor
+    // the renderer draws at, filter_scale_ times the display-size factor.
+    void SetDlssNrDisplayScale(int factor);
+
+    // Start of every DrawArea(uint8_t**): arm an in-place rebuild when the
+    // panel's size calls for another display-size factor, adopt any pending
+    // change, and put `scale` at the filter's own scale for the filter stage.
+    void BeginDlssNrFrame();
+
+    // End of the filter stage of every DrawArea(uint8_t**): put `scale` back
+    // to the full factor and, for the display-size stage, scale the finished
+    // frame up into dlssnr_display_, run the pass over it there and point
+    // `todraw` (and `*outstride`) at it. `filtered` says whether the filter
+    // threads wrote `todraw`; otherwise the frame is `data`'s, `instride` apart.
+    void DlssNrDisplayStage(uint8_t* data, int instride, bool filtered, int* outstride);
+
+    // Per-frame health check for the DLSS NR processor: log once when the model
+    // is up, and fall back to no filter (with an on-screen message) if opening
+    // the model or a pass failed. Called from every DrawArea(uint8_t**) path.
+    void UpdateDlssNrState();
+
+    // Stop the filter threads and drop the DLSS NR processor now, for a
+    // renderer that is about to destroy the GPU device the model may run on.
+    void ReleaseDlssNr();
+
+    // True while a DLSS NR processor exists (the filter is selected and
+    // compiled in); such a panel filters single-threaded, full frame.
+    bool UsingDlssNr() const {
+#ifdef VBAM_ENABLE_DLSS_NR
+        return dlssnr_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    // Apply an armed in-place filter change at the start of a frame (called from
+    // every DrawArea(uint8_t**) path): recompute the scale, drop the now
+    // wrongly-sized filter output buffer, and reset the filter threads so they
+    // rebuild at the new scale. No-op unless a change is pending.
+    void ApplyPendingFilterChange();
+
+    // True if this panel was built for a filter plugin (its color format and
+    // pipeline are plugin-specific). Switching a plugin in or out needs a full
+    // rebuild, so the in-place filter path is skipped for it.
+    bool IsUsingFilterPlugin() const { return rpi_ != nullptr; }
 
     virtual void PaintEv(wxPaintEvent& ev);
     virtual void EraseBackground(wxEraseEvent& ev);
     virtual void OnSize(wxSizeEvent& ev);
+    // Present the frame just produced by DrawArea(uint8_t**). The default (used
+    // by the wxQt software path) invalidates the window so a paint event
+    // re-presents `todraw`. A renderer that can present the frame directly
+    // (e.g. the Android GLES panel) overrides this to skip the paint round-trip.
+    virtual void PresentFrame();
     wxWindow* GetWindow() { return dynamic_cast<wxWindow*>(this); }
     virtual bool Destroy() { return GetWindow()->Destroy(); }
+
+    // ---- HDR output (renderer-independent, see src/wx/hdr.h) ----------------
+
+    // True if this renderer can present an HDR surface on the current display.
+    // Default false; renderers override and may consult the windowing system
+    // (e.g. only on Wayland).
+    virtual bool SupportsHdr() const { return false; }
+
+    // True for a panel that presents to a surface of its own (the Vulkan panel's
+    // Wayland subsurface) and so needs no paint event to show a frame:
+    // DrawArea(uint8_t**) then presents it at once instead of Refresh()ing.
+    virtual bool PresentsDirectly() const { return false; }
+
+    // Surface encoding this renderer wants when HDR is active. PQ10 for the
+    // 10-bit platforms (OpenGL/Vulkan/D3D12), scRGB fp16 for macOS EDR.
+    virtual hdr::Encoding PreferredHdrEncoding() const { return hdr::Encoding::kPQ10; }
+
+    // For the scRGB encoding, whether the surface is extended-linear Display P3
+    // (macOS EDR) rather than extended-linear Rec.709 (SDL3 / generic scRGB).
+    virtual bool HdrScRgbUsesP3() const { return false; }
+
+    // For the scRGB encoding, the nits value mapped to 1.0 in the float output,
+    // or 0 to use the relative reference-white model (reference -> 1.0). Non-zero
+    // on SDL where the renderer applies an SDR white point > 1 (Windows scRGB
+    // swapchains): the encoder then emits absolute nits that survive SDL's
+    // automatic white-point scaling instead of being over-brightened by it.
+    virtual float HdrScRgbWhiteNits() const { return 0.0f; }
+
+    // Recompute the active HDR encoding from the options and this renderer's
+    // capabilities, and push the brightness settings into the encoder. Call on
+    // panel init and whenever the HDR / color-correction options change.
+    void UpdateHdrState();
+
+    bool HdrActive() const { return hdr_encoding_ != hdr::Encoding::kNone; }
+    hdr::Encoding hdr_encoding() const { return hdr_encoding_; }
+
+    // True if this panel is actually presenting a 10-bit "deep color" SDR
+    // surface (only the OpenGL panel can, and only if it got a 10-bit visual).
+    virtual bool DeepColorActive() const { return false; }
+
+    // True once DrawingPanelInit() has run, i.e. HdrActive()/DeepColorActive()
+    // are final.
+    bool DrawingInitialized() const { return did_init; }
+
+    // Runs DrawingPanelInit() if no draw has yet, for a caller that needs the
+    // flags above latched without waiting for a paint.
+    void EnsureInitialized() {
+        if (!did_init)
+            DrawingPanelInit();
+    }
+
+    // True if this renderer failed to come up (no GPU device/context/renderer).
+    // The panel object still exists but cannot present; GameArea uses this to
+    // fall back to the next renderer in the platform priority list. Set by each
+    // renderer panel on its creation-failure path. Note did_init is unreliable
+    // for this: several panels set it (via the base init) before the renderer is
+    // actually created, so it can be true even when the renderer failed.
+    bool DrawingInitFailed() const { return init_failed_; }
+
+    // Encode `rows` x `row_pixels` RGBA8 pixels read from `src` (with
+    // `src_stride` bytes per scanline) into hdr_buf_, tightly packed. Returns
+    // the encoded buffer and sets `out_bpp` to its bytes per pixel. Only valid
+    // when HdrActive(); the source must be 32-bit (panel_color_depth_ == 32).
+    const uint8_t* EncodeHdr(const uint8_t* src, int src_stride, int row_pixels,
+                             int rows, int* out_bpp);
 
 protected:
     virtual void DrawArea(wxWindowDC&) = 0;
     virtual void DrawOSD(wxWindowDC&);
+    // The current frame (`todraw`) as a 24-bit RGB wxImage, which the caller
+    // owns: the Simple renderer's wx path draws it, the GLES renderers upload
+    // it as a texture.
+    wxImage* BuildImage();
     int width, height;
     double scale;
     virtual void DrawingPanelInit();
     bool did_init;
+    bool init_failed_ = false;  // renderer creation failed (see DrawingInitFailed)
+    // Set by ApplyInPlaceFilterChange(); the next DrawArea() recomputes scale,
+    // rebuilds the filter buffer/threads at that scale, and clears this. Applied
+    // there (not when the option changes) so scale/pixbuf2/todraw stay mutually
+    // consistent -- an interleaved repaint keeps showing the old frame until the
+    // new one is ready instead of flashing black.
+    bool pending_filter_change_ = false;
     uint8_t* todraw;
     uint8_t *pixbuf1, *pixbuf2;
     FilterThread* threads;
     int nthreads;
     wxSemaphore filt_done;
+    wxSemaphore filt_ready;  // Posted by threads when they're ready to receive work
     wxDynamicLibrary filter_plugin_;
     RENDER_PLUGIN_INFO* rpi_; // also flag indicating plugin loaded
+    RENDER_PLUGIN_INFO rpi_info_; // storage for plugin info when using proxy
+    bool rpi_using_rgb565_ = false; // true if plugin uses RGB565 format
+    bool rpi_is_mt_ = false; // true if plugin is multi-threaded (name contains " MT")
+    int rpi_bpp_ = 4; // bytes per pixel for RPI plugin (4 for 32-bit, 2 for 16-bit)
+    int panel_color_depth_ = 16; // Color depth for this panel (may differ from global systemColorDepth)
+#ifdef VBAM_ENABLE_DLSS_NR
+    // The DLSS NR processor, present only while kDispDlssNr is on. Owned
+    // here; the filter threads borrow the pointer and are stopped before it goes.
+    std::unique_ptr<dlssnr::Filter> dlssnr_;
+    bool dlssnr_ready_logged_ = false;
+    uint32_t dlssnr_frame_counter_ = 0;
+    std::vector<uint8_t> dlssnr_frame_;  // staging for the pre-filter pass
+    std::vector<uint8_t> dlssnr_display_;  // the display-size frame, drawn from
+#endif
+    // The display filter's own scale. `scale` is this times
+    // dlssnr_display_k_, the display-size factor (1 unless DLSS NR runs at
+    // display size), and is what the renderers draw at; the filter stage of
+    // DrawArea(uint8_t**) runs at filter_scale_.
+    double filter_scale_ = 1.0;
+    int dlssnr_display_k_ = 1;
+    hdr::Encoding hdr_encoding_ = hdr::Encoding::kNone; // active HDR surface encoding
+    std::vector<uint8_t> hdr_buf_;                       // scratch for EncodeHdr()
+#ifdef VBAM_RPI_PROXY_SUPPORT
+    rpi_proxy::RpiProxyClient* rpi_proxy_client_ = nullptr;  // Points to shared instance
+    bool using_rpi_proxy_ = false;
+    // Generation of rpi_proxy_client_'s session that this panel loaded. Used
+    // in ~DrawingPanelBase to confirm this panel still owns the session
+    // before unloading it.
+    uint64_t rpi_proxy_load_generation_ = 0;
+#endif
     // largest buffer required is 32-bit * (max width + 1) * (max height + 2)
     uint8_t delta[257 * 4 * 226];
 };
@@ -645,6 +1158,7 @@ public:
 
 private:
     wxTextCtrl* log;
+    size_t shown_len_ = 0;
     void Save(wxCommandEvent& ev);
     void Clear(wxCommandEvent& ev);
 

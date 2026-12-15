@@ -115,6 +115,27 @@ opts_t::opts_t()
     recent = new wxFileHistory(10);
 }
 
+#if defined(__WXMAC__) && !defined(NO_METAL) && !defined(NO_OGL)
+extern bool VbamProbeMacosHdr();          // macsupport.mm
+extern bool VbamMacHostIsAppleSilicon();  // macsupport.mm
+
+namespace {
+// Intel Macs without an HDR-capable display default to OpenGL rather than Metal:
+// Metal's only real advantage on macOS is HDR/EDR presentation, which those
+// displays can't do, and OpenGL avoids Metal's overhead there. Apple Silicon
+// (Metal is the native path) and HDR-capable Intel Macs keep Metal. Only the
+// Metal *default* is rewritten, so a filter the user explicitly picked (SDL,
+// OpenGL, ...) is preserved. Must run after the GUI toolkit is up (NSScreen),
+// which it is by the time load_opts() runs.
+void MacApplyIntelOpenGLRenderDefault() {
+    if (OPTION(kDispRenderMethod) == config::RenderMethod::kMetal &&
+        !VbamMacHostIsAppleSilicon() && !VbamProbeMacosHdr()) {
+        OPTION(kDispRenderMethod) = config::RenderMethod::kOpenGL;
+    }
+}
+}  // namespace
+#endif
+
 // FIXME: simulate MakeInstanceFilename(vbam.ini) using subkeys (Slave%d/*)
 void load_opts(bool first_time_launch) {
     // just for sanity...
@@ -167,6 +188,12 @@ void load_opts(bool first_time_launch) {
 
         // ignore file history
         if (s == "Recent") {
+            continue;
+        }
+
+        // ignore the macOS App Sandbox bookmark store (see macsandbox.h); it
+        // is read by macsandbox::RestoreAccess() right after this runs.
+        if (s == "MacSandbox") {
             continue;
         }
 
@@ -370,23 +397,90 @@ void load_opts(bool first_time_launch) {
         }
     }
 
+#if defined(__WXMAC__) && !defined(NO_METAL) && !defined(NO_OGL)
+    // New installs skip the version-upgrade loop below (they start at the latest
+    // version), so apply the macOS Intel-without-HDR OpenGL default here. The
+    // version upgrade (case 2) does the same for existing pre-3 configs.
+    if (first_time_launch) {
+        MacApplyIntelOpenGLRenderDefault();
+    }
+#endif
+
     // Apply Option updates.
     while (ini_version < config::kIniLatestVersion) {
         // Update the ini version as we go in case we fail halfway through.
         OPTION(kGenIniVersion) = ini_version;
         switch (ini_version) {
             case 0: { // up to 2.1.5 included.
-#ifndef NO_LINK
-                // Previous default was 1.
-                if (OPTION(kGBALinkTimeout) == 1) {
-                    OPTION(kGBALinkTimeout) = 500;
-                }
-#endif
+                [[fallthrough]];
             }
             case 1: { // up to 2.2.2 included.
                 // Previous defaults were false.
                 OPTION(kGBALCDFilter) = true;
                 OPTION(kGBLCDFilter)  = true;
+                [[fallthrough]];
+            }
+            case 2: { // new default for 2.3.0 and later.
+#if !defined(WINXP)
+                // Previous default was no filter. WINXP builds keep none, as
+                // they target older CPUs without the SIMD that xBRZ needs.
+                if (OPTION(kDispFilter) == config::Filter::kNone) {
+                    OPTION(kDispFilter) = config::Filter::kXbrz2x;
+                }
+#endif
+                // OpenGL is no longer the preferred default on any platform.
+                // One-time: steer a saved OpenGL choice to the head of the
+                // platform's renderer priority list (Windows: Direct3D 12,
+                // macOS: Metal, Linux/BSD: Vulkan), falling through to whatever
+                // is compiled in. New installs already default to the right one;
+                // the runtime fallback handles the case where the head doesn't
+                // actually work on this machine.
+                if (OPTION(kDispRenderMethod) == config::RenderMethod::kOpenGL) {
+#if defined(__WXMSW__) && !defined(WINDOWSXP) && !defined(NO_D3D12)
+                    OPTION(kDispRenderMethod) = config::RenderMethod::kDirect3d12;
+#elif defined(__WXMSW__) && !defined(NO_D3D)
+                    OPTION(kDispRenderMethod) = config::RenderMethod::kDirect3d;
+#elif defined(__WXMAC__) && !defined(NO_METAL)
+                    OPTION(kDispRenderMethod) = config::RenderMethod::kMetal;
+#elif !defined(NO_VULKAN)
+                    OPTION(kDispRenderMethod) = config::RenderMethod::kVulkan;
+#endif
+                }
+#if defined(__WXMAC__) && !defined(NO_METAL) && !defined(NO_OGL)
+                // Intel Macs without an HDR display default to OpenGL, not Metal
+                // (folded into this still-unreleased upgrade). Rewrites the Metal
+                // default in place; Apple Silicon and HDR-capable Intel Macs are
+                // left on Metal. Runs after the OpenGL-steer above so a saved
+                // OpenGL choice that just became Metal is re-evaluated too.
+                MacApplyIntelOpenGLRenderDefault();
+#endif
+                [[fallthrough]];
+            }
+            case 3: { // new default for Android: the GLES renderer.
+#if defined(VBAM_ENABLE_GLES) && defined(__ANDROID__)
+                // Android gained an explicit "gles" render method; before it,
+                // every accelerated choice (opengl, sdl_video, ...) was silently
+                // drawn by the GLES panel anyway, and the static default was
+                // opengl. Name what was already happening so the saved value and
+                // the dialog agree. Simple (the software path) is a real, distinct
+                // choice on Android and is left alone.
+                if ((OPTION(kDispRenderMethod) != config::RenderMethod::kSimple)
+#if !defined(NO_VULKAN)
+                    && (OPTION(kDispRenderMethod) != config::RenderMethod::kVulkan)
+#endif
+                ) {
+                    OPTION(kDispRenderMethod) = config::RenderMethod::kGLES;
+                }
+#endif
+                [[fallthrough]];
+            }
+            case 4: { // new default for the sound buffer count.
+                // Each buffer is a frame of audio, so the count is latency:
+                // the previous default of 10 was 167ms. Only move a config that
+                // still holds that value; an explicit choice is left alone.
+                if (OPTION(kSoundBuffers) == 10) {
+                    OPTION(kSoundBuffers) = 3;
+                }
             }
         }
         ini_version++;

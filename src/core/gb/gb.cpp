@@ -1,5 +1,6 @@
 #include "core/gb/gb.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +10,7 @@
 
 #include "core/base/check.h"
 #include "core/base/file_util.h"
+#include "core/base/script_hooks.h"
 #include "core/base/message.h"
 #include "core/base/sizes.h"
 #include "core/base/system.h"
@@ -16,6 +18,7 @@
 #include "core/gb/gbGfx.h"
 #include "core/gb/gbGlobals.h"
 #include "core/gb/gbMemory.h"
+#include "core/gb/gbPowerOn.h"
 #include "core/gb/gbSGB.h"
 #include "core/gb/gbSound.h"
 #include "core/gba/gbaSound.h"
@@ -65,18 +68,28 @@ std::vector<VBamIoVec> g_vbamIoVecs;
 
 void ResetMBC3RTC() {
     time(&gbDataMBC3.mapperLastTime);
+    [[maybe_unused]] struct tm lt_storage;
     struct tm* lt = NULL;
 #if __STDC_WANT_SECURE_LIB__
-    localtime_s(lt, &gbDataMBC3.mapperLastTime);
+    localtime_s(&lt_storage, &gbDataMBC3.mapperLastTime);
+    lt = &lt_storage;
 #else
     lt = localtime(&gbDataMBC3.mapperLastTime);
 #endif
     gbDataMBC3.mapperSeconds = lt->tm_sec;
     gbDataMBC3.mapperMinutes = lt->tm_min;
     gbDataMBC3.mapperHours = lt->tm_hour;
-    gbDataMBC3.mapperDays = lt->tm_yday & 255;
-    gbDataMBC3.mapperControl =
-        (gbDataMBC3.mapperControl & 0xfe) | (lt->tm_yday > 255 ? 1 : 0);
+    gbDataMBC3.mapperDays = lt->tm_yday; // Keep full 9-bit value
+
+    // Set control register: bit 0 = day bit 8, bits 6-7 = 0 (not halted, no overflow)
+    gbDataMBC3.mapperControl = (gbDataMBC3.mapperDays >> 8) & 0x01;
+
+    // Initialize latched values
+    gbDataMBC3.mapperLSeconds = gbDataMBC3.mapperSeconds;
+    gbDataMBC3.mapperLMinutes = gbDataMBC3.mapperMinutes;
+    gbDataMBC3.mapperLHours = gbDataMBC3.mapperHours;
+    gbDataMBC3.mapperLDays = gbDataMBC3.mapperDays & 0xFF;
+    gbDataMBC3.mapperLControl = gbDataMBC3.mapperControl;
 }
 
 void ResetTama5RTC() {
@@ -164,9 +177,16 @@ bool ReadBatteryFile(const char* file_name) {
     bool ret = true;
     int total_read = 0;
     for (const VBamIoVec& vec : g_vbamIoVecs) {
-        const int sizeToRead = (const int)vec.length;
+        const int sizeToRead = (int)vec.length;
         const int sizeToReadWithLeeway = sizeToRead + vec.leeway;
         const int read = gzread(gzFile, vec.data, sizeToRead);
+        if (read == 0 && total_read == 0) {
+            // An empty file: nothing was ever saved in it (a write that
+            // failed after creating it), so there is no save yet rather than
+            // one that does not fit, and saving stays on.
+            gzclose(gzFile);
+            return false;
+        }
         total_read += read;
         if (read < 0 || (read != sizeToRead && read != sizeToReadWithLeeway)) {
             if (vec.action_on_failure) {
@@ -196,9 +216,22 @@ bool ReadBatteryFile(const char* file_name) {
         return false;
     }
 
+    // Previous versions would initialize the 
+    // mapper.control bit to 0x80 in new saves
+    // causing it to be stuck, and triggering
+    // Time Not Set in Pokemon Gold/Silver/Crystal.
+    // So we check for it and and clear it if needed.
+    if (g_gbCartData.has_rtc()) {
+        if (gbDataMBC3.mapperControl & 0x80) {
+            if (gbDataMBC3.mapperDays < 512) {
+                gbDataMBC3.mapperControl &= ~0x80;
+            }
+        }
+    }
+
     // Check if the battery file is larger than expected.
     uint8_t data = 0;
-    const int read = (const int)gzread(gzFile, &data, 1);
+    const int read = (int)gzread(gzFile, &data, 1);
     total_read += read;
     if (read != 0) {
         systemMessage(
@@ -264,37 +297,6 @@ static constexpr std::array<uint16_t, 0x40> kGbGbaSpPalette = {
 
 static constexpr size_t kTama5RamSize = k256B;
 
-int gbGetValue(int min, int max, int v) {
-    return (int)(min + (float)(max - min) *
-                           (2.0 * (v / 31.0) - (v / 31.0) * (v / 31.0)));
-}
-
-void gbGenFilter() {
-    for (int r = 0; r < 32; r++) {
-        for (int g = 0; g < 32; g++) {
-            for (int b = 0; b < 32; b++) {
-                int nr =
-                    gbGetValue(gbGetValue(4, 14, g), gbGetValue(24, 29, g), r) -
-                    4;
-                int ng = gbGetValue(gbGetValue(4 + gbGetValue(0, 5, r),
-                                               14 + gbGetValue(0, 3, r), b),
-                                    gbGetValue(24 + gbGetValue(0, 3, r),
-                                               29 + gbGetValue(0, 1, r), b),
-                                    g) -
-                         4;
-                int nb = gbGetValue(gbGetValue(4 + gbGetValue(0, 5, r),
-                                               14 + gbGetValue(0, 3, r), g),
-                                    gbGetValue(24 + gbGetValue(0, 3, r),
-                                               29 + gbGetValue(0, 1, r), g),
-                                    b) -
-                         4;
-                gbColorFilter[(b << 10) | (g << 5) | r] =
-                    (uint16_t)((nb << 10) | (ng << 5) | nr);
-            }
-        }
-    }
-}
-
 // Initializes the `g_gbCartData` variable with the data in `gbRom`, expecting a
 // size of `romSize` bytes. Returns true on success.
 bool gbInitializeRom(size_t romSize) {
@@ -305,7 +307,6 @@ bool gbInitializeRom(size_t romSize) {
             case gbCartData::Validity::kValid:
             case gbCartData::Validity::kUninitialized:
                 VBAM_NOTREACHED();
-                break;
             case gbCartData::Validity::kSizeTooSmall:
                 systemMessage(MSG_UNSUPPORTED_ROM_SIZE,
                               N_("Unsupported rom size %02x"), romSize);
@@ -371,6 +372,7 @@ bool gbInitializeRom(size_t romSize) {
         case gbCartData::MapperType::kMbc2:
             g_mapper = mapperMBC2ROM;
             g_mapperRAM = mapperMBC2RAM;
+            g_mapperReadRAM = mapperMBC2ReadRAM;
             break;
         case gbCartData::MapperType::kMmm01:
             g_mapper = mapperMMM01ROM;
@@ -439,15 +441,18 @@ bool gbInitializeRom(size_t romSize) {
 
     const size_t ramSize = g_gbCartData.ram_size();
     if (g_gbCartData.HasRam()) {
-        // Always allocate 4 KiB to prevent access issues down the line.
-        gbRam = (uint8_t*)malloc(std::max(k4KiB, ramSize));
+        // gbMemoryMap[0x0a] / [0x0b] cover $A000-$AFFF and $B000-$BFFF
+        // (8 KiB total), and several mappers (notably MBC2 with its
+        // 512-byte internal RAM) point both slots into the same gbRam
+        // buffer. Allocate at least 8 KiB so neither slot reads past
+        // the buffer end.
+        gbRam = (uint8_t*)malloc(std::max(k8KiB, ramSize));
         if (gbRam == NULL) {
             return false;
         }
-        memset(gbRam, gbRamFill, ramSize);
+        memset(gbRam, gbRamFill, std::max(k8KiB, ramSize));
     }
 
-    gbGenFilter();
     gbSgbInit();
     setColorizerHack(false);
 
@@ -502,6 +507,18 @@ bool gbInitializeRom(size_t romSize) {
 }
 
 }  // namespace
+
+// Set once the CGB+SGB handover has captured the border. Prevents
+// gbGetHardwareType from re-enabling gbSgbMode on subsequent resets in the
+// same session. Cleared on ROM load in gbCPUInit.
+bool gbSgbBorderCaptured = false;
+
+// Set for one gbReset only, and cleared as that reset consumes it. The SGB
+// border handover resets the machine to restart the cart in CGB mode; with a
+// boot ROM in use that would run the boot animation a second time, so the
+// player sees the logo scroll once before the border arrives and again after.
+// The reset is still needed -- only the boot ROM replay is not.
+bool gbSkipBiosNextReset = false;
 
 bool inBios = false;
 
@@ -591,6 +608,278 @@ bool breakpoint = false;
 // interrupt
 int gbInt48Signal = 0;
 int gbInterruptWait = 0;
+// Interrupt-dispatch state machine. The SM83 dispatch takes 5 M-cycles:
+// two internal cycles, the PC-high push, the PC-low push and the vector
+// jump. IE and IF are read twice — once to decide that an interrupt
+// fires at all, and again (between the two pushes) to pick the vector.
+// A higher-priority interrupt raised during the first dispatch cycles
+// therefore hijacks the dispatch (Pinball Deluxe), and a PC-high push
+// that lands on IE ($FFFF) can cancel it entirely, jumping to $0000
+// (mooneye interrupts/ie_push). The dispatch always completes within a
+// single gbEmulate() call, so this state never has to be serialized.
+static int gbIrqDispatchStage = 0;
+static uint8_t gbIrqDispatchArmed = 0;
+static uint8_t gbIrqDispatchIE = 0;
+// Mode-3 fine-scroll penalty: SCX%8 shifts the BG fetcher, extending
+// mode 3 (and shortening H-Blank) by up to 7 T-cycles. Quantized to
+// this core's M-cycle ticks that is +1 tick for SCX%8 = 1-4 and +2
+// ticks for 5-7 (mooneye ppu/hblank_ly_scx_timing-GS: the STAT mode-0
+// interrupt to LY-increment distance is 51/50/49 cycles). Latched per
+// pipeline at each mode 2->3 transition so the mode 3 add and the
+// mode 0 subtract always balance to a full line even if the game
+// writes SCX mid-line.
+static int gbScxMode3Extra = 0;
+static int gbScxMode3ExtraDelayed = 0;
+// Global emulated M-cycle counter. Originally debug-only, now also the
+// time base for the TIMA reload window and the OAM DMA window.
+static uint64_t gbCycleCounter = 0;
+
+// TIMA overflow-reload window (mooneye timer/tima_reload,
+// tima_write_reloading, tma_write_reloading): when TIMA overflows it
+// reads $00 for exactly one M-cycle before TMA is loaded. A TIMA write
+// in that window cancels the reload; a TIMA write on the reload cycle
+// itself is ignored; a TMA write on the reload cycle propagates into
+// TIMA. Cycle-stamped against gbCycleCounter.
+static int gbTimaReloadPending = 0;
+static uint64_t gbTimaReloadCycle = 0;
+static uint64_t gbTimaReloadAppliedCycle = (uint64_t)-1;
+// Timed OAM DMA (mooneye oam_dma_timing/start/restart and every
+// instruction-timing test that uses OAM DMA as its probe): a write to
+// $FF46 at cycle W makes OAM unreadable (reads $FF) and unwritable for
+// access-completion cycles [W+2, W+162). The 160-byte copy itself is
+// performed immediately (the content is only observable once the
+// window closes). A restart during the setup delay extends the window.
+// gbMemAccessCycleAdj is the distance (in M-cycles) between the end of
+// the current instruction and the memory access being performed, set
+// via gbReadMemoryAt/gbWriteMemoryAt for opcodes whose accesses do not
+// happen in their final machine cycle. Opcode fetches complete one
+// cycle after instruction start (adj -1).
+static uint64_t gbOamDmaBlockFrom = 0;
+static uint64_t gbOamDmaBlockUntil = 0;
+static int gbOamDmaCopyPending = 0;
+static uint16_t gbOamDmaCopySource = 0;
+// The transfer reads its source as it runs, not when it completes. Games
+// commonly write their sprite table, start the transfer, then immediately
+// reuse that buffer to build the next frame; sampling the source at the end
+// of the window copies the rewritten buffer instead, and the sprites for that
+// frame come out wrong or missing.
+static uint8_t gbOamDmaStaging[0xa0];
+static int gbMemAccessCycleAdj = 0;
+// OAM DMA bus conflicts (gambatte oamdma/oamdma_src*_busy*): while the
+// DMA engine owns a bus, a CPU read from an address on that same bus
+// returns the byte the DMA is currently transferring, and a CPU write
+// replaces that in-flight byte (it lands in OAM) without reaching the
+// addressed memory. Buses: external (ROM, cart RAM — plus WRAM/echo on
+// DMG, where WRAM shares the external bus), video (VRAM); on CGB the
+// WRAM bus is separate. Transfer byte i is on the bus during cycle
+// gbOamDmaTransferStart + i.
+static uint64_t gbOamDmaTransferStart = 0;
+static int gbOamDmaSrcBusClass = -1;
+static uint8_t gbOamDmaOverride[0xa0];
+static uint8_t gbOamDmaOverridden[0xa0];
+
+// Bus classification: 0 = external, 1 = video (VRAM), 3 = CGB WRAM,
+// 2 = not on a DMA-shared bus (OAM / IO / HRAM).
+#if defined(_MSC_VER)
+#define GB_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define GB_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define GB_ALWAYS_INLINE inline
+#endif
+
+static GB_ALWAYS_INLINE int gbDmaBusClass(uint16_t addr)
+{
+    if (addr < 0x8000) return 0;
+    if (addr < 0xa000) return 1;
+    if (addr < 0xc000) return 0;
+    if (addr < 0xfe00) return gbCgbMode ? 3 : 0;
+    return 2;
+}
+
+// True while a transfer could still be on the bus.
+//
+// gbOamDmaSrcBusClass is never cleared once a transfer has run, so the cycle
+// window has to be part of the test as well, or every access for the rest of
+// the session pays for a check that can no longer match. The slack covers
+// gbMemAccessCycleAdj, which shifts the effective cycle by at most a couple of
+// M-cycles in either direction.
+static GB_ALWAYS_INLINE bool gbOamDmaBusActive(void)
+{
+    return gbOamDmaSrcBusClass >= 0 &&
+           gbCycleCounter < gbOamDmaBlockUntil + 4;
+}
+
+// Index of the DMA byte on the bus at effective CPU-access cycle `eff`,
+// or -1 when no transfer is on the bus at that moment.
+static GB_ALWAYS_INLINE int gbOamDmaInflightIndex(void)
+{
+    if (gbOamDmaSrcBusClass < 0)
+        return -1;
+    uint64_t eff = gbCycleCounter - (uint64_t)gbMemAccessCycleAdj;
+    if (eff < gbOamDmaTransferStart || eff >= gbOamDmaBlockUntil)
+        return -1;
+    uint64_t idx = eff - gbOamDmaTransferStart;
+    return idx > 159 ? 159 : (int)idx;
+}
+
+// CPU read conflict: returns true and sets *out when `address` is on
+// the bus the DMA engine currently owns.
+static bool gbOamDmaConflictRead(uint16_t address, uint8_t* out)
+{
+    int idx = gbOamDmaInflightIndex();
+    if (idx < 0 || gbDmaBusClass(address) != gbOamDmaSrcBusClass)
+        return false;
+    uint16_t src = (uint16_t)(gbOamDmaCopySource + idx);
+    if (src >= 0xe000 && src < 0xfe00)
+        src &= ~0x2000;  // echo RAM mirrors WRAM
+    *out = gbMemoryMap[src >> 12][src & 0x0fff];
+    return true;
+}
+
+// CPU write conflict: returns true (write swallowed) when `address` is
+// on the DMA bus; the written value replaces the in-flight byte.
+static bool gbOamDmaConflictWrite(uint16_t address, uint8_t value)
+{
+    int idx = gbOamDmaInflightIndex();
+    if (idx < 0 || gbDmaBusClass(address) != gbOamDmaSrcBusClass)
+        return false;
+    gbOamDmaOverride[idx] = value;
+    gbOamDmaOverridden[idx] = 1;
+    return true;
+}
+// Master-mode serial transfer with no link partner: the transfer
+// completes at the 8th edge of the free-running 8192 Hz serial clock,
+// which is derived from the same divider as DIV — edges align to the
+// reset time, not the SC write (mooneye serial/boot_sclk_align).
+static int gbSerialMasterWait = 0;
+// A CGB speed switch (STOP with KEY1 armed) stalls the CPU for 0x20000
+// T-cycles; the peripherals keep running at the OLD speed and the
+// actual clock switch happens when the stall ends (gambatte
+// speedchange/speedchange*_tima*).
+static int gbSpeedSwitchPending = 0;
+static int gbSpeedSwitchDivCarry = 0;
+// Edge-stepped master transfer (gambatte serial/*): one bit shifts per
+// serial-clock falling edge — SB itself is only committed on reads (see
+// the $FF01 read handler) and at completion, so pipelined sends that
+// rewrite SB mid-transfer are not corrupted. The arriving byte is
+// gbSerialShiftIn (MSB first); the completion IRQ fires on the 8th
+// edge. gbSerialPeriodCycles is 128 (8192 Hz) or 4 (CGB fast clock).
+static uint8_t gbSerialShiftIn = 0xff;
+static int gbSerialEdgesLeft = 0;
+static int gbSerialPeriodCycles = 128;
+// First line after LCD enable: the PPU skips the OAM scan and STAT
+// reads mode 0 until mode 3 begins (mooneye ppu/stat_lyc_onoff,
+// lcdon_timing-GS).
+static int gbLcdOnGlitchMode0 = 0;
+
+static inline bool gbLcdOnGlitchActive(void)
+{
+    return gbLcdOnGlitchMode0 != 0;
+}
+
+static GB_ALWAYS_INLINE bool gbOamDmaBlocked(void)
+{
+    uint64_t eff = gbCycleCounter - (uint64_t)gbMemAccessCycleAdj;
+    return eff >= gbOamDmaBlockFrom && eff < gbOamDmaBlockUntil;
+}
+
+// Complete a pending transfer irrespective of the CPU-visibility window.
+// That window models the bus the CPU reads OAM through; the PPU does not
+// fetch its sprites through it, so leaving the copy pending here makes the
+// per-scanline latch take the previous contents and the frame's sprites go
+// missing.
+static void gbOamDmaFlushForPpu(void)
+{
+    if (gbOamDmaCopyPending) {
+        gbOamDmaCopyPending = 0;
+        memcpy(&gbMemory[0xfe00], gbOamDmaStaging, 0xa0);
+    }
+}
+
+// The 160-byte copy is performed once the blocked window has passed
+// (during the setup delay and the transfer, reads of OAM must still
+// see the old content / $FF respectively — mooneye oam_dma_start).
+static void gbOamDmaFlushIfDue(void)
+{
+    extern void gbCopyMemory(uint16_t d, uint16_t s, int count);
+    uint64_t eff = gbCycleCounter - (uint64_t)gbMemAccessCycleAdj;
+    if (gbOamDmaCopyPending && eff >= gbOamDmaBlockUntil) {
+        gbOamDmaCopyPending = 0;
+    gbLcdOnGlitchMode0 = 0;
+        gbCopyMemory(0xfe00, gbOamDmaCopySource, 0xa0);
+        for (int i = 0; i < 0xa0; i++)
+            if (gbOamDmaOverridden[i])
+                gbMemory[0xfe00 + i] = gbOamDmaOverride[i];
+    }
+}
+
+// Set VBAM_GB_TRACE at build time to compile in the STAT/IRQ tracing.
+#ifdef VBAM_GB_TRACE
+#define GB_TRACE_STAT_READ(v)      gbTraceStatRead(v)
+#define GB_TRACE_STAT_RAISE(s, f)  gbTraceStatRaise((s), (f))
+#else
+#define GB_TRACE_STAT_READ(v)      ((void)0)
+#define GB_TRACE_STAT_RAISE(s, f)  ((void)0)
+#endif
+
+// Debug bookkeeping for VBAM_TRACE_GBIRQ (no effect on emulation).
+static uint64_t gbLastOamRaiseCycle = 0;
+static uint64_t gbLastTimerRaiseCycle = 0;
+static uint64_t gbLastRetiCycle = 0;
+static uint64_t gbIrqDecisionCycle = 0;
+#ifdef VBAM_GB_TRACE
+static long long gbTraceStatThresh(void)
+{
+    static long long thresh = -2;
+    if (thresh == -2) {
+        const char* e = getenv("VBAM_TRACE_STAT");
+        thresh = e ? atoll(e) : -1;
+    }
+    return thresh;
+}
+
+#ifdef VBAM_GB_TRACE
+// Forward declarations for trace state defined above gbReadMemory.
+static void gbTraceStatRead(uint8_t statv);
+#endif
+
+// VBAM_TRACE_STAT=<cycle>: log every STAT-IRQ raise decision once
+// gbCycleCounter passes <cycle>.
+static void gbTraceStatRaise(const char* src, int fired)
+{
+    long long thresh = gbTraceStatThresh();
+    if (thresh < 0 || gbCycleCounter < (uint64_t)thresh)
+        return;
+    fprintf(stderr,
+            "[stat] cyc=%llu %s %s LY=%d LYC=%d STAT=$%02X sig=$%02X IF=$%02X SCX=%d WY=%d LCDC=$%02X\n",
+            (unsigned long long)gbCycleCounter, src,
+            fired ? "FIRE" : "block", register_LY, register_LYC,
+            register_STAT, gbInt48Signal, register_IF,
+            register_SCX, register_WY, register_LCDC);
+}
+#endif  // VBAM_GB_TRACE
+// On DMG/SGB the OAM (mode 2) STAT interrupt for line 0 — the one at the
+// mode 1 -> mode 2 transition when V-Blank ends — is raised one M-cycle
+// after the mode transition itself (mooneye ppu/intr_1_2_timing-GS). The
+// immediate LCD pass decides whether the IRQ fires (STAT blocking is
+// evaluated there) and the delayed LCD pass, which runs exactly one tick
+// behind, sets the IF bit. Not serialized: the window is a single
+// M-cycle, so only a save state captured inside it could lose one IRQ.
+static int gbVblankEndOamIrqPending = 0;
+// DMG-compatibility mode on CGB/AGB hardware: CGB CPU revision, but the
+// CGB-only control registers are locked (set in gbGetHardwareType).
+int gbCgbDmgCompat = 0;
+extern bool inBios;
+// True when the CGB-only control registers are reachable.
+static GB_ALWAYS_INLINE bool gbCgbRegsUnlocked(void)
+{
+    // The boot ROM is what applies the lock, so it must be able to reach
+    // these registers itself: its logo animation is drawn by writing the
+    // CGB palettes. Locking them from reset leaves a DMG cart booting on
+    // CGB hardware with an audible chime and a blank screen.
+    return gbCgbMode && (!gbCgbDmgCompat || inBios);
+}
 // serial
 int gbSerialOn = 0;
 int gbSerialTicks = 0;
@@ -614,15 +903,31 @@ int gbLcdMode = 2;
 int gbLcdModeDelayed = 2;
 int gbLcdTicks = GBLCD_MODE_2_CLOCK_TICKS - 1;
 int gbLcdTicksDelayed = GBLCD_MODE_2_CLOCK_TICKS;
+
+#ifdef VBAM_GB_TRACE
+static void gbTraceStatRead(uint8_t statv)
+{
+    long long thresh = gbTraceStatThresh();
+    if (thresh < 0 || gbCycleCounter < (uint64_t)thresh)
+        return;
+    fprintf(stderr, "[statrd] cyc=%llu val=$%02X mode=%d modeDel=%d LY=%d lcdT=%d lcdTDel=%d PC=$%04X\n",
+            (unsigned long long)gbCycleCounter, statv, gbLcdMode, gbLcdModeDelayed,
+            register_LY, gbLcdTicks, gbLcdTicksDelayed, PC.W);
+}
+#endif  // VBAM_GB_TRACE
 int gbLcdLYIncrementTicks = 114;
 int gbLcdLYIncrementTicksDelayed = 115;
 int gbScreenTicks = 0;
 uint8_t gbSCYLine[300];
+// Per-pixel LCDC snapshot within the current line, for mid-scanline
+// tile map / tile data select changes (gambatte bgtilemap/bgtiledata).
+uint8_t gbLcdcLine[300];
 uint8_t gbSCXLine[300];
 uint8_t gbBgpLine[300];
 uint8_t gbObp0Line[300];
 uint8_t gbObp1Line[300];
 uint8_t gbSpritesTicks[300];
+uint8_t gbOAMLatch[0xa0];
 uint8_t oldRegister_WY;
 bool gbLYChangeHappened = false;
 bool gbLCDChangeHappened = false;
@@ -1198,7 +1503,8 @@ static const uint16_t gbColorizationPaletteData[32][3][4] = {
 #define GBSAVE_GAME_VERSION_10 10
 #define GBSAVE_GAME_VERSION_11 11
 #define GBSAVE_GAME_VERSION_12 12
-#define GBSAVE_GAME_VERSION GBSAVE_GAME_VERSION_12
+#define GBSAVE_GAME_VERSION_13 13
+#define GBSAVE_GAME_VERSION GBSAVE_GAME_VERSION_13
 
 void setColorizerHack(bool value)
 {
@@ -1212,8 +1518,12 @@ bool allowColorizerHack(void)
     return false;
 }
 
-static inline bool gbVramReadAccessValid(void)
+static inline bool gbLcdOnGlitchActive(void);
+
+static GB_ALWAYS_INLINE bool gbVramReadAccessValid(void)
 {
+    if (gbLcdOnGlitchActive())
+        return true;
     // A lot of 'ugly' checks... But only way to emulate this particular behaviour...
     if (allowColorizerHack()||
         ((gbHardware & 0xa) && ((gbLcdModeDelayed != 3) || (((register_LY == 0) && (gbScreenOn == false) && (register_LCDC & 0x80)) && (gbLcdLYIncrementTicksDelayed == (GBLY_INCREMENT_CLOCK_TICKS - GBLCD_MODE_2_CLOCK_TICKS))))) ||
@@ -1222,8 +1532,10 @@ static inline bool gbVramReadAccessValid(void)
     return false;
 }
 
-static inline bool gbVramWriteAccessValid(void)
+static GB_ALWAYS_INLINE bool gbVramWriteAccessValid(void)
 {
+    if (gbLcdOnGlitchActive())
+        return true;
     if (allowColorizerHack() ||
         // No access to Vram during mode 3
         // (used to emulate the gfx differences between GB & GBC-GBA/SP in Stunt Racer)
@@ -1235,7 +1547,7 @@ static inline bool gbVramWriteAccessValid(void)
     return false;
 }
 
-static inline bool gbCgbPaletteAccessValid(void)
+static GB_ALWAYS_INLINE bool gbCgbPaletteAccessValid(void)
 {
     // No access to gbPalette during mode 3 (Color Panel Demo)
     if (allowColorizerHack() ||
@@ -1267,10 +1579,68 @@ bool gbIsGameboyRom(char* file)
     return false;
 }
 
+// `inline` is only a hint, and gbEmulate is large enough that a compiler can
+// reasonably decline to inline into it. The wrappers below sit on every opcode
+// fetch and operand access, so declining turns each one into a call plus two
+// global stores -- cheap per access, but multiplied by every instruction the
+// CPU executes, which is what busy-looping code like a boot ROM animation or a
+// per-scanline fade does most of.
+
+// Forward declaration — gbReadMemory is defined further down.
+uint8_t gbReadMemory(uint16_t address);
+
+// Perform a memory access whose true position is `endOff` machine
+// cycles before the end of the current instruction. Only the OAM-DMA
+// visibility window looks at this — all other timing is unchanged.
+static GB_ALWAYS_INLINE uint8_t gbReadMemoryAt(uint16_t address, int endOff)
+{
+    // Nothing reads gbMemAccessCycleAdj unless the access lands in OAM or the
+    // I/O page, or a transfer is on the bus. Everywhere else the two stores
+    // are dead -- and "everywhere else" is the overwhelming majority of the
+    // tens of millions of accesses a second the CPU makes.
+    if (address < 0xfe00 && !gbOamDmaBusActive())
+        return gbReadMemory(address);
+
+    gbMemAccessCycleAdj = endOff;
+    uint8_t v = gbReadMemory(address);
+    gbMemAccessCycleAdj = 0;
+    return v;
+}
+
+void gbWriteMemory(uint16_t address, uint8_t value);
+
+static GB_ALWAYS_INLINE void gbWriteMemoryAt(uint16_t address, uint8_t value, int endOff)
+{
+    if (address < 0xfe00 && !gbOamDmaBusActive()) {
+        gbWriteMemory(address, value);
+        return;
+    }
+
+    gbMemAccessCycleAdj = endOff;
+    gbWriteMemory(address, value);
+    gbMemAccessCycleAdj = 0;
+}
+
 void gbCopyMemory(uint16_t d, uint16_t s, int count)
 {
     while (count) {
-        gbMemoryMap[d >> 12][d & 0x0fff] = gbMemoryMap[s >> 12][s & 0x0fff];
+        uint8_t v;
+        // Source reads from cart RAM ($A000-$BFFF) must go through
+        // the MBC, since several mappers (MBC1/MBC2 with RAM disabled,
+        // MBC2 with mirroring, etc.) return values that differ from
+        // the raw gbMemoryMap-backed buffer.
+        if (s >= 0xa000 && s < 0xc000) {
+            v = gbReadMemory(s);
+        } else if (s >= 0xe000 && s < 0xfe00) {
+            // Echo RAM mirror: $E000-$FDFF mirrors WRAM at $C000-$DDFF.
+            // gbMemoryMap[0xe]/[0xf] aren't pointed at WRAM, so mask
+            // off bit 13 to address the real WRAM bytes.
+            uint16_t real = (uint16_t)(s & ~0x2000);
+            v = gbMemoryMap[real >> 12][real & 0x0fff];
+        } else {
+            v = gbMemoryMap[s >> 12][s & 0x0fff];
+        }
+        gbMemoryMap[d >> 12][d & 0x0fff] = v;
         s++;
         d++;
         count--;
@@ -1324,9 +1694,16 @@ void gbCompareLYToLYC()
 
             // check if we need an interrupt
             if (register_STAT & 0x40) {
+                GB_TRACE_STAT_RAISE("lyc", !gbInt48Signal);
                 // send LCD interrupt only if no interrupt 48h signal...
                 if (!gbInt48Signal) {
                     register_IF |= 2;
+                    // CGB: LYC wakes the CPU from halt one M-cycle late,
+                    // like every other interrupt. DMG: LYC is NOT delayed
+                    // in halt mode (the halt-break-early quirk below in
+                    // gbEmulate handles the DMG side).
+                    if ((gbHardware & 0xa) && (IFF & 0x80))
+                        gbInterruptWait = 1;
                 }
                 gbInt48Signal |= 8;
             }
@@ -1338,8 +1715,128 @@ void gbCompareLYToLYC()
     }
 }
 
+// DMG OAM corruption bug. Fires when a 16-bit register operation
+// places a value in $FE00-$FEFF on the address bus during mode 2
+// (OAM scan). The PPU scans one 8-byte OAM row per M-cycle (20 rows
+// in 20 M-cycles); the row that gets corrupted is the one being
+// scanned during the access M-cycle — the actual address (beyond
+// selecting $FExx) has no effect. Row 0 is never corrupted.
+//
+// Calibrated against Blargg's oam_bug tests 4-6: at instruction end,
+// gbLcdTicks == 20 corresponds to the PPU scanning row 0, so the
+// scanned row is (20 - gbLcdTicks). For accesses in earlier M-cycles
+// of an instruction (POP/PUSH), cyclesBeforeEnd shifts the row back.
+//
+// Corruption patterns per pandocs "OAM Corruption Bug": distinct
+// bitwise glitches for reads, writes, and a read combined with an
+// increment/decrement in the same M-cycle.
+#define GB_OAM_BUG_READ     0
+#define GB_OAM_BUG_WRITE    1
+#define GB_OAM_BUG_READ_INC 2
+
+static GB_ALWAYS_INLINE uint16_t gbOamBugReadWord(int offset)
+{
+    return (uint16_t)(gbMemory[0xFE00 + offset] | (gbMemory[0xFE01 + offset] << 8));
+}
+
+static GB_ALWAYS_INLINE void gbOamBugWriteWord(int offset, uint16_t value)
+{
+    gbMemory[0xFE00 + offset] = (uint8_t)(value & 0xFF);
+    gbMemory[0xFE01 + offset] = (uint8_t)(value >> 8);
+}
+
+static void gbOamBugCorrupt(int type, int row)
+{
+    uint8_t* oam = &gbMemory[0xFE00];
+
+    if ((row < 1) || (row > 19))
+        return;
+
+    if (type == GB_OAM_BUG_READ_INC) {
+        // Read during increment/decrement: unless the row is one of
+        // the first four or the last one, the first word of the
+        // preceding row is glitched, then the preceding row is copied
+        // both to the current row and to two rows back. A normal read
+        // corruption then follows (a no-op after those copies).
+        if ((row >= 4) && (row <= 18)) {
+            uint16_t a = gbOamBugReadWord((row - 2) * 8);
+            uint16_t b = gbOamBugReadWord((row - 1) * 8);
+            uint16_t c = gbOamBugReadWord(row * 8);
+            uint16_t d = gbOamBugReadWord((row - 1) * 8 + 4);
+            gbOamBugWriteWord((row - 1) * 8, (uint16_t)((b & (a | c | d)) | (a & c & d)));
+            memcpy(&oam[(row - 2) * 8], &oam[(row - 1) * 8], 8);
+            memcpy(&oam[row * 8], &oam[(row - 1) * 8], 8);
+        }
+        type = GB_OAM_BUG_READ;
+    }
+
+    // a = first word of the current row, b = first word of the
+    // preceding row, c = third word of the preceding row. The first
+    // word of the current row is glitched; its last three words are
+    // copied from the preceding row.
+    uint16_t a = gbOamBugReadWord(row * 8);
+    uint16_t b = gbOamBugReadWord((row - 1) * 8);
+    uint16_t c = gbOamBugReadWord((row - 1) * 8 + 4);
+    uint16_t corrupted;
+    if (type == GB_OAM_BUG_WRITE)
+        corrupted = (uint16_t)(((a ^ c) & (b ^ c)) ^ c);
+    else
+        corrupted = (uint16_t)(b | (a & c));
+    gbOamBugWriteWord(row * 8, corrupted);
+    memcpy(&oam[row * 8 + 2], &oam[(row - 1) * 8 + 2], 6);
+}
+
+static GB_ALWAYS_INLINE void gbOamBugAccess(uint16_t addr, int type, int cyclesBeforeEnd)
+{
+    if (!(gbHardware & 1))               return;
+    if (!(register_LCDC & 0x80))         return;
+    if (gbLcdMode != 2)                  return;
+    if ((addr & 0xFF00) != 0xFE00)       return;
+
+    gbOamBugCorrupt(type, 20 - (gbLcdTicks + cyclesBeforeEnd));
+}
+
+// APU event time with sub-instruction resolution: soundTicks reflects
+// the state at instruction start; the access itself lands
+// (clockTicks + gbMemAccessCycleAdj) machine cycles later (gambatte
+// sound/ch1_late_div_write_nr52_1a vs 1b differ by exactly one cycle).
+static GB_ALWAYS_INLINE int gbSoundAccessTime(void)
+{
+    int in_instr = clockTicks + gbMemAccessCycleAdj;
+    if (in_instr < 0)
+        in_instr = 0;
+    return soundTicks + (in_instr << (gbSpeed ? 0 : 1));
+}
+
+// One serial-clock falling edge of an internally-clocked transfer (with
+// or without a link partner; the printer still completes at once): shift
+// a bit into SB; the 8th edge completes the transfer (SC bit 7 clears,
+// serial IF raised).
+static void gbSerialMasterEdge(void)
+{
+    if (--gbSerialEdgesLeft <= 0) {
+        gbSerialMasterWait = 0;
+        gbMemory[0xff01] = gbSerialShiftIn;
+        gbMemory[0xff02] &= 0x7f;
+        gbSerialOn = 0;
+        gbMemory[0xff0f] = register_IF |= 8;
+        gbSerialTicks = 0;
+    }
+}
+
 void gbWriteMemory(uint16_t address, uint8_t value)
 {
+    // Lua memory.registerwrite hooks. Pre-write the value Lua sees is
+    // the new one; the write itself proceeds as normal afterward.
+    if (g_vbam_script_has_write_hooks && g_vbam_script_mem_write)
+        g_vbam_script_mem_write(address, 1, value);
+
+    // OAM DMA bus conflict: a write on the bus the DMA engine owns
+    // replaces the in-flight transfer byte and never reaches memory
+    // (nor the MBC).
+    if (gbOamDmaBusActive() && address < 0xfe00 &&
+        gbOamDmaConflictWrite(address, value))
+        return;
 
     if (address < 0x8000) {
 #ifndef FINAL_VERSION
@@ -1388,9 +1885,13 @@ void gbWriteMemory(uint16_t address, uint8_t value)
         return;
     }
 
-    // OAM not accessible during mode 2 & 3.
+    // OAM not accessible during mode 2 & 3, or while OAM DMA runs.
     if (address < 0xfea0) {
-        if (((gbHardware & 0xa) && ((gbLcdMode | gbLcdModeDelayed) & 2)) || ((gbHardware & 5) && (((gbLcdModeDelayed == 2) && (gbLcdTicksDelayed <= GBLCD_MODE_2_CLOCK_TICKS)) || (gbLcdModeDelayed == 3))))
+        if (gbOamDmaBlocked())
+            return;
+        gbOamDmaFlushIfDue();
+        if (!gbLcdOnGlitchActive()
+            && ((((gbHardware & 0xa) && ((gbLcdMode | gbLcdModeDelayed) & 2)) || ((gbHardware & 5) && (((gbLcdModeDelayed == 2) && (gbLcdTicksDelayed <= GBLCD_MODE_2_CLOCK_TICKS) && (gbLcdTicksDelayed > 1)) || (gbLcdModeDelayed == 3))))))
             return;
         else {
             gbMemory[address] = value;
@@ -1421,6 +1922,11 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     // serial control
     case 0x02: {
         gbSerialOn = (value & 0x80);
+        // Any SC write cancels a pending internally-clocked transfer;
+        // a value with bit 7 and bit 0 set re-arms it below (gambatte
+        // serial/start_wait_stop, start_wait_sc80, start_wait_restart).
+        gbSerialMasterWait = 0;
+        gbSerialEdgesLeft = 0;
 #ifndef NO_LINK
         //trying to detect whether the game has exited multiplay mode, pokemon blue start w/ 0x7e while pocket racing start w/ 0x7c
         if (EmuReseted || (gbMemory[0xff02] & 0x7c) || (value & 0x7c) || (!(value & 0x81))) {
@@ -1438,14 +1944,62 @@ void gbWriteMemory(uint16_t address, uint8_t value)
             //Do data exchange, master initiate the transfer
             //may cause visual artifact if not processed immediately, is it due to IRQ stuff or invalid data being exchanged?
             if ((value & 1)) { //internal clock
-                if (gbSerialFunction) {
-                    gbSIO_SC = value;
-                    gbMemory[0xff01] = gbSerialFunction(gbMemory[0xff01]); //gbSerialFunction/gbStartLink/gbPrinter
-                } else
-                    gbMemory[0xff01] = 0xff;
-                gbMemory[0xff02] &= 0x7f;
-                gbSerialOn = 0;
-                gbMemory[0xff0f] = register_IF |= 8;
+                if (!coreOptions.gbPrinterEnabled) {
+                    // Complete at the 8th 8192 Hz edge, with or without a
+                    // link partner: this console drives the clock, so the
+                    // transfer takes as long whatever is on the cable.
+                    // Edges land every 128 cycles where DIV increments
+                    // to an even value. The data exchange itself (the
+                    // embedder's serial hook, gbStartLink with a link up)
+                    // happens now so rapid back-to-back sends all get
+                    // captured and the partner gets the byte at once;
+                    // only the completion (SC bit 7 clear + IF) is timed.
+                    // Completing the linked transfer on the spot instead
+                    // made a link change single-console timing (mooneye
+                    // serial/boot_sclk_align with a GB link up).
+                    // The exchanged byte is fetched up front (so the
+                    // embedder's serial hook sees every send), but SB
+                    // shifts it in bit by bit at each serial-clock
+                    // falling edge.
+                    if (gbSerialFunction) {
+                        gbSIO_SC = value;
+                        gbSerialShiftIn = gbSerialFunction(gbMemory[0xff01]);
+                    } else
+                        gbSerialShiftIn = 0xff;
+                    gbSerialEdgesLeft = 8;
+                    gbSerialPeriodCycles =
+                        (gbCgbRegsUnlocked() && (value & 2)) ? 4 : 128;
+                    uint64_t edge;
+                    if (gbSerialPeriodCycles == 128) {
+                        // 8192 Hz: falling edge where DIV increments to
+                        // an even value (mooneye serial/boot_sclk_align).
+                        uint64_t nextIncr = gbCycleCounter + (uint64_t)gbDivTicks;
+                        edge = (((register_DIV + 1) & 1) == 0) ? nextIncr : nextIncr + 64;
+                        while (edge <= gbCycleCounter)
+                            edge += 128;
+                    } else {
+                        // 262144 Hz fast clock: every 4 cycles, aligned
+                        // to the same divider.
+                        int p = (int)(64 - gbDivTicks) & 3;
+                        int delta = (4 - p) & 3;
+                        if (delta == 0)
+                            delta = 4;
+                        edge = gbCycleCounter + (uint64_t)delta;
+                    }
+                    gbSerialTicks = (int)(edge - gbCycleCounter) - 1;
+                    if (gbSerialTicks <= 0)
+                        gbSerialTicks = 1;
+                    gbSerialMasterWait = 1;
+                } else {
+                    if (gbSerialFunction) {
+                        gbSIO_SC = value;
+                        gbMemory[0xff01] = gbSerialFunction(gbMemory[0xff01]); //gbSerialFunction/gbStartLink/gbPrinter
+                    } else
+                        gbMemory[0xff01] = 0xff;
+                    gbMemory[0xff02] &= 0x7f;
+                    gbSerialOn = 0;
+                    gbMemory[0xff0f] = register_IF |= 8;
+                }
             }
 #ifdef OLD_GB_LINK
             if (linkConnected) {
@@ -1458,8 +2012,32 @@ void gbWriteMemory(uint16_t address, uint8_t value)
         }
 #else
         gbMemory[0xff02] = value;
-        if (gbSerialOn)
+        if (gbSerialOn) {
             gbSerialTicks = GBSERIAL_CLOCK_TICKS;
+            if (value & 1) {
+                gbSerialShiftIn = 0xff;
+                gbSerialEdgesLeft = 8;
+                gbSerialPeriodCycles =
+                    (gbCgbRegsUnlocked() && (value & 2)) ? 4 : 128;
+                uint64_t edge;
+                if (gbSerialPeriodCycles == 128) {
+                    uint64_t nextIncr = gbCycleCounter + (uint64_t)gbDivTicks;
+                    edge = (((register_DIV + 1) & 1) == 0) ? nextIncr : nextIncr + 64;
+                    while (edge <= gbCycleCounter)
+                        edge += 128;
+                } else {
+                    int p = (int)(64 - gbDivTicks) & 3;
+                    int delta = (4 - p) & 3;
+                    if (delta == 0)
+                        delta = 4;
+                    edge = gbCycleCounter + (uint64_t)delta;
+                }
+                gbSerialTicks = (int)(edge - gbCycleCounter) - 1;
+                if (gbSerialTicks <= 0)
+                    gbSerialTicks = 1;
+                gbSerialMasterWait = 1;
+            }
+        }
 #endif
         gbSerialBits = 0;
         return;
@@ -1468,6 +2046,49 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     case 0x04: {
         // DIV register resets on any write
         // (not totally perfect, but better than nothing)
+        //
+        // The serial clock is derived from the same divider: if its
+        // output is high when DIV is written, the reset produces a
+        // falling edge and an internally-clocked transfer shifts one
+        // bit immediately; afterwards its edges realign to the reset
+        // (gambatte serial/start_late_div_write_wait_read_if*).
+        if (gbSerialMasterWait) {
+            bool bit_high;
+            if (gbSerialPeriodCycles == 128) {
+                bit_high = (register_DIV & 1) != 0;
+            } else {
+                bit_high = (((64 - gbDivTicks) & 3) >= 2);
+            }
+            if (bit_high)
+                gbSerialMasterEdge();
+            if (gbSerialMasterWait)
+                gbSerialTicks = gbSerialPeriodCycles - 1;
+        }
+        // The APU frame sequencer is clocked by DIV bit 4 (falling
+        // edge, 512 Hz) — resetting the divider while that bit is high
+        // clocks the sequencer early (gambatte sound/ch*_div_write_*,
+        // same-suite apu/div_write_trigger*).
+        {
+            // Reconstruct DIV as of the write's access cycle (same
+            // convention as the $FF04 read handler).
+            uint8_t div_now = register_DIV;
+            if (gbMemAccessCycleAdj > 0) {
+                int sinceIncr = GBDIV_CLOCK_TICKS - gbDivTicks;
+                if (sinceIncr < gbMemAccessCycleAdj)
+                    div_now--;
+            } else if (gbMemAccessCycleAdj < 0) {
+                if (gbDivTicks <= -gbMemAccessCycleAdj)
+                    div_now++;
+            }
+            // Tap = DIV bit 4 (512 Hz half-period) sampled at the end
+            // of the write's access cycle (one cycle past the counter
+            // state we track — gambatte ch1_late_div_write_nr52_1a/1b
+            // bracket this exact boundary).
+            int phase = ((div_now & 0x1f) << 6) |
+                        ((GBDIV_CLOCK_TICKS - gbDivTicks) & 0x3f);
+            bool tap_high = (((phase + 1) & 0x7ff) >= 0x400);
+            gbSoundDivReset(gbSoundAccessTime(), tap_high);
+        }
         gbMemory[0xff04] = register_DIV = 0;
         gbDivTicks = GBDIV_CLOCK_TICKS;
         // Another weird timer 'bug' :
@@ -1490,11 +2111,22 @@ void gbWriteMemory(uint16_t address, uint8_t value)
         return;
     }
     case 0x05:
+        // A write on the reload cycle itself is ignored (TMA wins); a
+        // write during the one-cycle $00 window cancels the reload
+        // (mooneye timer/tima_write_reloading).
+        if (gbTimaReloadAppliedCycle == gbCycleCounter)
+            return;
+        if (gbTimaReloadPending && gbCycleCounter < gbTimaReloadCycle)
+            gbTimaReloadPending = 0;
         gbMemory[0xff05] = register_TIMA = value;
         return;
 
     case 0x06:
         gbMemory[0xff06] = register_TMA = value;
+        // A TMA write on the reload cycle propagates into TIMA
+        // (mooneye timer/tma_write_reloading).
+        if (gbTimaReloadAppliedCycle == gbCycleCounter)
+            register_TIMA = value;
         return;
 
     // TIMER control
@@ -1627,12 +2259,23 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     case 0x3e:
     case 0x3f:
         // Sound registers handled by blargg
-        gbSoundEvent(soundTicks, address, value);
+        gbSoundEvent(gbSoundAccessTime(), address, value);
         //gbMemory[address] = value;
         return;
 
     case 0x40: {
         int lcdChange = (register_LCDC & 0x80) ^ (value & 0x80);
+
+        {
+            int temp = -1;
+            if (gbLcdModeDelayed == 3)
+                temp = ((GBLY_INCREMENT_CLOCK_TICKS - GBLCD_MODE_2_CLOCK_TICKS) - gbLcdLYIncrementTicksDelayed);
+            if (temp >= 0) {
+                for (int i = temp << (gbSpeed ? 1 : 2); i < 300; i++)
+                    gbLcdcLine[i] = value;
+            } else
+                memset(gbLcdcLine, value, sizeof(gbLcdcLine));
+        }
 
         // don't draw the window if it was not enabled and not being drawn before
         if (!(register_LCDC & 0x20) && (value & 0x20) && gbWindowLine == -1 && register_LY > register_WY)
@@ -1646,7 +2289,11 @@ void gbWriteMemory(uint16_t address, uint8_t value)
         gbMemory[0xff40] = register_LCDC = value;
 
         if (lcdChange) {
-            if ((value & 0x80) && (!register_LCDCBusy)) {
+            // Re-enabling works immediately, even right after a
+            // disable (gambatte enable_display/frame0_*; the old
+            // register_LCDCBusy lockout left the LCD off entirely
+            // when a game toggled it off/on back-to-back).
+            if (value & 0x80) {
 
                 //  if (!gbWhiteScreen && !gbSgbMask)
 
@@ -1660,9 +2307,10 @@ void gbWriteMemory(uint16_t address, uint8_t value)
                 gbLcdLYIncrementTicksDelayed = GBLY_INCREMENT_CLOCK_TICKS - (gbSpeed ? 1 : 0);
                 gbLcdMode = 2;
                 gbLcdModeDelayed = 2;
-                gbMemory[0xff41] = register_STAT = (register_STAT & 0xfc) | 2;
+                gbLcdOnGlitchMode0 = 1;
+                gbMemory[0xff41] = register_STAT = (uint8_t)(register_STAT & 0xfc);
                 gbMemory[0xff44] = register_LY = 0x00;
-                gbInt48Signal = 0;
+                gbInt48Signal &= 8;
                 gbLYChangeHappened = false;
                 gbLCDChangeHappened = false;
                 gbWindowLine = 146;
@@ -1696,7 +2344,14 @@ void gbWriteMemory(uint16_t address, uint8_t value)
                 gbLcdMode = 0;
                 gbLcdModeDelayed = 0;
                 gbMemory[0xff41] = register_STAT &= 0xfc;
-                gbInt48Signal = 0;
+                // The coincidence flag is retained while the LCD is
+                // off; if the LYC source is enabled the STAT IRQ line
+                // stays high through the off period, so re-enabling
+                // with the comparison still true must not fire another
+                // interrupt (mooneye ppu/stat_lyc_onoff).
+                gbInt48Signal = ((register_STAT & 0x44) == 0x44) ? 8 : 0;
+                gbVblankEndOamIrqPending = 0;
+                gbLcdOnGlitchMode0 = 0;
             }
         }
         return;
@@ -1744,12 +2399,10 @@ void gbWriteMemory(uint16_t address, uint8_t value)
                 }
                 gbInt48Signal |= 2;
             }
-            if ((register_STAT & 0x20) && (gbLcdMode == 2)) {
-                if (!gbInt48Signal) {
-                    gbMemory[0xff0f] = register_IF |= 2;
-                }
-                //gbInt48Signal |= 4;
-            }
+            // The mode-2 STAT condition is a pulse at mode-2 entry,
+            // not a level: enabling the source mid-mode-2 does NOT
+            // raise the interrupt (gambatte miscmstatirq/
+            // m2statwirq_trigger_*).
             gbCompareLYToLYC();
 
             gbMemory[0xff0f] = register_IF;
@@ -1819,9 +2472,51 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     case 0x46: {
         int source = value * 0x0100;
 
-        gbCopyMemory(0xfe00,
-            (uint16_t)source,
-            0xa0);
+        // A source in $FE00-$FFFF reads the external bus (echo RAM)
+        // on DMG (mooneye oam_dma/sources-GS).
+        if (!gbCgbMode && value >= 0xfe)
+            source = (value - 0x20) * 0x0100;
+
+        // Complete a previous transfer's copy before arming the next.
+        if (gbOamDmaCopyPending) {
+            gbOamDmaCopyPending = 0;
+    gbLcdOnGlitchMode0 = 0;
+            gbCopyMemory(0xfe00, gbOamDmaCopySource, 0xa0);
+            for (int i = 0; i < 0xa0; i++)
+                if (gbOamDmaOverridden[i])
+                    gbMemory[0xfe00 + i] = gbOamDmaOverride[i];
+        }
+        // Sample the source now; reveal it when the window closes.
+        for (int i = 0; i < 0xa0; i++) {
+            uint16_t sa = (uint16_t)(source + i);
+            if (sa >= 0xa000 && sa < 0xc000) {
+                gbOamDmaStaging[i] = gbReadMemory(sa);
+            } else if (sa >= 0xe000 && sa < 0xfe00) {
+                uint16_t real = (uint16_t)(sa & ~0x2000);
+                gbOamDmaStaging[i] = gbMemoryMap[real >> 12][real & 0x0fff];
+            } else {
+                gbOamDmaStaging[i] = gbMemoryMap[sa >> 12][sa & 0x0fff];
+            }
+        }
+        gbOamDmaCopyPending = 1;
+        gbOamDmaCopySource = (uint16_t)source;
+        gbOamDmaTransferStart = gbCycleCounter + 2;
+        gbOamDmaSrcBusClass = gbDmaBusClass((uint16_t)source);
+        memset(gbOamDmaOverridden, 0, sizeof(gbOamDmaOverridden));
+
+        // OAM is blocked for access-completion cycles [W+2, W+162).
+        // A restart during an active window keeps the earlier start
+        // (the old transfer still blocks) and extends the end.
+        {
+            uint64_t from = gbCycleCounter + 2;
+            uint64_t until = gbCycleCounter + 162;
+            if (gbOamDmaBlockUntil > gbCycleCounter && gbOamDmaBlockFrom <= from) {
+                // window already armed/active: keep its start
+            } else {
+                gbOamDmaBlockFrom = from;
+            }
+            gbOamDmaBlockUntil = until;
+        }
         gbMemory[0xff46] = register_DMA = value;
         return;
     }
@@ -1902,6 +2597,13 @@ void gbWriteMemory(uint16_t address, uint8_t value)
         if ((register_LY <= register_WY) && ((gbWindowLine < 0) || (gbWindowLine >= (int)kGBHeight))) {
             gbWindowLine = -1;
             oldRegister_WY = register_WY;
+        } else if ((register_LY > register_WY) && (gbWindowLine < 0)) {
+            // WY written behind the current scanline mid-frame: the window
+            // trigger (LY == WY at mode 2 entry) has already been missed.
+            // Mark as skipped so HBlank does not propagate the new WY into
+            // oldRegister_WY, which would incorrectly activate the window
+            // for the remainder of the frame.
+            gbWindowLine = 146;
         }
         return;
 
@@ -1912,7 +2614,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // KEY1
     case 0x4d: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             gbMemory[0xff4d] = (gbMemory[0xff4d] & 0x80) | (value & 1) | 0x7e;
             return;
         }
@@ -1920,7 +2622,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // VBK
     case 0x4f: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             value = value & 1;
             if (value == gbVramBank)
                 return;
@@ -1939,16 +2641,30 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     case 0x50: {
         if (inBios && (value & 1)) {
             gbMemoryMap[0x00] = &gbRom[0x0000];
-            if (gbHardware & 5) {
+            if ((gbHardware & 5) && gbMemory && gbRom) {
                 memcpy((uint8_t*)(gbRom + 0x100), (uint8_t*)(gbMemory + 0x100), 0xF00);
             }
             inBios = false;
+
+            // The CGB boot ROM hands off with A = 0x11, the CGB signature,
+            // because on real hardware a CGB-flagged cart is what it is
+            // running. A hybrid cart reads that and takes its CGB path, so it
+            // never ships the SGB packets the border is built from and the
+            // border never arrives. Present the SGB signature instead, which
+            // is what gbReset already does for the same carts when no boot ROM
+            // is in use. Only while the border is still outstanding: once it
+            // has been captured the cart should see the hardware it is
+            // actually running on.
+            if (gbSgbMode && gbCgbMode && !gbSgbBorderCaptured) {
+                AF.W = 0x01b0;
+                BC.W = 0x0013;
+            }
         }
     } break;
 
     // HDMA1
     case 0x51: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             if (value > 0x7f && value < 0xa0)
                 value = 0;
 
@@ -1961,7 +2677,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // HDMA2
     case 0x52: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             value = value & 0xf0;
 
             gbHdmaSource = (gbHdmaSource & 0xff00) | (value);
@@ -1973,7 +2689,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // HDMA3
     case 0x53: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             value = value & 0x1f;
             gbHdmaDestination = (value << 8) | (gbHdmaDestination & 0xf0);
             gbHdmaDestination |= 0x8000;
@@ -1984,7 +2700,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // HDMA4
     case 0x54: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             value = value & 0xf0;
             gbHdmaDestination = (gbHdmaDestination & 0x1f00) | value;
             gbHdmaDestination |= 0x8000;
@@ -1996,7 +2712,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     // HDMA5
     case 0x55: {
 
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             gbHdmaBytes = 16 + (value & 0x7f) * 16;
             if (gbHdmaOn) {
                 if (value & 0x80) {
@@ -2040,7 +2756,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // BCPS
     case 0x68: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             int paletteIndex = (value & 0x3f) >> 1;
             int paletteHiLo = (value & 0x01);
 
@@ -2053,7 +2769,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // BCPD
     case 0x69: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             int v = gbMemory[0xff68];
             int paletteIndex = (v & 0x3f) >> 1;
             int paletteHiLo = (v & 0x01);
@@ -2075,7 +2791,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // OCPS
     case 0x6a: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             int paletteIndex = (value & 0x3f) >> 1;
             int paletteHiLo = (value & 0x01);
 
@@ -2091,7 +2807,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
     // OCPD
     case 0x6b: {
 
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             int v = gbMemory[0xff6a];
             int paletteIndex = (v & 0x3f) >> 1;
             int paletteHiLo = (v & 0x01);
@@ -2121,7 +2837,7 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
     // SVBK
     case 0x70: {
-        if (gbCgbMode) {
+        if (gbCgbRegsUnlocked()) {
             value = value & 7;
 
             int bank = value;
@@ -2161,11 +2877,31 @@ void gbWriteMemory(uint16_t address, uint8_t value)
 
 uint8_t gbReadMemory(uint16_t address)
 {
+    // Lua memory.registerread hook. We dispatch with value=0 because
+    // gbReadMemory has many early-return paths and hoisting the hook
+    // to the end is invasive; scripts that want the actual byte can
+    // call memory.readbyte() inside the hook (won't re-fire because
+    // the engine flips a guard while a hook is running). FCEUX's spec
+    // already says "value (if available)".
+    if (g_vbam_script_has_read_hooks && g_vbam_script_mem_read)
+        g_vbam_script_mem_read(address, 1, 0);
+
     if (gbCheatMap[address])
         return gbCheatRead(address);
 
-    if (address < 0x8000)
-        return gbMemoryMap[address >> 12][address & 0x0fff];
+    // OAM DMA bus conflict: a read on the bus the DMA engine owns
+    // returns the in-flight transfer byte.
+    if (gbOamDmaBusActive() && address < 0xfe00) {
+        uint8_t v;
+        if (gbOamDmaConflictRead(address, &v))
+            return v;
+    }
+
+    if (address < 0x8000) {
+        // Update cart bus with value read from ROM
+        gbCartBus = gbMemoryMap[address >> 12][address & 0x0fff];
+        return gbCartBus;
+    }
 
     if (address < 0xa000) {
         if (gbVramReadAccessValid())
@@ -2186,13 +2922,19 @@ uint8_t gbReadMemory(uint16_t address)
         }
 #endif
 
+        // If a mapper provides a custom read hook, defer entirely to it
+        // (MBC2 needs this so it can mirror its 512-byte buffer across
+        // the full $A000-$BFFF range; the simple ram_mask cap below
+        // would short-circuit those reads to $FF). Other mappers'
+        // hooks already handle the mask themselves.
+        if (g_mapperReadRAM) {
+            return g_mapperReadRAM(address);
+        }
+
         // for the 2kb ram limit (fixes crash in shawu's story
         // but now its sram test fails, as the it expects 8kb and not 2kb...
         // So use the 'genericflashcard' option to fix it).
         if (address <= (0xa000 + g_gbCartData.ram_mask())) {
-            if (g_mapperReadRAM) {
-                return g_mapperReadRAM(address);
-            }
             return gbMemoryMap[address >> 12][address & 0x0fff];
         }
         return 0xff;
@@ -2207,11 +2949,11 @@ uint8_t gbReadMemory(uint16_t address)
             }
 
             int b = gbMemory[0xff00];
+            int joy = 0;
 
             if ((b & 0x30) == 0x20) {
                 b &= 0xf0;
 
-                int joy = 0;
                 if (gbSgbMode && gbSgbMultiplayer) {
                     switch (gbSgbNextController) {
                     case 0x0f:
@@ -2244,7 +2986,6 @@ uint8_t gbReadMemory(uint16_t address)
             } else if ((b & 0x30) == 0x10) {
                 b &= 0xf0;
 
-                int joy = 0;
                 if (gbSgbMode && gbSgbMultiplayer) {
                     switch (gbSgbNextController) {
                     case 0x0f:
@@ -2274,27 +3015,152 @@ uint8_t gbReadMemory(uint16_t address)
                     b |= 0x01;
 
                 gbMemory[0xff00] = (uint8_t)b;
+            } else if ((b & 0x30) == 0x00) {
+                // Both P14 and P15 selected (directly accent the buttons accent accent)
+                // Return AND of both button groups - if ANY button is pressed, show it
+                b &= 0xf0;
+
+                if (gbSgbMode && gbSgbMultiplayer) {
+                    switch (gbSgbNextController) {
+                    case 0x0f:
+                        joy = 0;
+                        break;
+                    case 0x0e:
+                        joy = 1;
+                        break;
+                    case 0x0d:
+                        joy = 2;
+                        break;
+                    case 0x0c:
+                        joy = 3;
+                        break;
+                    default:
+                        joy = 0;
+                    }
+                }
+                int joystate = gbJoymask[joy];
+
+                // P14 selected (d-pad): bits 0-3 = Right, Left, Up, Down (joystate bits 4-7)
+                // P15 selected (buttons): bits 0-3 = A, B, Select, Start (joystate bits 0-3)
+                // When both selected, AND the results (button pressed = 0, so AND shows any press)
+                //
+                // Build results same way as original code: start at 0, OR in bits for NOT pressed
+                int p14_result = 0;
+                int p15_result = 0;
+
+                // D-pad (P14) - OR in bit if button NOT pressed
+                if (!(joystate & 128)) // Down NOT pressed
+                    p14_result |= 0x08;
+                if (!(joystate & 64))  // Up NOT pressed
+                    p14_result |= 0x04;
+                if (!(joystate & 32))  // Left NOT pressed
+                    p14_result |= 0x02;
+                if (!(joystate & 16))  // Right NOT pressed
+                    p14_result |= 0x01;
+
+                // Buttons (P15) - OR in bit if button NOT pressed
+                if (!(joystate & 8))   // Start NOT pressed
+                    p15_result |= 0x08;
+                if (!(joystate & 4))   // Select NOT pressed
+                    p15_result |= 0x04;
+                if (!(joystate & 2))   // B NOT pressed
+                    p15_result |= 0x02;
+                if (!(joystate & 1))   // A NOT pressed
+                    p15_result |= 0x01;
+
+                // AND the results - a 0 bit in either means button pressed
+                b |= (p14_result & p15_result);
+
+                gbMemory[0xff00] = (uint8_t)b;
             } else {
+                // Neither selected (P14=1, P15=1) - return 0x0f in lower nibble
                 if (gbSgbMode && gbSgbMultiplayer) {
                     gbMemory[0xff00] = 0xf0 | gbSgbNextController;
                 } else {
                     gbMemory[0xff00] = 0xff;
                 }
             }
-        }
-            return gbMemory[0xff00];
-            break;
-        case 0x01:
+
+            int joystate = gbJoymask[joy];
+
+            if (gbSgbMode && gbSgbMultiplayer) {
+            }
+
+            // Bit 7 - Not used
+            // Bit 6 - Not used
+            // Bit 5 - P15 Select Action buttons    (0=Select)
+            // Bit 4 - P14 Select Direction buttons (0=Select)
+            // Bit 3 - P13 Input: Down  or Start    (0=Pressed) (Read Only)
+            // Bit 2 - P12 Input: Up    or Select   (0=Pressed) (Read Only)
+            // Bit 1 - P11 Input: Left  or B        (0=Pressed) (Read Only)
+            // Bit 0 - P10 Input: Right or A        (0=Pressed) (Read Only)
+            uint8_t data_dir =
+                (!(joystate & 0x80) ? 0x08 : 0x00) | // Down -> bit3
+                (!(joystate & 0x40) ? 0x04 : 0x00) | // Up   -> bit2
+                (!(joystate & 0x20) ? 0x02 : 0x00) | // Left -> bit1
+                (!(joystate & 0x10) ? 0x01 : 0x00);  // Right-> bit0
+
+            uint8_t data_action =
+                (!(joystate & 0x08) ? 0x08 : 0x00) | // Start  -> bit3
+                (!(joystate & 0x04) ? 0x04 : 0x00) | // Select -> bit2
+                (!(joystate & 0x02) ? 0x02 : 0x00) | // B      -> bit1
+                (!(joystate & 0x01) ? 0x01 : 0x00);  // A      -> bit0
+
+            b &= 0xf0; // keep selector bits in upper nibble
+            switch (b & 0x30) {
+            case 0x00: b |= data_dir & data_action; break;
+            case 0x10: b |= data_action; break;
+            case 0x20: b |= data_dir; break;
+            case 0x30:
+                if (gbSgbMode && gbSgbMultiplayer) {
+                    b = 0xf0 | gbSgbNextController;
+                } else {
+                    b = 0xff;
+                }
+                break;
+            }
+            gbMemory[0xff00] = static_cast<uint8_t>(b);
+            }
+            return static_cast<uint8_t>(gbMemory[0xff00]);
+        case 0x01: {
+            // Mid-transfer, SB has shifted (8 - edges-left) bits out,
+            // with the partner's bits (MSB first) shifted in.
+            if (gbSerialMasterWait && gbSerialEdgesLeft < 8 &&
+                gbSerialEdgesLeft > 0) {
+                int n = 8 - gbSerialEdgesLeft;
+                return (uint8_t)((gbMemory[0xff01] << n) |
+                                 (gbSerialShiftIn >> (8 - n)));
+            }
             return gbMemory[0xff01];
+        }
         case 0x02:
-            return (gbMemory[0xff02]);
+            // SC (serial control): bits 2-6 read as 1 (open-bus). On
+            // CGB also bit 1 is the shift-clock-speed bit; on DMG —
+            // and in DMG-compat mode on a CGB (mooneye unused_hwio-C) —
+            // bit 1 is unused (reads 1). Bits 0,7 are real control bits.
+            if (gbCgbRegsUnlocked())
+                return (uint8_t)(0x7c | (gbMemory[0xff02] & 0x83));
+            return (uint8_t)(0x7e | (gbMemory[0xff02] & 0x81));
         case 0x03:
             log("Undocumented Memory register read %04x PC=%04x\n",
                 address,
                 PC.W);
             return 0xff;
-        case 0x04:
-            return register_DIV;
+        case 0x04: {
+            // Reconstruct DIV as of the access cycle for instructions
+            // whose read is not in their final machine cycle (POP from
+            // $FF04 in mooneye pop_timing) or lands after it (RET cc).
+            uint8_t v = register_DIV;
+            if (gbMemAccessCycleAdj > 0) {
+                int sinceIncr = GBDIV_CLOCK_TICKS - gbDivTicks;
+                if (sinceIncr < gbMemAccessCycleAdj)
+                    v--;
+            } else if (gbMemAccessCycleAdj < 0) {
+                if (gbDivTicks <= -gbMemAccessCycleAdj)
+                    v++;
+            }
+            return v;
+        }
         case 0x05:
             return register_TIMA;
         case 0x06:
@@ -2363,20 +3229,38 @@ uint8_t gbReadMemory(uint16_t address)
         case 0x3e:
         case 0x3f:
             // Sound registers read
-            return gbSoundRead(soundTicks, address);
+            return gbSoundRead(gbSoundAccessTime(), address);
         case 0x40:
             return register_LCDC;
-        case 0x41:
+        case 0x41: {
+            uint8_t statv;
             // This is a GB/C only bug (ie. not GBA/SP).
             if ((gbHardware & 7) && (gbLcdMode == 2) && (gbLcdModeDelayed == 1) && (!gbSpeed))
-                return (0x80 | (gbMemory[0xff41] & 0xFC));
+                statv = (uint8_t)(0x80 | (gbMemory[0xff41] & 0xFC));
             else
-                return (0x80 | gbMemory[0xff41]);
+                statv = (uint8_t)(0x80 | gbMemory[0xff41]);
+            if (gbLcdOnGlitchMode0)
+                statv &= 0xfc;
+            GB_TRACE_STAT_READ(statv);
+            return statv;
+        }
         case 0x42:
             return register_SCY;
         case 0x43:
             return register_SCX;
         case 0x44:
+#ifdef VBAM_GB_TRACE
+            {
+                static int lyTrace = -1;
+                if (lyTrace < 0)
+                    lyTrace = getenv("VBAM_TRACE_LYREAD") ? 1 : 0;
+                if (lyTrace)
+                    fprintf(stderr, "[lyread] cyc=%llu LY=%d mode=%d lcdTicks=%d incrTicks=%d LCDC=%02X\n",
+                            (unsigned long long)gbCycleCounter, register_LY,
+                            gbLcdMode, gbLcdTicks, gbLcdLYIncrementTicks,
+                            register_LCDC);
+            }
+#endif
             if (((gbHardware & 7) && ((gbLcdMode == 1) && (gbLcdTicks == 0x71))) || (!(register_LCDC & 0x80)))
                     return 0;
             else
@@ -2392,26 +3276,44 @@ uint8_t gbReadMemory(uint16_t address)
             case 0x4c:
                 return 0xff;
         case 0x4f:
-            return (0xfe | register_VBK);
+            // VBK reads back even in DMG-compat mode on a CGB ($FE, the
+            // bank latch stuck at 0 — mooneye boot_hwio-C); only the
+            // write is locked there.
+            if (gbCgbMode)
+                return (0xfe | register_VBK);
+            break;
         case 0x51:
-            return register_HDMA1;
+            if (gbCgbRegsUnlocked())
+                return register_HDMA1;
+            break;
         case 0x52:
-            return register_HDMA2;
+            if (gbCgbRegsUnlocked())
+                return register_HDMA2;
+            break;
         case 0x53:
-            return register_HDMA3;
+            if (gbCgbRegsUnlocked())
+                return register_HDMA3;
+            break;
         case 0x54:
-            return register_HDMA4;
+            if (gbCgbRegsUnlocked())
+                return register_HDMA4;
+            break;
         case 0x55:
-            return register_HDMA5;
+            if (gbCgbRegsUnlocked())
+                return register_HDMA5;
+            break;
         case 0x68:
         case 0x6a:
+            // BCPS/OCPS read back even in DMG-compat mode on a CGB
+            // (mooneye boot_hwio-C sees the boot ROM's parting values);
+            // only the writes are locked there.
             if (gbCgbMode)
                 return (0x40 | gbMemory[address]);
             else
-                return 0xc0;
+                return 0xff;
         case 0x69:
         case 0x6b:
-            if (gbCgbMode) {
+            if (gbCgbRegsUnlocked()) {
                 if (gbCgbPaletteAccessValid())
                     return (gbMemory[address]);
                 else
@@ -2419,19 +3321,58 @@ uint8_t gbReadMemory(uint16_t address)
             } else
                 return 0xff;
         case 0x70:
-            if (gbCgbMode)
+            if (gbCgbRegsUnlocked())
                 return (0xf8 | register_SVBK);
             else
                 return 0xff;
         case 0xff:
             return register_IE;
         }
+        // The genuinely-unused HW IO addresses on DMG/CGB read back as
+        // $FF (open-bus high). Without this, falling through to
+        // gbMemoryMap returns whatever was last written, which fails
+        // mooneye's bits/unused_hwio tests. Targeted ranges only —
+        // the broader catch-all from $FF00-$FF7F broke 0x47/0x48/0x49
+        // (BGP/OBP0/OBP1) and other writable-but-not-switched regs.
+        const uint8_t lo = address & 0xff;
+        // CGB-revision CPU extras exist in every mode, including the
+        // DMG-compat mode on CGB/AGB (mooneye misc/bits/unused_hwio-C).
+        if (gbHardware & 0xa) {
+            if (lo == 0x72 || lo == 0x73)
+                return gbMemory[address];
+            if (lo == 0x75)
+                return 0x8f | gbMemory[address];
+            if (lo == 0x76 || lo == 0x77)
+                return 0x00;  // PCM12 / PCM34 with all channels silent
+        }
+        if (lo == 0x03 ||                          // unused (between SC and DIV)
+            (lo >= 0x08 && lo <= 0x0e) ||          // unused
+            lo == 0x15 ||                          // unused (between NR12 and NR13)
+            lo == 0x1f ||                          // unused
+            (lo >= 0x27 && lo <= 0x2f) ||          // unused
+            (lo >= 0x4c && lo <= 0x7f && !gbCgbRegsUnlocked()) ||
+            (lo >= 0x57 && lo <= 0x67) ||          // unused
+            (lo >= 0x6c && lo <= 0x6f) ||          // unused
+            lo == 0x71 ||                          // unused
+            (lo >= 0x78 && lo <= 0x7f))            // unused
+            return 0xff;
+    }
+    // OAM reads return $FF while OAM DMA is active; once the window
+    // has passed, the transferred content becomes visible.
+    if ((address >= 0xfe00) && (address < 0xfea0)) {
+        if (gbOamDmaBlocked())
+            return 0xff;
+        gbOamDmaFlushIfDue();
     }
     // OAM not accessible during mode 2 & 3.
-    if (((address >= 0xfe00) && (address < 0xfea0)) && ((((gbLcdMode | gbLcdModeDelayed) & 2) && (!(gbSpeed && (gbHardware & 0x2) && !(gbLcdModeDelayed & 2) && (gbLcdMode == 2)))) || (gbSpeed && (gbHardware & 0x2) && (gbLcdModeDelayed == 0) && (gbLcdTicksDelayed == (GBLCD_MODE_0_CLOCK_TICKS - gbSpritesTicks[299])))))
+    if (((address >= 0xfe00) && (address < 0xfea0)) && !gbLcdOnGlitchActive() && ((((gbLcdMode | gbLcdModeDelayed) & 2) && (!(gbSpeed && (gbHardware & 0x2) && !(gbLcdModeDelayed & 2) && (gbLcdMode == 2)))) || (gbSpeed && (gbHardware & 0x2) && (gbLcdModeDelayed == 0) && (gbLcdTicksDelayed == (GBLCD_MODE_0_CLOCK_TICKS - gbSpritesTicks[299])))))
         return 0xff;
 
     if ((address >= 0xfea0) && (address < 0xff00)) {
+        // The whole $FExx page reads $FF while an OAM DMA is in flight
+        // (gambatte oamdma_src*_busypopFE9F / busypopFEFF).
+        if (gbOamDmaBlocked())
+            return 0xff;
         if (gbHardware & 1)
             return ((((address + ((address >> 4) - 0xfea)) >> 2) & 1) ? 0x00 : 0xff);
         else if (gbHardware & 2)
@@ -2539,7 +3480,6 @@ void gbSpeedSwitch()
         if (gbHardware & 8)
             gbLine99Ticks++;
     }
-    gbDmaTicks += (134) * GBLY_INCREMENT_CLOCK_TICKS + (37 << (gbSpeed ? 1 : 0));
 }
 
 bool CPUIsGBBios(const char* file)
@@ -2566,6 +3506,11 @@ bool CPUIsGBBios(const char* file)
 
 void gbCPUInit(const char* biosFileName, bool useBiosFile)
 {
+    // Fresh cart: clear any handover state from a previous session.
+    gbSgbBorderCaptured = false;
+    // Runtime state, so it must not carry over from the last cart.
+    gbBorderShown = false;
+
     // GB/GBC/SGB only at the moment
     if (!(gbHardware & 7))
         return;
@@ -2600,8 +3545,23 @@ void gbGetHardwareType()
         gbCgbMode = true;
     }
 
-    if ((!gbCgbMode) && (g_gbCartData.sgb_support())) {
-        if (gbEmulatorType == 0 || gbEmulatorType == 2 || gbEmulatorType == 5)
+    // A cartridge without CGB support forced onto CGB/AGB hardware runs
+    // in DMG-compatibility mode: the boot ROM locks the CGB-only control
+    // registers (KEY1, VBK, HDMA, BCPS/BCPD, OCPS/OCPD, OPRI, SVBK read
+    // back $FF and writes are ignored), while the CGB-revision CPU
+    // extras ($FF72-$FF77) stay visible (mooneye misc/bits/unused_hwio-C).
+    gbCgbDmgCompat = (gbCgbMode && !g_gbCartData.SupportsCGB()) ? 1 : 0;
+
+    // Also allow SGB-on-CGB dual mode for hybrid carts when borders are
+    // enabled (forced on, or automatic), so the game ships its border
+    // setup packets. The captured guard makes this fire only on initial
+    // load, not on the handover reset.
+    if ((!gbCgbMode) || ((gbBorderVisible() || gbBorderAutomatic) && !gbSgbBorderCaptured)) {
+        // $146 says the game sends SGB commands, not that it may run on one.
+        // Only consult it when the machine is chosen automatically.
+        if (gbEmulatorType == 2 || gbEmulatorType == 5)
+            gbSgbMode = true;
+        else if (gbEmulatorType == 0 && g_gbCartData.sgb_support())
             gbSgbMode = true;
     }
 
@@ -2658,6 +3618,13 @@ static void gbSelectColorizationPalette()
     }
     uint8_t palette = gbColorizationPaletteInfo[infoIdx] & 0x1F;
     uint8_t flags = (gbColorizationPaletteInfo[infoIdx] & 0xE0) >> 5;
+
+    // Titles whose checksum is not in the boot ROM's table get the
+    // default combo: OBP0 = OBP1 = triplet[0] (reds), BGP = triplet[2]
+    // (greens/blues) — flag value 7 encodes exactly that below
+    // (mooneye sprite_priority-cgb.png, dmg-acid2-cgb.png).
+    if (infoIdx == 0)
+        flags = 7;
 
     // Normally the first palette is used as OBP0.
     // If bit 0 is zero, the third palette is used instead.
@@ -2723,7 +3690,12 @@ void gbReset()
                 return;
             }
         }
-        memset(gbPalette, 0, sizeof(gbPalette));
+        // Entries 64 and up are the SGB border's own palette, loaded by
+        // PCT_TRN. Once a border has been captured they belong to it and
+        // clearing them leaves it black, so clear only the game's entries.
+        memset(gbPalette, 0,
+               gbSgbBorderCaptured ? 64 * sizeof(gbPalette[0])
+                                   : sizeof(gbPalette));
     } else {
         if (gbVram != NULL) {
             free(gbVram);
@@ -2739,7 +3711,18 @@ void gbReset()
     gbLCDChangeHappened = false;
     gbBlackScreen = false;
     gbInterruptWait = 0;
+    gbIrqDispatchStage = 0;
+    gbVblankEndOamIrqPending = 0;
+    gbScxMode3Extra = 0;
+    gbScxMode3ExtraDelayed = 0;
+    gbTimaReloadPending = 0;
+    gbTimaReloadAppliedCycle = (uint64_t)-1;
+    gbOamDmaBlockFrom = 0;
+    gbOamDmaBlockUntil = 0;
+    gbOamDmaCopyPending = 0;
+    gbLcdOnGlitchMode0 = 0;
     gbDmaTicks = 0;
+    gbCartBus = 0xff;
     clockTicks = 0;
 
     // clean Wram
@@ -2751,16 +3734,10 @@ void gbReset()
     // Karamuchou ha Oosawagi!.
     if (gbMemory != NULL) {
         memset(gbMemory, 0xff, 65536);
-        for (int temp = 0xC000; temp < 0xE000; temp++)
-            if ((temp & 0x8) ^ ((temp & 0x800) >> 8)) {
-                if ((gbHardware & 0x02) && (gbGBCColorType == 0))
-                    gbMemory[temp] = 0x0;
-                else
-                    gbMemory[temp] = 0x0f;
-            }
-
-            else
-                gbMemory[temp] = 0xff;
+        // Accurate DMG power-on WRAM pattern (gambatte hardware dumps);
+        // for CGB/AGB the gbWram fill below is mirrored into this
+        // window instead.
+        gbPowerOnWramDmg(&gbMemory[0xc000]);
     }
 
     if (gbSpeed) {
@@ -2768,10 +3745,11 @@ void gbReset()
         gbMemory[0xff4d] = 0;
     }
 
-    // GB bios set this memory area to 0
-    // Fixes Pitman (J) title screen
-    if (gbHardware & 0x1) {
-        memset(&gbMemory[0x8000], 0x0, 0x2000);
+    // Post-boot VRAM: zeros plus the Nintendo logo tiles/tile map the
+    // boot ROM leaves behind (also fixes Pitman (J) title screen,
+    // which relied on cleared VRAM).
+    if (gbHardware & 0x5) {
+        gbPowerOnVram(&gbMemory[0x8000], false, 0x2000);
     }
 
     // clean LineBuffer
@@ -2783,9 +3761,9 @@ void gbReset()
         free(g_pix);
         g_pix = (uint8_t *)malloc(kGBPixSize);
     }
-    // clean Vram
+    // Post-boot VRAM: zeros plus the boot ROM's Nintendo logo tiles.
     if (gbVram != NULL) {
-        memset(gbVram, 0, kGBVRamSize);
+        gbPowerOnVram(gbVram, true, kGBVRamSize);
     }
     // clean Wram 2
     // This kinda emulates the startup state of Wram on GBC (not very accurate,
@@ -2795,12 +3773,15 @@ void gbReset()
     // The starting data are important for some 'buggy' games, like Buster Brothers or
     // Karamuchou ha Oosawagi!
     if (gbWram != NULL) {
-        for (int i = 0; i < 8; i++)
-            if (i != 2)
-                memcpy((uint16_t*)(gbWram + i * 0x1000), (uint16_t*)(gbMemory + 0xC000), 0x1000);
+        // Accurate CGB power-on WRAM pattern (gambatte hardware dumps),
+        // mirrored into the fixed $C000/$D000 window.
+        gbPowerOnWramCgb(gbWram);
+        memcpy(gbMemory + 0xc000, gbWram, 0x1000);
+        memcpy(gbMemory + 0xd000, gbWram + 0x1000, 0x1000);
     }
 
     memset(gbSCYLine, 0, sizeof(gbSCYLine));
+    memset(gbLcdcLine, register_LCDC, sizeof(gbLcdcLine));
     memset(gbSCXLine, 0, sizeof(gbSCXLine));
     memset(gbBgpLine, 0xfc, sizeof(gbBgpLine));
     if (gbHardware & 5) {
@@ -2861,6 +3842,16 @@ void gbReset()
     else
         gbMemory[0xff02] = 0x7e;
 
+    // Post-boot P1: on DMG/MGB both button-group selectors are low
+    // (reads $CF); the SGB and CGB/AGB boot ROMs leave them high (reads
+    // $FF — mooneye boot_hwio, boot_hwio-C). SB is $00 on all.
+    gbMemory[0xff00] = (gbHardware & 0xe) ? 0xff : 0xcf;
+    gbMemory[0xff01] = 0x00;
+    // CGB-revision CPU extras come up cleared (mooneye boot_hwio-C).
+    gbMemory[0xff72] = 0x00;
+    gbMemory[0xff73] = 0x00;
+    gbMemory[0xff75] = 0x00;
+
     gbMemory[0xff03] = 0xff;
     int i;
     for (i = 0x8; i < 0xf; i++)
@@ -2893,8 +3884,17 @@ void gbReset()
     if (gbHardware & 0xa) {
 
         if (gbHardware & 2) {
-            AF.W = 0x1180;
-            BC.W = 0x0000;
+            if (gbSgbMode) {
+                // Dual mode: present DMG/SGB register state so the game
+                // takes its SGB init path and ships border packets.
+                AF.W = 0x01b0;
+                BC.W = 0x0013;
+                DE.W = 0x00d8;
+                HL.W = 0x014d;
+            } else {
+                AF.W = 0x1180;
+                BC.W = 0x0000;
+            }
         } else {
             AF.W = 0x1100;
             BC.W = 0x0100; // GBA/SP have B = 0x01 (which means GBC & GBA/SP bootrom are different !)
@@ -2912,11 +3912,14 @@ void gbReset()
             gbMemory[0xff3d] = 0xff;
 
             gbMemory[0xff44] = register_LY = 0x90;
-            gbDivTicks = 0x19 + ((gbHardware & 2) >> 1);
-            gbInternalTimer = 0x58 + ((gbHardware & 2) >> 1);
+            // Post-boot DIV value and sub-period phase, calibrated with
+            // mooneye misc/boot_div-cgbABCDE (first increment 35 cycles
+            // after PC=$0100) and misc/boot_div-A (AGB: one cycle less).
+            gbDivTicks = 34 + ((gbHardware & 2) >> 1);
+            gbInternalTimer = gbDivTicks;
             gbLcdTicks = GBLCD_MODE_1_CLOCK_TICKS - (register_LY - 0x8F) * GBLY_INCREMENT_CLOCK_TICKS + 72 + ((gbHardware & 2) >> 1);
             gbLcdLYIncrementTicks = 72 + ((gbHardware & 2) >> 1);
-            gbMemory[0xff04] = register_DIV = 0x1E;
+            gbMemory[0xff04] = register_DIV = 0x26;
         } else {
             gbMemory[0xff44] = register_LY = 0x94;
             gbDivTicks = 0x22 + ((gbHardware & 2) >> 1);
@@ -2930,8 +3933,11 @@ void gbReset()
         HL.W = 0x000d;
 
         register_HDMA5 = 0xff;
-        gbMemory[0xff68] = 0xc0;
-        gbMemory[0xff6a] = 0xc0;
+        // The CGB boot ROM leaves the palette-index registers with the
+        // auto-increment bit set, pointing one past the last entry it
+        // wrote (reads $C8/$D0 — mooneye misc/boot_hwio-C).
+        gbMemory[0xff68] = 0x88;
+        gbMemory[0xff6a] = 0x90;
 
         gbMemory[0xff41] = register_STAT = 0x81;
         gbLcdMode = 1;
@@ -2941,13 +3947,32 @@ void gbReset()
                 AF.W = 0xffb0;
             else
                 AF.W = 0x01b0;
-            BC.W = 0x0013;
+            BC.W = 0x0014;
             DE.W = 0x00d8;
-            HL.W = 0x014d;
+            HL.W = 0xC060;
         }
+        // Post-boot DIV value and sub-period phase. Verified by mooneye
+        // boot_div-dmgABCmgb / boot_div-S / boot_div2-S: the first DIV
+        // increment after PC=$0100 must land exactly gbDivTicks cycles in.
         gbDivTicks = 14;
-        gbInternalTimer = gbDivTicks--;
+        gbInternalTimer = 14;
         gbMemory[0xff04] = register_DIV = 0xAB;
+        if (gbHardware & 4) {
+            // SGB/SGB2: the boot ROM's handoff duration depends on the
+            // cartridge header bytes it transfers — one extra cycle per
+            // set bit in the global-checksum word (mooneye boot_div-S
+            // vs boot_div2-S differ only in those bytes: 4 more bits
+            // set, 4 cycles later phase).
+            int pop = 0;
+            if (gbRom != NULL) {
+                for (int b = 0x14e; b <= 0x14f; b++)
+                    for (int bit = 0; bit < 8; bit++)
+                        pop += (gbRom[b] >> bit) & 1;
+            }
+            gbDivTicks = 36 + pop;
+            gbInternalTimer = gbDivTicks;
+            gbMemory[0xff04] = register_DIV = 0xD8;
+        }
         gbMemory[0xff41] = register_STAT = 0x85;
         gbMemory[0xff44] = register_LY = 0x00;
         gbLcdTicks = 15;
@@ -2956,7 +3981,11 @@ void gbReset()
     }
 
     // used for the handling of the gb Boot Rom
-    if ((gbHardware & 7) && (g_bios != NULL) && coreOptions.useBios && !coreOptions.skipBios) {
+    const bool skipBiosThisReset = gbSkipBiosNextReset;
+    gbSkipBiosNextReset = false;
+
+    if ((gbHardware & 7) && (g_bios != NULL) && coreOptions.useBios &&
+        !coreOptions.skipBios && !skipBiosThisReset) {
         if (gbHardware & 5) {
             memcpy((uint8_t*)(gbMemory), (uint8_t*)(gbRom), 0x1000);
             memcpy((uint8_t*)(gbMemory), (uint8_t*)(g_bios), kGBBiosSize);
@@ -3062,7 +4091,7 @@ void gbReset()
     if (gbSgbMode) {
         gbSgbResetFlag = true;
         gbSgbReset();
-        if (gbBorderOn)
+        if (gbBorderVisible())
             gbSgbRenderBorder();
         gbSgbResetFlag = false;
     }
@@ -3072,6 +4101,9 @@ void gbReset()
 
     memset(&gbDataMBC1, 0, sizeof(gbDataMBC1));
     gbDataMBC1.mapperROMBank = 1;
+    if (g_gbCartData.mapper_type() == gbCartData::MapperType::kMbc1 &&
+        gbIsMBC1Multicart())
+        gbDataMBC1.mapperRomBank0Remapping = 3;
 
     gbDataMBC2.mapperRAMEnable = 0;
     gbDataMBC2.mapperROMBank = 1;
@@ -3143,10 +4175,30 @@ void gbReset()
 
     if (gbRam) {
         gbMemoryMap[0x0a] = &gbRam[0x0000];
-        gbMemoryMap[0x0b] = &gbRam[0x1000];
+        // MBC2 has 512 bytes of internal RAM mirrored across $A000-$BFFF.
+        // We mirror within gbMemoryMap[0x0a]'s 4 KiB on every write, and
+        // point $B000-$BFFF at the SAME 4 KiB block so reads from there
+        // see the same mirrored data. Other mappers keep the standard
+        // 4 KiB-per-slot layout.
+        if (g_gbCartData.mapper_type() == gbCartData::MapperType::kMbc2)
+            gbMemoryMap[0x0b] = &gbRam[0x0000];
+        else
+            gbMemoryMap[0x0b] = &gbRam[0x1000];
     }
 
     gbSoundReset();
+
+    // Align the APU frame sequencer to the divider's post-boot phase
+    // (the sequencer steps when DIV bit 4 falls; step index calibrated
+    // with gambatte sound/ch1_late_div_write_nr52 and friends).
+    {
+        int phase2048 = ((register_DIV & 0x1f) << 6) |
+                        ((GBDIV_CLOCK_TICKS - gbDivTicks) & 63);
+        int to_fall = 2048 - phase2048;
+        // Calibrated step index; a constant rather than a runtime lookup.
+        constexpr int boot_step = 1;
+        gbSoundFrameSeqAlign(soundTicks, to_fall * 2, boot_step);
+    }
 
     systemSaveUpdateCounter = SYSTEM_SAVE_NOT_UPDATED;
 
@@ -3243,7 +4295,12 @@ variable_desc gbSaveGameStruct[] = {
     { &gbTimerMode, sizeof(int) },
     { &gbSerialOn, sizeof(int) },
     { &gbWindowLine, sizeof(int) },
-    { &gbCgbMode, sizeof(int) },
+    // gbCgbMode and gbSgbMode are bool: listing them here reads and writes
+    // four bytes onto one. Handled explicitly below, still four on the wire.
+    { NULL, 0 }
+};
+
+variable_desc gbSaveGameStruct2[] = {
     { &gbVramBank, sizeof(int) },
     { &gbWramBank, sizeof(int) },
     { &gbHdmaSource, sizeof(int) },
@@ -3251,7 +4308,10 @@ variable_desc gbSaveGameStruct[] = {
     { &gbHdmaBytes, sizeof(int) },
     { &gbHdmaOn, sizeof(int) },
     { &gbSpeed, sizeof(int) },
-    { &gbSgbMode, sizeof(int) },
+    { NULL, 0 }
+};
+
+variable_desc gbSaveGameStruct3[] = {
     { &register_DIV, sizeof(uint8_t) },
     { &register_TIMA, sizeof(uint8_t) },
     { &register_TMA, sizeof(uint8_t) },
@@ -3286,8 +4346,37 @@ variable_desc gbSaveGameStruct[] = {
     { &gbObp1[1], sizeof(uint8_t) },
     { &gbObp1[2], sizeof(uint8_t) },
     { &gbObp1[3], sizeof(uint8_t) },
+    { &gbCartBus, sizeof(uint8_t) },
     { NULL, 0 }
 };
+
+// Point the CGB banked memory map entries at the banks named by register_VBK
+// and register_SVBK after a save state has been loaded.
+//
+// The values come straight off disk, so they get the same masking the register
+// write handlers apply (see the 0x4f and 0x70 cases in gbWriteMemory). Without
+// it, register_VBK is a full uint8_t indexing a 16 KiB VRAM buffer in 8 KiB
+// steps, and every later CPU access through 0x8000-0x9fff runs off the end of
+// the allocation.
+//
+// Sits above the __LIBRETRO__ guards below because both the gzFile and the
+// in-memory loader call it.
+void gbApplySaveStateBanks()
+{
+    // VBK selects one of two 8 KiB VRAM banks: 1 bit.
+    const int vram_bank = register_VBK & 1;
+
+    gbMemoryMap[0x08] = &gbVram[vram_bank * 0x2000];
+    gbMemoryMap[0x09] = &gbVram[vram_bank * 0x2000 + 0x1000];
+
+    // SVBK selects one of eight 4 KiB WRAM banks: 3 bits. Bank 0 is an alias
+    // for bank 1, which is why the map never points at the first page here.
+    int wram_bank = register_SVBK & 7;
+    if (wram_bank == 0)
+        wram_bank = 1;
+
+    gbMemoryMap[0x0d] = &gbWram[wram_bank * 0x1000];
+}
 
 #ifndef __LIBRETRO__
 static bool gbWriteSaveState(gzFile gzFile)
@@ -3301,6 +4390,12 @@ static bool gbWriteSaveState(gzFile gzFile)
     utilWriteInt(gzFile, inBios);
 
     utilWriteData(gzFile, gbSaveGameStruct);
+    int cgbModeOnWire = gbCgbMode ? 1 : 0;
+    utilGzWrite(gzFile, &cgbModeOnWire, sizeof(int));
+    utilWriteData(gzFile, gbSaveGameStruct2);
+    int sgbModeOnWire = gbSgbMode ? 1 : 0;
+    utilGzWrite(gzFile, &sgbModeOnWire, sizeof(int));
+    utilWriteData(gzFile, gbSaveGameStruct3);
 
     utilGzWrite(gzFile, &IFF, 2);
 
@@ -3431,6 +4526,32 @@ static bool gbReadSaveState(gzFile gzFile)
     inBios = ib;
 
     utilReadData(gzFile, gbSaveGameStruct);
+    const int cgbModeOnWire = utilReadInt(gzFile);
+    utilReadData(gzFile, gbSaveGameStruct2);
+    const int sgbModeOnWire = utilReadInt(gzFile);
+    utilReadData(gzFile, gbSaveGameStruct3);
+
+    // Only the low byte is the flag: the upper three are whatever the linker
+    // put after the bool. Yellow states carry 0x00000100 for gbSgbMode, which
+    // reads as true if taken whole.
+    const bool stateIsCgb = (cgbModeOnWire & 0xff) != 0;
+
+    // A Game Boy Color state cannot be resumed on a Game Boy or the reverse.
+    // The two differ in how much video and work RAM they have, in how palettes
+    // work and in clock speed, so nothing in one describes the other and the
+    // loader would go on to read the wrong amount of memory. Super Game Boy is
+    // not a separate case -- it is a Game Boy with the border and palettes
+    // handled outside the machine -- so gbSgbMode differing is fine.
+    if (stateIsCgb != gbCgbMode) {
+        systemMessage(MSG_UNSUPPORTED_VB_SGM,
+                      N_("Cannot load a %s save state while running as %s"),
+                      stateIsCgb ? "Game Boy Color" : "Game Boy",
+                      gbCgbMode ? "Game Boy Color" : "Game Boy");
+        return false;
+    }
+
+    gbCgbMode = stateIsCgb;
+    gbSgbMode = (sgbModeOnWire & 0xff) != 0;
 
     // Correct crash when loading color gameboy save in regular gameboy type.
     if (gbCgbMode) {
@@ -3446,7 +4567,12 @@ static bool gbReadSaveState(gzFile gzFile)
                 return false;
             }
         }
-        memset(gbPalette, 0, sizeof(gbPalette));
+        // Entries 64 and up are the SGB border's own palette, loaded by
+        // PCT_TRN. Once a border has been captured they belong to it and
+        // clearing them leaves it black, so clear only the game's entries.
+        memset(gbPalette, 0,
+               gbSgbBorderCaptured ? 64 * sizeof(gbPalette[0])
+                                   : sizeof(gbPalette));
     } else {
         if (gbVram != NULL) {
             free(gbVram);
@@ -3493,10 +4619,22 @@ static bool gbReadSaveState(gzFile gzFile)
     }
     memset(g_pix, 0, kGBPixSize);
 
-    if (version < GBSAVE_GAME_VERSION_6) {
-        utilGzRead(gzFile, gbPalette, 64 * sizeof(uint16_t));
-    } else
-        utilGzRead(gzFile, gbPalette, 128 * sizeof(uint16_t));
+    {
+        // Entries 64 up are the border's colours. If the on-screen border was
+        // kept, its palette must be kept too or the tiles come back greyscale.
+        extern bool gbSgbKeptExistingBorder;
+        uint16_t keptBorderPalette[64];
+        if (gbSgbKeptExistingBorder)
+            memcpy(keptBorderPalette, &gbPalette[64], sizeof(keptBorderPalette));
+
+        if (version < GBSAVE_GAME_VERSION_6) {
+            utilGzRead(gzFile, gbPalette, 64 * sizeof(uint16_t));
+        } else
+            utilGzRead(gzFile, gbPalette, 128 * sizeof(uint16_t));
+
+        if (gbSgbKeptExistingBorder)
+            memcpy(&gbPalette[64], keptBorderPalette, sizeof(keptBorderPalette));
+    }
 
     if (version < 11)
         utilGzRead(gzFile, gbPalette, 128 * sizeof(uint16_t));
@@ -3532,6 +4670,7 @@ static bool gbReadSaveState(gzFile gzFile)
 
     memset(gbSCYLine, register_SCY, sizeof(gbSCYLine));
     memset(gbSCXLine, register_SCX, sizeof(gbSCXLine));
+    memset(gbLcdcLine, register_LCDC, sizeof(gbLcdcLine));
     memset(gbBgpLine, (gbBgp[0] | (gbBgp[1] << 2) | (gbBgp[2] << 4) | (gbBgp[3] << 6)), sizeof(gbBgpLine));
     memset(gbObp0Line, (gbObp0[0] | (gbObp0[1] << 2) | (gbObp0[2] << 4) | (gbObp0[3] << 6)), sizeof(gbObp0Line));
     memset(gbObp1Line, (gbObp1[0] | (gbObp1[1] << 2) | (gbObp1[2] << 4) | (gbObp1[3] << 6)), sizeof(gbObp1Line));
@@ -3542,7 +4681,7 @@ static bool gbReadSaveState(gzFile gzFile)
         if (gbHardware & 5) {
             memcpy((uint8_t*)(gbMemory), (uint8_t*)(gbRom), 0x1000);
             memcpy((uint8_t*)(gbMemory), (uint8_t*)(g_bios), kGBBiosSize);
-        } else if (gbHardware & 2) {
+        } else if ((gbHardware & 2) && gbMemory && gbRom) {
             memcpy((uint8_t*)(gbMemory), (uint8_t*)(g_bios), kCGBBiosSize);
             memcpy((uint8_t*)(gbMemory + 0x100), (uint8_t*)(gbRom + 0x100), 0x100);
         }
@@ -3609,13 +4748,7 @@ static bool gbReadSaveState(gzFile gzFile)
         utilGzRead(gzFile, gbVram, kGBVRamSize);
         utilGzRead(gzFile, gbWram, kGBWRamSize);
 
-        int value = register_SVBK;
-        if (value == 0)
-            value = 1;
-
-        gbMemoryMap[0x08] = &gbVram[register_VBK * 0x2000];
-        gbMemoryMap[0x09] = &gbVram[register_VBK * 0x2000 + 0x1000];
-        gbMemoryMap[0x0d] = &gbWram[value * 0x1000];
+        gbApplySaveStateBanks();
     }
 
     gbSoundReadGame(version, gzFile);
@@ -3624,7 +4757,7 @@ static bool gbReadSaveState(gzFile gzFile)
         gbSgbMode = false;
     }
 
-    if (gbBorderOn && !gbSgbMask) {
+    if (gbBorderVisible() && !gbSgbMask) {
         gbSgbRenderBorder();
     }
 
@@ -3694,6 +4827,8 @@ static bool gbReadSaveState(gzFile gzFile)
         gbLcdTicksDelayed = gbLcdTicks--;
         gbLcdLYIncrementTicksDelayed = gbLcdLYIncrementTicks--;
         gbInterruptWait = 0;
+        gbIrqDispatchStage = 0;
+        gbVblankEndOamIrqPending = 0;
         memset(gbSpritesTicks, 0, sizeof(gbSpritesTicks));
     } else {
         gbLcdModeDelayed = utilReadInt(gzFile);
@@ -3751,14 +4886,14 @@ bool gbReadSaveState(const char* name)
 
 bool gbWritePNGFile(const char* fileName)
 {
-    if (gbBorderOn)
+    if (gbBorderVisible())
         return utilWritePNGFile(fileName, kSGBWidth, kSGBHeight, g_pix);
     return utilWritePNGFile(fileName, kGBWidth, kGBHeight, g_pix);
 }
 
 bool gbWriteBMPFile(const char* fileName)
 {
-    if (gbBorderOn)
+    if (gbBorderVisible())
         return utilWriteBMPFile(fileName, kSGBWidth, kSGBHeight, g_pix);
     return utilWriteBMPFile(fileName, kGBWidth, kGBHeight, g_pix);
 }
@@ -3930,7 +5065,7 @@ void gbDrawLine()
             *dest++ = systemColorMap8[gbLineMix[x++]];
             *dest++ = systemColorMap8[gbLineMix[x++]];
         }
-        if (gbBorderOn)
+        if (gbBorderVisible())
             dest += gbBorderColumnSkip;
 #ifndef __LIBRETRO__
         * dest++ = 0; // for filters that read one pixel more
@@ -3965,7 +5100,7 @@ void gbDrawLine()
             *dest++ = systemColorMap16[gbLineMix[x++]];
             *dest++ = systemColorMap16[gbLineMix[x++]];
         }
-        if (gbBorderOn)
+        if (gbBorderVisible())
             dest += gbBorderColumnSkip;
 #ifndef __LIBRETRO__
         *dest++ = 0; // for filters that read one pixel more
@@ -4111,6 +5246,11 @@ void gbEmulate(int ticksToStop)
     uint8_t tempValue;
     int8_t offset;
 
+    // State for read-modify-write (HL) instructions: the read is
+    // performed one machine cycle before the final (write) cycle.
+    int rmwStage = 0;
+    uint8_t rmwValue = 0;
+
 
     clockTicks = 0;
     gbDmaTicks = 0;
@@ -4163,7 +5303,11 @@ void gbEmulate(int ticksToStop)
             opcode2 = 0;
             execute = true;
 
-            opcode2 = opcode1 = opcode = gbReadMemory(PC.W++);
+            // Decay cart bus when executing from RAM (PC outside cartridge ROM)
+            if (PC.W >= 0x8000)
+                gbCartBus = 0xff;
+
+            opcode2 = opcode1 = opcode = gbReadMemoryAt(PC.W++, -1);
 
             // If HALT state was launched while IME = 0 and (register_IF & register_IE & 0x1F),
             // PC.W is not incremented for the first byte of the next instruction.
@@ -4177,12 +5321,27 @@ void gbEmulate(int ticksToStop)
             switch (opcode) {
             case 0xCB:
                 // extended opcode
-                opcode2 = opcode = gbReadMemory(PC.W++);
+                opcode2 = opcode = gbReadMemoryAt(PC.W++, -2);
                 clockTicks = gbCyclesCB[opcode];
                 break;
             }
             gbOldClockTicks = clockTicks - 1;
             gbIntBreak = 1;
+
+            // Read-modify-write (HL) instructions (INC/DEC (HL) and the
+            // CB-prefixed rotates/shifts/SWAP/RES/SET on (HL), but not the
+            // read-only BIT) perform their read one machine cycle before
+            // the final write cycle. Hold back one cycle here so the read
+            // can be done at the correct time, then let the last cycle
+            // elapse before the opcode handler performs the write.
+            rmwStage = 0;
+            if (opcode1 == 0xCB) {
+                if (((opcode2 & 0x07) == 0x06) && ((opcode2 & 0xC0) != 0x40))
+                    rmwStage = 1;
+            } else if ((opcode1 == 0x34) || (opcode1 == 0x35))
+                rmwStage = 1;
+            if (rmwStage)
+                gbOldClockTicks--;
         }
 
         if (!emulating)
@@ -4235,11 +5394,22 @@ void gbEmulate(int ticksToStop)
         }
 
         ticksToStop -= clockTicks;
+        gbCycleCounter += (uint64_t)clockTicks;
         soundTicks += clockTicks;
          if (!gbSpeed) soundTicks += clockTicks;
 
+        // During a double-speed speed-switch stall the divider chain
+        // (DIV / TIMA) is clocked at the base 4 MHz rate — half the
+        // double-speed tick rate (gambatte speedchange2_tima*).
+        int divClockTicks = clockTicks;
+        if (gbSpeedSwitchPending && gbSpeed) {
+            gbSpeedSwitchDivCarry += clockTicks;
+            divClockTicks = gbSpeedSwitchDivCarry >> 1;
+            gbSpeedSwitchDivCarry &= 1;
+        }
+
         // DIV register emulation
-        gbDivTicks -= clockTicks;
+        gbDivTicks -= divClockTicks;
         while (gbDivTicks <= 0) {
             gbMemory[0xff04] = ++register_DIV;
             gbDivTicks += GBDIV_CLOCK_TICKS;
@@ -4263,6 +5433,15 @@ void gbEmulate(int ticksToStop)
                 if ((gbLcdLYIncrementTicks <= 0) && (!gbLYChangeHappened)) {
                     gbLYChangeHappened = true;
                     gbMemory[0xff44] = register_LY = (register_LY + 1) % 154;
+
+                    // The LY=LYC comparison takes one cycle: during the
+                    // LY-change cycle the coincidence flag reads 0; the
+                    // delayed compare sets the new value (mooneye
+                    // ppu/lcdon_timing-GS).
+                    if (gbHardware & 5) {
+                        register_STAT &= ~4;
+                        gbMemory[0xff41] = register_STAT;
+                    }
 
                     if (register_LY == 0x91) {
                         /* if (IFF & 0x80)
@@ -4312,7 +5491,13 @@ void gbEmulate(int ticksToStop)
                             }
 
                             gbInt48Signal &= ~6;
-                            if (register_STAT & 0x10) {
+                            // On DMG/SGB the OAM (mode 2) STAT source also
+                            // pulses at V-Blank entry, at the same cycle as
+                            // the V-Blank interrupt itself (mooneye
+                            // ppu/vblank_stat_intr-GS rounds 3-4).
+                            if ((register_STAT & 0x10)
+                                || ((gbHardware & 5) && (register_STAT & 0x20))) {
+                                GB_TRACE_STAT_RAISE("vbl1", (!(gbInt48Signal & 1)) && ((!(gbInt48Signal & 8)) || (gbHardware & 0x0a)));
                                 // send LCD interrupt only if no interrupt 48h signal...
                                 if ((!(gbInt48Signal & 1)) && ((!(gbInt48Signal & 8)) || (gbHardware & 0x0a))) {
                                     register_IF |= 2;
@@ -4334,10 +5519,19 @@ void gbEmulate(int ticksToStop)
 
                             gbInt48Signal &= ~6;
                             if (register_STAT & 0x20) {
+                                GB_TRACE_STAT_RAISE("oam2", !gbInt48Signal);
                                 // send LCD interrupt only if no interrupt 48h signal...
                                 if (!gbInt48Signal) {
                                     register_IF |= 2;
                                     gbInterruptLaunched |= 2;
+                                    gbLastOamRaiseCycle = gbCycleCounter;
+                                    // CGB: in halt mode IF is read one
+                                    // T-cycle later, so the OAM interrupt
+                                    // wakes the CPU one M-cycle late. On
+                                    // DMG the mid-frame OAM wake is not
+                                    // delayed (mooneye intr_2_* tests).
+                                    if ((gbHardware & 0xa) && (IFF & 0x80))
+                                        gbInterruptWait = 1;
                                 }
                                 gbInt48Signal |= 4;
                             }
@@ -4349,12 +5543,21 @@ void gbEmulate(int ticksToStop)
                         // next mode is OAM being accessed mode
                         gbInt48Signal &= ~5;
                         if (register_STAT & 0x20) {
+                            GB_TRACE_STAT_RAISE("oam1e", !gbInt48Signal);
                             // send LCD interrupt only if no interrupt 48h signal...
                             if (!gbInt48Signal) {
-                                register_IF |= 2;
-                                gbInterruptLaunched |= 2;
-                                if ((gbHardware & 0xa) && (IFF & 0x80))
-                                    gbInterruptWait = 1;
+                                if (gbHardware & 5) {
+                                    // DMG/SGB: the line-0 OAM IRQ is
+                                    // raised one M-cycle later, from the
+                                    // delayed LCD pass (mooneye
+                                    // ppu/intr_1_2_timing-GS).
+                                    gbVblankEndOamIrqPending = 1;
+                                } else {
+                                    register_IF |= 2;
+                                    gbInterruptLaunched |= 2;
+                                    if ((gbHardware & 0xa) && (IFF & 0x80))
+                                        gbInterruptWait = 1;
+                                }
                             }
                             gbInt48Signal |= 4;
                         }
@@ -4370,11 +5573,47 @@ void gbEmulate(int ticksToStop)
 
                         // OAM being accessed mode
                         // next mode is OAM and VRAM in use
+                        // Snapshot OAM at mode 2 entry. Real GBC hardware locks OAM
+                        // during modes 2 and 3, so both pipeline passes must see the
+                        // same OAM state.
+                        gbOamDmaFlushForPpu();
+                        memcpy(gbOAMLatch, &gbMemory[0xfe00], 0xa0);
+                        // While an OAM DMA transfer is in flight the
+                        // PPU's OAM scan reads $FF, so those sprite
+                        // slots vanish for this line; slots scanned
+                        // after the transfer completes (mode 2 scans 2
+                        // slots per M-cycle) see the freshly copied
+                        // bytes, and slots scanned before a transfer
+                        // that starts mid-scan still see the old
+                        // content (strikethrough.gb, gambatte
+                        // oamdma/late_sp*).
+                        if (gbOamDmaBlocked()) {
+                            for (int slot = 0; slot < 40; ++slot) {
+                                uint64_t scan =
+                                    gbCycleCounter + (uint64_t)(slot >> 1);
+                                if (scan < gbOamDmaBlockUntil) {
+                                    memset(gbOAMLatch + slot * 4, 0xff, 4);
+                                } else if (gbOamDmaCopyPending) {
+                                    for (int b = 0; b < 4; ++b) {
+                                        uint16_t src =
+                                            (uint16_t)(gbOamDmaCopySource +
+                                                       slot * 4 + b);
+                                        if (src >= 0xe000 && src < 0xfe00)
+                                            src &= ~0x2000;
+                                        gbOAMLatch[slot * 4 + b] =
+                                            gbOamDmaOverridden[slot * 4 + b]
+                                                ? gbOamDmaOverride[slot * 4 + b]
+                                                : gbMemoryMap[src >> 12]
+                                                             [src & 0x0fff];
+                                    }
+                                }
+                            }
+                        }
                         if ((gbScreenOn) && (register_LCDC & 0x80)) {
                             gbDrawSprites(false);
                             // Used to add a one tick delay when a window line is drawn.
                             //(fixes a part of Carmaggedon problem)
-                            if ((register_LCDC & 0x01 || gbCgbMode) && (register_LCDC & 0x20) && (gbWindowLine != -2)) {
+                            if ((register_LCDC & 0x01 || (gbCgbMode && !(gbMemory[0xff6c] & 1))) && (register_LCDC & 0x20) && (gbWindowLine != -2)) {
 
                                 int tempinUseRegister_WY = inUseRegister_WY;
                                 int tempgbWindowLine = gbWindowLine;
@@ -4408,7 +5647,13 @@ void gbEmulate(int ticksToStop)
 
                         gbInt48Signal &= ~7;
 
-                        gbLcdTicks += GBLCD_MODE_3_CLOCK_TICKS + gbSpritesTicks[299];
+                        {
+                            int scxFine = register_SCX & 7;
+                            gbScxMode3Extra = (scxFine == 0) ? 0 : ((scxFine <= 4) ? 1 : 2);
+                            if (gbSpeed)
+                                gbScxMode3Extra <<= 1;
+                        }
+                        gbLcdTicks += GBLCD_MODE_3_CLOCK_TICKS + gbSpritesTicks[299] + gbScxMode3Extra;
                         gbLcdMode = 3;
                     } break;
                     case 3: {
@@ -4417,6 +5662,7 @@ void gbEmulate(int ticksToStop)
 
                         gbInt48Signal &= ~7;
                         if (register_STAT & 0x08) {
+                            GB_TRACE_STAT_RAISE("hbl", !(gbInt48Signal & 8));
                             // send LCD interrupt only if no interrupt 48h signal...
                             if (!(gbInt48Signal & 8)) {
                                 register_IF |= 2;
@@ -4426,7 +5672,7 @@ void gbEmulate(int ticksToStop)
                             gbInt48Signal |= 1;
                         }
 
-                        gbLcdTicks += GBLCD_MODE_0_CLOCK_TICKS - gbSpritesTicks[299];
+                        gbLcdTicks += GBLCD_MODE_0_CLOCK_TICKS - gbSpritesTicks[299] - gbScxMode3Extra;
 
                         gbLcdMode = 0;
 
@@ -4478,6 +5724,7 @@ void gbEmulate(int ticksToStop)
 
                         memset(gbSCYLine, gbSCYLine[299], sizeof(gbSCYLine));
                         memset(gbSCXLine, gbSCXLine[299], sizeof(gbSCXLine));
+                        memset(gbLcdcLine, gbLcdcLine[299], sizeof(gbLcdcLine));
                         memset(gbBgpLine, gbBgpLine[299], sizeof(gbBgpLine));
                         memset(gbObp0Line, gbObp0Line[299], sizeof(gbObp0Line));
                         memset(gbObp1Line, gbObp1Line[299], sizeof(gbObp1Line));
@@ -4503,7 +5750,6 @@ void gbEmulate(int ticksToStop)
 
                             gbFrameCount++;
                             systemFrame();
-                            gbSoundTick(soundTicks);
 
                             if ((gbFrameCount % 10) == 0)
                                 system10Frames();
@@ -4542,7 +5788,7 @@ void gbEmulate(int ticksToStop)
                             if (gbFrameSkipCount >= framesToSkip) {
 
                                 if (!gbSgbMask) {
-                                    if (gbBorderOn)
+                                    if (gbBorderVisible())
                                         gbSgbRenderBorder();
                                     //if (gbScreenOn)
                                     systemDrawScreen();
@@ -4570,6 +5816,15 @@ void gbEmulate(int ticksToStop)
 
                         // gbScreenOn = true;
 
+                        // DMG/SGB line-0 OAM IRQ, deferred by the
+                        // immediate pass one M-cycle ago (mooneye
+                        // ppu/intr_1_2_timing-GS).
+                        if (gbVblankEndOamIrqPending) {
+                            gbVblankEndOamIrqPending = 0;
+                            register_IF |= 2;
+                            gbInterruptLaunched |= 2;
+                        }
+
                         oldRegister_WY = register_WY;
 
                         gbLcdTicksDelayed += GBLCD_MODE_2_CLOCK_TICKS;
@@ -4581,7 +5836,15 @@ void gbEmulate(int ticksToStop)
                     case 2: {
                         // OAM being accessed mode
                         // next mode is OAM and VRAM in use
-                        gbLcdTicksDelayed += GBLCD_MODE_3_CLOCK_TICKS + gbSpritesTicks[299];
+                        gbLcdOnGlitchMode0 = 0;
+                        {
+                            int scxFine = register_SCX & 7;
+                            gbScxMode3ExtraDelayed = (scxFine == 0) ? 0 : ((scxFine <= 4) ? 1 : 2);
+                            if (gbSpeed)
+                                gbScxMode3ExtraDelayed <<= 1;
+                        }
+                        gbLcdTicksDelayed += GBLCD_MODE_3_CLOCK_TICKS + gbSpritesTicks[299]
+                            + gbScxMode3ExtraDelayed;
                         gbLcdModeDelayed = 3;
                     } break;
                     case 3: {
@@ -4595,9 +5858,9 @@ void gbEmulate(int ticksToStop)
                                         gbRenderLine();
                                         gbDrawSprites(true);
                                     } else if (gbBlackScreen) {
-                                        uint16_t color = gbColorOption ? gbColorFilter[0] : 0;
+                                        uint16_t color = 0;
                                         if (!gbCgbMode)
-                                            color = gbColorOption ? gbColorFilter[gbPalette[3] & 0x7FFF] : gbPalette[3] & 0x7FFF;
+                                            color = gbPalette[3] & 0x7FFF;
                                         for (size_t i = 0; i < kGBWidth; i++) {
                                             gbLineMix[i] = color;
                                             gbLineBuffer[i] = 0;
@@ -4607,7 +5870,8 @@ void gbEmulate(int ticksToStop)
                                 }
                             }
                         }
-                        gbLcdTicksDelayed += GBLCD_MODE_0_CLOCK_TICKS - gbSpritesTicks[299];
+                        gbLcdTicksDelayed += GBLCD_MODE_0_CLOCK_TICKS - gbSpritesTicks[299]
+                            - gbScxMode3ExtraDelayed;
                         gbLcdModeDelayed = 0;
                     } break;
                     }
@@ -4660,9 +5924,9 @@ void gbEmulate(int ticksToStop)
                     gbWhiteScreen = 1;
                     uint8_t register_LYLcdOff = ((register_LY + 154) % 154);
                     for (register_LY = 0; register_LY <= 0x90; register_LY++) {
-                        uint16_t color = gbColorOption ? gbColorFilter[0x7FFF] : 0x7FFF;
+                        uint16_t color = 0x7FFF;
                         if (!gbCgbMode)
-                            color = gbColorOption ? gbColorFilter[gbPalette[0] & 0x7FFF] : gbPalette[0] & 0x7FFF;
+                            color = gbPalette[0] & 0x7FFF;
                         for (size_t i = 0; i < kGBWidth; i++) {
                             gbLineMix[i] = color;
                             gbLineBuffer[i] = 0;
@@ -4681,9 +5945,9 @@ void gbEmulate(int ticksToStop)
                     gbLcdLYIncrementTicks += GBLY_INCREMENT_CLOCK_TICKS;
                     if (register_LY < kGBHeight) {
 
-                        uint16_t color = gbColorOption ? gbColorFilter[0x7FFF] : 0x7FFF;
+                        uint16_t color = 0x7FFF;
                         if (!gbCgbMode)
-                            color = gbColorOption ? gbColorFilter[gbPalette[0] & 0x7FFF] : gbPalette[0] & 0x7FFF;
+                            color = gbPalette[0] & 0x7FFF;
                         for (size_t i = 0; i < kGBWidth; i++) {
                             gbLineMix[i] = color;
                             gbLineBuffer[i] = 0;
@@ -4697,7 +5961,7 @@ void gbEmulate(int ticksToStop)
                             gbWhiteScreen = 2;
 
                             if (!gbSgbMask) {
-                                if (gbBorderOn)
+                                if (gbBorderVisible())
                                     gbSgbRenderBorder();
                                 //if (gbScreenOn)
                                 systemDrawScreen();
@@ -4711,7 +5975,6 @@ void gbEmulate(int ticksToStop)
                         gbFrameCount++;
 
                         systemFrame();
-                        gbSoundTick(soundTicks);
 
                         if ((gbFrameCount % 10) == 0)
                             system10Frames();
@@ -4736,6 +5999,14 @@ void gbEmulate(int ticksToStop)
 #ifndef NO_LINK
         // serial emulation
         gbSerialOn = (gbMemory[0xff02] & 0x80);
+        if (gbSerialMasterWait) {
+            gbSerialTicks -= clockTicks;
+            while (gbSerialMasterWait && gbSerialTicks <= 0) {
+                gbSerialMasterEdge();
+                if (gbSerialMasterWait)
+                    gbSerialTicks += gbSerialPeriodCycles;
+            }
+        } else {
         static int SIOctr = 0;
         SIOctr++;
         if (SIOctr % 5)
@@ -4821,10 +6092,19 @@ void gbEmulate(int ticksToStop)
                 }
 #endif
             }
+        }
 #else
+        if (gbSerialMasterWait) {
+            gbSerialTicks -= clockTicks;
+            while (gbSerialMasterWait && gbSerialTicks <= 0) {
+                gbSerialMasterEdge();
+                if (gbSerialMasterWait)
+                    gbSerialTicks += gbSerialPeriodCycles;
+            }
+        }
         static int SIOctr = 0;
         SIOctr++;
-        if (SIOctr % 5) {
+        if (SIOctr % 5 && !gbSerialMasterWait) {
             if (gbSerialOn) {
                 if  (gbMemory[0xff02] & 1) {
                     gbSerialTicks -= clockTicks;
@@ -4847,27 +6127,57 @@ void gbEmulate(int ticksToStop)
         // On VBA-M (gb core running twice as fast?), each vblank is uses 35112 cycles.
         // on some cases no vblank is generated causing sound ticks to keep accumulating causing core to crash.
         // This forces core to flush sound buffers when expected sound ticks has passed and no frame is done yet.which then ends cpuloop
-        if ((soundTicks > SOUND_CLOCK_TICKS) && !frameDone) {
-            int last_st = soundTicks;
-            gbSoundTick(soundTicks);
-            soundTicks = (last_st - SOUND_CLOCK_TICKS);
-        }
+
+        // UPDATE: since audio is flush at the end of loop, no need for this workaround
+
+        //if ((soundTicks > SOUND_CLOCK_TICKS) && !frameDone) {
+        //    int last_st = soundTicks;
+        //    gbSoundTick(soundTicks);
+        //    soundTicks = (last_st - SOUND_CLOCK_TICKS);
+        //}
 
         // timer emulation
 
         if (gbTimerOn) {
-            gbTimerTicks = ((gbInternalTimer)&gbTimerMask[gbTimerMode]) + 1 - clockTicks;
+            // Apply a reload left pending by an overflow on the last
+            // cycle of an earlier lump.
+            if (gbTimaReloadPending && gbCycleCounter >= gbTimaReloadCycle) {
+                gbTimaReloadPending = 0;
+                register_TIMA = register_TMA;
+                gbTimaReloadAppliedCycle = gbTimaReloadCycle;
+            }
 
+            gbTimerTicks = ((gbInternalTimer)&gbTimerMask[gbTimerMode]) + 1 - divClockTicks;
+
+            // Cycle of the first prescaler boundary inside this lump.
+            uint64_t bcyc = gbCycleCounter - (uint64_t)clockTicks
+                + (uint64_t)(((gbInternalTimer)&gbTimerMask[gbTimerMode]) + 1);
             while (gbTimerTicks <= 0) {
                 register_TIMA++;
                 // timer overflow!
                 if ((register_TIMA & 0xff) == 0) {
-                    // reload timer modulo
-                    register_TIMA = register_TMA;
+                    // TIMA reads $00 for one M-cycle; TMA is loaded on
+                    // the next cycle (may fall into the next lump).
+                    register_TIMA = 0;
+                    gbTimaReloadPending = 1;
+                    gbTimaReloadCycle = bcyc + 1;
                     // flag interrupt
                     gbMemory[0xff0f] = register_IF |= 4;
+                    gbLastTimerRaiseCycle = gbCycleCounter;
+                    // The timer interrupt is one of the interrupts that
+                    // wake the CPU from halt one M-cycle late (IF is
+                    // read one T-cycle later in halt mode) — on both
+                    // DMG and CGB.
+                    if (IFF & 0x80)
+                        gbInterruptWait = 1;
                 }
                 gbTimerTicks += gbTimerClockTicks;
+                bcyc += (uint64_t)gbTimerClockTicks;
+            }
+            if (gbTimaReloadPending && gbCycleCounter >= gbTimaReloadCycle) {
+                gbTimaReloadPending = 0;
+                register_TIMA = register_TMA;
+                gbTimaReloadAppliedCycle = gbTimaReloadCycle;
             }
             gbTimerOnChange = false;
             gbTimerModeChange = false;
@@ -4875,7 +6185,7 @@ void gbEmulate(int ticksToStop)
             gbMemory[0xff05] = register_TIMA;
         }
 
-        gbInternalTimer -= clockTicks;
+        gbInternalTimer -= divClockTicks;
         while (gbInternalTimer < 0)
             gbInternalTimer += 0x100;
 
@@ -4894,6 +6204,15 @@ void gbEmulate(int ticksToStop)
                 gbOldClockTicks = 0;
                 goto gbRedoLoop;
             }
+        }
+
+        // Perform the read of a read-modify-write (HL) instruction now,
+        // one machine cycle before the write done by the opcode handler.
+        if ((rmwStage == 1) && execute) {
+            rmwStage = 2;
+            rmwValue = gbReadMemory(HL.W);
+            clockTicks = 1;
+            goto gbRedoLoop;
         }
 
         // Executes the opcode(s), and apply the instruction's remaining clockTicks (if any).
@@ -4915,6 +6234,14 @@ void gbEmulate(int ticksToStop)
             }
         }
 
+        // A pending speed switch takes effect once its stall has fully
+        // elapsed (the peripherals ran at the old speed throughout).
+        if (gbSpeedSwitchPending && !gbDmaTicks) {
+            gbSpeedSwitchPending = 0;
+            gbSpeedSwitch();
+            gbMemory[0xff4d] = (uint8_t)(0x7e | (gbSpeed << 7));
+        }
+
         if (gbDmaTicks) {
             clockTicks = gbGetNextEvent(gbDmaTicks);
 
@@ -4928,34 +6255,132 @@ void gbEmulate(int ticksToStop)
             goto gbRedoLoop;
         }
 
-        // Remove the 'if an IE is pending' flag if IE has finished being executed.
+        // Remove the 'if an EI is pending' flag if EI has finished being
+        // executed. Only the EI machinery bits (4-6) are cleared: a DI
+        // executed in the very next instruction slot has set bit 3 by now
+        // and must still take effect (mooneye rapid_di_ei).
         if ((IFF & 0x40) && !(IFF & 0x30))
-            IFF &= 0x81;
+            IFF &= ~0x70;
 
-        if ((register_IE & register_IF & 0x1f) && (IFF & 0x81) && (!gbInterruptWait)) {
+        // On DMG/SGB, DI takes effect immediately: an interrupt raised
+        // during the DI instruction itself must not be dispatched
+        // (mooneye di_timing-GS round 2). On CGB/AGB, DI is delayed by
+        // one instruction — there the IME clear stays below, after the
+        // dispatch check.
+        if ((gbHardware & 5) && (IFF & 0x08))
+            IFF &= ~0x79;
 
-            if (IFF & 1) {
-                // Add 5 ticks for the interrupt execution time
-                gbDmaTicks += 5;
+        if (gbIrqDispatchStage || ((register_IE & register_IF & 0x1f) && (IFF & 0x81) && (!gbInterruptWait))) {
 
-                if (gbIntBreak == 2) {
-                    gbDmaTicks--;
-                    gbIntBreak = 0;
+            switch (gbIrqDispatchStage) {
+            case 0:
+                if (IFF & 1) {
+                    gbIrqDecisionCycle = gbCycleCounter;
+                    // First IE/IF read: an interrupt fires. Two internal
+                    // M-cycles pass before the PC pushes; events raised
+                    // during them are still seen by the second read below.
+                    gbIrqDispatchStage = 1;
+                    gbDmaTicks += 2;
+
+                    if (gbIntBreak == 2) {
+                        gbDmaTicks--;
+                        gbIntBreak = 0;
+                    }
+
+                    // The CPU leaves halt as soon as the dispatch begins.
+                    IFF &= ~0x80;
+                } else {
+                    // Halt released with IME clear: no dispatch.
+                    IFF &= ~0x81;
+                }
+                break;
+
+            case 1:
+                // M-cycle 3: push PC.high to [SP-1], SP--. This write can
+                // land on the IE register at $FFFF and change which
+                // interrupts are armed (mooneye interrupts/ie_push).
+                gbCheatWrite(false);
+                gbWriteMemory(--SP.W, PC.B.B1);
+                gbIrqDispatchStage = 2;
+                gbDmaTicks += 1;
+                break;
+
+            case 2:
+                // Second IE read, between the two pushes: it sees the
+                // PC-high push's effect on IE but not the PC-low push's
+                // (mooneye interrupts/ie_push).
+                gbIrqDispatchIE = register_IE;
+
+                // M-cycle 4: push PC.low to [SP-1], SP--.
+                gbWriteMemory(--SP.W, PC.B.B0);
+                gbIrqDispatchStage = 3;
+                gbDmaTicks += 1;
+                break;
+
+            case 3:
+                // Second IF read, one M-cycle after the IE read: the two
+                // reads are not in the same M-cycle, so an interrupt
+                // raised as late as the PC-low push cycle still hijacks
+                // the dispatch — a VBlank or STAT interrupt landing on a
+                // timer dispatch takes priority here (Pinball Deluxe).
+                gbIrqDispatchArmed = gbIrqDispatchIE & register_IF & 0x1f;
+
+                // M-cycle 5: jump to the highest-priority armed vector.
+                if (gbIrqDispatchArmed & 1) {
+                    register_IF &= 0xfe;
+                    PC.W = 0x40;
+                } else if (gbIrqDispatchArmed & 2) {
+                    register_IF &= 0xfd;
+                    PC.W = 0x48;
+                } else if (gbIrqDispatchArmed & 4) {
+                    register_IF &= 0xfb;
+                    PC.W = 0x50;
+                } else if (gbIrqDispatchArmed & 8) {
+                    register_IF &= 0xf7;
+                    PC.W = 0x58;
+                } else if (gbIrqDispatchArmed & 16) {
+                    register_IF &= 0xef;
+                    PC.W = 0x60;
+                } else {
+                    // No bit armed (the push cancelled our interrupt) —
+                    // dispatch to vector $0000 per real HW.
+                    PC.W = 0x0000;
                 }
 
-                if (register_IF & register_IE & 1)
-                    gbVblank_interrupt();
-                else if (register_IF & register_IE & 2)
-                    gbLcd_interrupt();
-                else if (register_IF & register_IE & 4)
-                    gbTimer_interrupt();
-                else if (register_IF & register_IE & 8)
-                    gbSerial_interrupt();
-                else if (register_IF & register_IE & 16)
-                    gbJoypad_interrupt();
+                // Optional interrupt-dispatch trace for debugging games
+                // with interrupt-order sensitivities (Pinball Deluxe):
+                // VBAM_TRACE_GBIRQ=1 logs every dispatch to stderr.
+                {
+                    static int trace = -1;
+#ifdef VBAM_GB_TRACE
+                    if (trace < 0)
+                        trace = getenv("VBAM_TRACE_GBIRQ") ? 1 : 0;
+#else
+                    trace = 0;
+#endif
+                    if (trace) {
+                        uint16_t pushedPC = (uint16_t)(gbReadMemory((uint16_t)(SP.W + 1)) << 8
+                                                       | gbReadMemory(SP.W));
+                        fprintf(stderr,
+                                "[gbirq] fc=%d vec=$%04X from=$%04X SP=$%04X "
+                                "IF=$%02X IE=$%02X LY=%d STAT=$%02X armed=$%02X "
+                                "cyc=%llu dec=%llu oam=-%llu tmr=-%llu reti=-%llu\n",
+                                gbFrameCount, PC.W, pushedPC, SP.W,
+                                register_IF, register_IE, register_LY,
+                                register_STAT, gbIrqDispatchArmed,
+                                (unsigned long long)gbCycleCounter,
+                                (unsigned long long)gbIrqDecisionCycle,
+                                (unsigned long long)(gbCycleCounter - gbLastOamRaiseCycle),
+                                (unsigned long long)(gbCycleCounter - gbLastTimerRaiseCycle),
+                                (unsigned long long)(gbCycleCounter - gbLastRetiCycle));
+                    }
+                }
+                gbMemory[0xff0f] = register_IF;
+                gbIrqDispatchStage = 0;
+                gbDmaTicks += 1;
+                IFF &= ~0x81;
+                break;
             }
-
-            IFF &= ~0x81;
         }
 
         if (IFF & 0x08)
@@ -4976,10 +6401,14 @@ void gbEmulate(int ticksToStop)
 
         gbBlackScreen = false;
 
-        if (ticksToStop <= 0 || frameDone) { // Stop loop
-            return;
+        if (ticksToStop <= 0 || (frameDone && soundTicks >= SOUND_CLOCK_TICKS)) { // Stop loop
+            break;
         }
     }
+
+    /* Flush sound */
+    gbSoundTick(soundTicks);
+    soundTicks = 0;
 }
 
 bool gbLoadRomData(const char* data, size_t size) {
@@ -5044,7 +6473,7 @@ bool gbApplyPatch(const char* patchName) {
 
 unsigned int gbWriteSaveState(uint8_t* data)
 {
-	uint8_t* orig = data;
+	const uint8_t* orig = data;
 
     utilWriteIntMem(data, GBSAVE_GAME_VERSION);
 
@@ -5079,8 +6508,8 @@ unsigned int gbWriteSaveState(uint8_t* data)
     utilWriteMem(data, &gbMemory[0x8000], 0x8000);
 
     if (g_gbCartData.HasRam()) {
-        utilWriteIntMem(data, g_gbCartData.ram_size());
-        utilWriteMem(data, gbRam, g_gbCartData.ram_size());
+        utilWriteIntMem(data, static_cast<int>(g_gbCartData.ram_size()));
+        utilWriteMem(data, gbRam, static_cast<unsigned>(g_gbCartData.ram_size()));
     }
 
     if (gbCgbMode) {
@@ -5107,7 +6536,7 @@ unsigned int gbWriteSaveState(uint8_t* data)
     utilWriteIntMem(data, gbScreenOn);
     utilWriteIntMem(data, 0x12345678); // end marker
 
-	return (ptrdiff_t)data - (ptrdiff_t)orig;
+	return static_cast<unsigned int>(data - orig);
 }
 
 bool gbReadSaveState(const uint8_t* data)
@@ -5137,7 +6566,7 @@ bool gbReadSaveState(const uint8_t* data)
     ub = utilReadIntMem(data) ? true : false;
     ib = utilReadIntMem(data) ? true : false;
 
-    if ((ub != coreOptions.useBios) && (ib)) {
+    if ((ub != (coreOptions.useBios != 0)) && (ib)) {
         if (coreOptions.useBios)
             systemMessage(MSG_SAVE_GAME_NOT_USING_BIOS,
                 N_("Save game is not using the BIOS files"));
@@ -5167,7 +6596,12 @@ bool gbReadSaveState(const uint8_t* data)
                 return false;
             }
         }
-        memset(gbPalette, 0, sizeof(gbPalette));
+        // Entries 64 and up are the SGB border's own palette, loaded by
+        // PCT_TRN. Once a border has been captured they belong to it and
+        // clearing them leaves it black, so clear only the game's entries.
+        memset(gbPalette, 0,
+               gbSgbBorderCaptured ? 64 * sizeof(gbPalette[0])
+                                   : sizeof(gbPalette));
     } else {
         if (gbVram != NULL) {
             free(gbVram);
@@ -5203,12 +6637,10 @@ bool gbReadSaveState(const uint8_t* data)
 
     utilReadMem(gbPalette, data, sizeof(gbPalette));
 
-    gbResetPalette();
-
     utilReadMem(&gbMemory[0x8000], data, 0x8000);
 
     if (g_gbCartData.HasRam()) {
-        int cartRamSize = g_gbCartData.ram_size();
+        int cartRamSize = static_cast<int>(g_gbCartData.ram_size());
         int ramSize = utilReadIntMem(data);
         utilReadMem(gbRam, data, std::min(cartRamSize, ramSize)); //read
         /*if (ramSize > cartRamSize)
@@ -5217,6 +6649,7 @@ bool gbReadSaveState(const uint8_t* data)
 
     memset(gbSCYLine, register_SCY, sizeof(gbSCYLine));
     memset(gbSCXLine, register_SCX, sizeof(gbSCXLine));
+    memset(gbLcdcLine, register_LCDC, sizeof(gbLcdcLine));
     memset(gbBgpLine, (gbBgp[0] | (gbBgp[1] << 2) | (gbBgp[2] << 4) | (gbBgp[3] << 6)), sizeof(gbBgpLine));
     memset(gbObp0Line, (gbObp0[0] | (gbObp0[1] << 2) | (gbObp0[2] << 4) | (gbObp0[3] << 6)), sizeof(gbObp0Line));
     memset(gbObp1Line, (gbObp1[0] | (gbObp1[1] << 2) | (gbObp1[2] << 4) | (gbObp1[3] << 6)), sizeof(gbObp1Line));
@@ -5224,12 +6657,14 @@ bool gbReadSaveState(const uint8_t* data)
 
     if (inBios) {
         gbMemoryMap[0x00] = &gbMemory[0x0000];
-        if (gbHardware & 5) {
-            memcpy((uint8_t*)(gbMemory), (uint8_t*)(gbRom), 0x1000);
-            memcpy((uint8_t*)(gbMemory), (uint8_t*)(g_bios), kGBBiosSize);
-        } else if (gbHardware & 2) {
-            memcpy((uint8_t*)(gbMemory), (uint8_t*)(g_bios), kCGBBiosSize);
-            memcpy((uint8_t*)(gbMemory + 0x100), (uint8_t*)(gbRom + 0x100), 0x100);
+        if (gbMemory && gbRom) {
+            if (gbHardware & 5) {
+                memcpy(gbMemory, gbRom, 0x1000);
+                memcpy(gbMemory, g_bios, kGBBiosSize);
+            } else if (gbHardware & 2) {
+                memcpy(gbMemory, g_bios, kCGBBiosSize);
+                memcpy(gbMemory + 0x100, gbRom + 0x100, 0x100);
+            }
         }
 
     } else {
@@ -5296,14 +6731,8 @@ bool gbReadSaveState(const uint8_t* data)
         utilReadMem(gbVram, data, kGBVRamSize);
         utilReadMem(gbWram, data, kGBWRamSize);
 
-        int value = register_SVBK;
-        if (value == 0)
-            value = 1;
-
-        gbMemoryMap[0x08] = &gbVram[register_VBK * 0x2000];
-        gbMemoryMap[0x09] = &gbVram[register_VBK * 0x2000 + 0x1000];
         gbMemoryMap[0x0c] = &gbWram[0x0000];
-        gbMemoryMap[0x0d] = &gbWram[value * 0x1000];
+        gbApplySaveStateBanks();
     }
 
     gbSoundReadGame(data);
@@ -5312,7 +6741,7 @@ bool gbReadSaveState(const uint8_t* data)
         gbSgbMode = false;
     }
 
-    if (gbBorderOn && !gbSgbMask) {
+    if (gbBorderVisible() && !gbSgbMask) {
         gbSgbRenderBorder();
     }
 
@@ -5324,7 +6753,7 @@ bool gbReadSaveState(const uint8_t* data)
     gbTimerOnChange = (utilReadIntMem(data) ? true : false);
     gbHardware = utilReadIntMem(data);
     gbBlackScreen = (utilReadIntMem(data) ? true : false);
-    oldRegister_WY = utilReadIntMem(data);
+    oldRegister_WY = static_cast<uint8_t>(utilReadIntMem(data));
     gbWindowLine = utilReadIntMem(data);
     inUseRegister_WY = utilReadIntMem(data);
     gbScreenOn = (utilReadIntMem(data) ? true : false);

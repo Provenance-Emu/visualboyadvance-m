@@ -22,10 +22,17 @@ unsigned const wave_ram   = 0xFF30;
 
 int const power_mask = 0x80;
 
+// Blip_Synth normalises its kernel differently from Blip_Synth_Fast, so the
+// same volume value yields a quieter step. This compensates, so which synth the
+// noise channel uses changes its bandwidth and not its loudness.
+static double const kNoiseBandGain = 1.53;
+
 void Gb_Apu::treble_eq( blip_eq_t const& eq )
 {
 	good_synth.treble_eq( eq );
 	med_synth .treble_eq( eq );
+	noise_synth.treble_eq( eq );
+	noise_band_synth.treble_eq( eq );
 }
 
 inline int Gb_Apu::calc_output( int osc ) const
@@ -63,6 +70,8 @@ void Gb_Apu::synth_volume( int iv )
 	double v = volume_ * 0.60 / osc_count / 15 /*steps*/ / 8 /*master vol range*/ * iv;
 	good_synth.volume( v );
 	med_synth .volume( v );
+	noise_synth.volume( v );
+	noise_band_synth.volume( v * kNoiseBandGain );
 }
 
 void Gb_Apu::apply_volume()
@@ -184,6 +193,8 @@ Gb_Apu::Gb_Apu()
 		o.outputs [3] = 0;
 		o.good_synth  = &good_synth;
 		o.med_synth   = &med_synth;
+		o.noise_synth = &noise_synth;
+		o.noise_band_synth = &noise_band_synth;
 	}
 
 	reduce_clicks_ = false;
@@ -236,6 +247,47 @@ void Gb_Apu::run_until_( blip_time_t end_time )
 			noise  .clock_envelope();
 		}
 	}
+}
+
+void Gb_Apu::align_frame_sequencer( blip_time_t time, blip_time_t to_next, int phase )
+{
+	if ( time > last_time )
+		run_until_( time );
+	frame_time  = time + to_next;
+	frame_phase = phase & 7;
+}
+
+void Gb_Apu::divider_reset( blip_time_t time, bool tap_high )
+{
+	if ( time > last_time )
+		run_until_( time );
+
+	blip_time_t period = frame_period * Gb_Osc::clk_mul;
+	if ( tap_high )
+	{
+		// tap bit high: the reset's falling edge clocks the sequencer
+		switch ( frame_phase++ )
+		{
+		case 2:
+		case 6:
+			square1.clock_sweep();
+			/* fallthrough */
+		case 0:
+		case 4:
+			square1.clock_length();
+			square2.clock_length();
+			wave   .clock_length();
+			noise  .clock_length();
+			break;
+
+		case 7:
+			frame_phase = 0;
+			square1.clock_envelope();
+			square2.clock_envelope();
+			noise  .clock_envelope();
+		}
+	}
+	frame_time = time + period;
 }
 
 inline void Gb_Apu::run_until( blip_time_t time )

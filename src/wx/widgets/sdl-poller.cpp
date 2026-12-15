@@ -12,6 +12,10 @@
 #endif
 
 #include "core/base/check.h"
+#include "core/base/sdl_motion.h"
+#if defined(__ANDROID__)
+#include "wx/widgets/android-gamepad.h"
+#endif
 #include "wx/config/option-id.h"
 #include "wx/config/option-observer.h"
 #include "wx/config/option-proxy.h"
@@ -25,6 +29,7 @@ namespace {
 
 enum class JoyAxisStatus { Neutral = 0, Plus, Minus };
 
+#if !defined(__ANDROID__)
 JoyAxisStatus AxisValueToStatus(const int16_t& x) {
     if (x > 0x1fff)
         return JoyAxisStatus::Plus;
@@ -32,6 +37,7 @@ JoyAxisStatus AxisValueToStatus(const int16_t& x) {
         return JoyAxisStatus::Minus;
     return JoyAxisStatus::Neutral;
 }
+#endif
 
 config::JoyControl AxisStatusToJoyControl(const JoyAxisStatus& status) {
     switch (status) {
@@ -42,8 +48,7 @@ config::JoyControl AxisStatusToJoyControl(const JoyAxisStatus& status) {
         case JoyAxisStatus::Neutral:
         default:
             // This should never happen.
-            VBAM_NOTREACHED();
-            return config::JoyControl::AxisPlus;
+            VBAM_NOTREACHED_RETURN(config::JoyControl::AxisPlus);
     }
 }
 
@@ -59,8 +64,7 @@ config::JoyControl HatStatusToJoyControl(const uint8_t status) {
             return config::JoyControl::HatEast;
         default:
             // This should never happen.
-            VBAM_NOTREACHED();
-            return config::JoyControl::HatNorth;
+            VBAM_NOTREACHED_RETURN(config::JoyControl::HatNorth);
     }
 }
 
@@ -166,12 +170,29 @@ JoyState::JoyState(bool enable_game_controller, int sdl_index) : wx_joystick_(sd
 #else
     joystick_id_ = SDL_GetJoystickID(sdl_joystick_);
 #endif
+
+    // If this is a controller (not a raw joystick) and it has a
+    // motion sensor, hand it to the global SdlMotion so the GBA
+    // tilt-sensor reads from it. Only one pad supplies motion data
+    // at a time — re-attaching with each new pad replaces any prior
+    // attachment, matching how players usually expect the "active"
+    // controller to drive tilt-aware games.
+    if (game_controller_) {
+        vbam::core::SdlMotion::Instance().Attach(static_cast<void*>(game_controller_));
+    }
 }
 
 JoyState::~JoyState() {
     // Nothing to do if this object is not initialized.
     if (!sdl_joystick_)
         return;
+
+    // If this pad was the active motion-sensor source, detach it so
+    // closing the SDL handle below doesn't leave SdlMotion holding a
+    // dangling pointer.
+    if (game_controller_) {
+        vbam::core::SdlMotion::Instance().Detach();
+    }
 
 #ifndef ENABLE_SDL3
     if (game_controller_) {
@@ -357,13 +378,32 @@ SdlPoller::SdlPoller(EventHandlerProvider* const handler_provider)
           [this](config::Option* option) { ReconnectControllers(option->GetBool()); }) {
     VBAM_CHECK(handler_provider);
 
-    wxTimer::Start(50);
-#ifndef ENABLE_SDL3
+    // Poll SDL controller events at ~5ms intervals (200Hz). The
+    // previous value was 50ms (20Hz), which lost up to ~3 frames
+    // of input latency on a 60fps target. The wxTimer interval is
+    // a soft minimum (the OS may schedule slightly later), but the
+    // average latency from a controller button press to a queued
+    // UserInputEvent is now ~2.5ms instead of ~25ms — well below
+    // the per-frame budget.
+    wxTimer::Start(5);
+#if defined(__ANDROID__)
+    // SDL's joystick/gamepad subsystem is backed by the SDLActivity Java
+    // lifecycle, which doesn't exist under the QtActivity host; initializing it
+    // dereferences a null joystick handler and aborts. Physical controllers
+    // are instead delivered by the activity through widgets::AndroidGamepad,
+    // which Notify() drains below; it is initialized from the first tick, once
+    // Qt's JNI bridge is guaranteed to be up.
+#elif !defined(ENABLE_SDL3)
     SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS);
     SDL_GameControllerEventState(SDL_ENABLE);
     SDL_JoystickEventState(SDL_ENABLE);
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
 #else
+    // Events on their own first: an SDL without joystick support (the Retro68
+    // one for classic Mac OS) fails to start the joystick and gamepad
+    // subsystems, and SDL undoes everything a failed call started. There the
+    // events are still wanted, as pumping them is what keeps SDL's audio fed.
+    SDL_InitSubSystem(SDL_INIT_EVENTS);
     SDL_InitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS);
     SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD | SDL_INIT_EVENTS);
     SDL_SetGamepadEventsEnabled(true);
@@ -387,6 +427,10 @@ SdlPoller::~SdlPoller() {
 }
 
 void SdlPoller::SetRumble(bool rumble) {
+#if defined(__ANDROID__)
+    AndroidGamepad::Instance().SetRumble(rumble);
+    return;
+#endif
     if (rumble) {
         if (!joystick_states_.empty()) {
             auto it = joystick_states_.begin();
@@ -406,6 +450,22 @@ void SdlPoller::ReconnectControllers(bool enable_game_controller) {
 }
 
 void SdlPoller::Notify() {
+#if defined(__ANDROID__)
+    // SDL joystick/gamepad is not initialized on Android (see the constructor);
+    // pumping SDL_PollEvent here would touch the uninitialized Android event
+    // backend. Controller changes queued by the activity are converted here
+    // instead, so they take the same route as SDL joystick events elsewhere.
+    AndroidGamepad& gamepad = AndroidGamepad::Instance();
+    gamepad.Initialize();
+    std::vector<UserInputEvent::Data> event_data = gamepad.Drain();
+    if (!event_data.empty()) {
+        wxEvtHandler* handler = handler_provider_->event_handler();
+        if (handler) {
+            handler->QueueEvent(new UserInputEvent(std::move(event_data)));
+        }
+    }
+    return;
+#else
     SDL_Event sdl_event;
 
     while (SDL_PollEvent(&sdl_event)) {
@@ -523,6 +583,7 @@ void SdlPoller::Notify() {
 #endif
                 joystick_states_.erase(sdl_event.jdevice.which);
                 break;
+
         }
 
         if (!event_data.empty()) {
@@ -532,6 +593,7 @@ void SdlPoller::Notify() {
             }
         }
     }
+#endif  // !__ANDROID__
 }
 
 JoyState* SdlPoller::FindJoyState(const SDL_JoystickID& joy_id) {
@@ -564,6 +626,55 @@ void SdlPoller::RemapControllers() {
             joystick_states_.insert({joy_state.joystick_id(), std::move(joy_state)});
         }
     }
+}
+
+uint32_t SdlPoller::GetCurrentSdlMods() {
+#ifndef ENABLE_SDL3
+    SDL_Keymod sdl_mod = SDL_GetModState();
+#else
+    SDL_Keymod sdl_mod = SDL_GetModState();
+#endif
+
+    uint32_t mod = config::kKeyModNone;
+
+    // Check for specific left/right modifiers
+#ifndef ENABLE_SDL3
+    if (sdl_mod & KMOD_LSHIFT)
+        mod |= config::kKeyModLeftShift;
+    if (sdl_mod & KMOD_RSHIFT)
+        mod |= config::kKeyModRightShift;
+    if (sdl_mod & KMOD_LCTRL)
+        mod |= config::kKeyModLeftControl;
+    if (sdl_mod & KMOD_RCTRL)
+        mod |= config::kKeyModRightControl;
+    if (sdl_mod & KMOD_LALT)
+        mod |= config::kKeyModLeftAlt;
+    if (sdl_mod & KMOD_RALT)
+        mod |= config::kKeyModRightAlt;
+    if (sdl_mod & KMOD_LGUI)
+        mod |= config::kKeyModLeftMeta;
+    if (sdl_mod & KMOD_RGUI)
+        mod |= config::kKeyModRightMeta;
+#else
+    if (sdl_mod & SDL_KMOD_LSHIFT)
+        mod |= config::kKeyModLeftShift;
+    if (sdl_mod & SDL_KMOD_RSHIFT)
+        mod |= config::kKeyModRightShift;
+    if (sdl_mod & SDL_KMOD_LCTRL)
+        mod |= config::kKeyModLeftControl;
+    if (sdl_mod & SDL_KMOD_RCTRL)
+        mod |= config::kKeyModRightControl;
+    if (sdl_mod & SDL_KMOD_LALT)
+        mod |= config::kKeyModLeftAlt;
+    if (sdl_mod & SDL_KMOD_RALT)
+        mod |= config::kKeyModRightAlt;
+    if (sdl_mod & SDL_KMOD_LGUI)
+        mod |= config::kKeyModLeftMeta;
+    if (sdl_mod & SDL_KMOD_RGUI)
+        mod |= config::kKeyModRightMeta;
+#endif
+
+    return mod;
 }
 
 }  // namespace widgets

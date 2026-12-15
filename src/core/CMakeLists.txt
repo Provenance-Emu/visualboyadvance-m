@@ -1,3 +1,5 @@
+add_compile_definitions(${VBAM_FRONTEND_DEFINITIONS})
+
 add_subdirectory(apu)
 add_subdirectory(base)
 add_subdirectory(fex)
@@ -20,6 +22,7 @@ target_sources(vbam-core
     gb/gbGfx.cpp
     gb/gbGlobals.cpp
     gb/gbMemory.cpp
+    gb/gbPowerOn.cpp
     gb/gbPrinter.cpp
     gb/gbSGB.cpp
     gb/gbSound.cpp
@@ -42,6 +45,7 @@ target_sources(vbam-core
     gba/gbaFlash.cpp
     gba/gbaGfx.cpp
     gba/gbaGlobals.cpp
+    gba/gbaMgbaLog.cpp
     gba/gbaMode0.cpp
     gba/gbaMode1.cpp
     gba/gbaMode2.cpp
@@ -50,6 +54,7 @@ target_sources(vbam-core
     gba/gbaMode5.cpp
     gba/gbaPrint.cpp
     gba/gbaRtc.cpp
+    gba/gbaScheduler.cpp
     gba/gbaSound.cpp
     gba/internal/gbaBios.cpp
     gba/internal/gbaBios.h
@@ -83,9 +88,16 @@ target_sources(vbam-core
     gba/gbaGfx.h
     gba/gbaGlobals.h
     gba/gbaInline.h
+    gba/gbaMgbaLog.h
     gba/gbaPrint.h
     gba/gbaRtc.h
+    gba/gbaScheduler.h
     gba/gbaSound.h
+)
+
+# elfio
+target_include_directories(vbam-core
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/include
 )
 
 target_include_directories(vbam-core
@@ -107,6 +119,12 @@ if(ENABLE_DEBUGGER)
         PUBLIC
         gba/gbaRemote.h
     )
+
+    # gbaRemote.cpp uses winsock; link it here so consumers (including the
+    # test runners) resolve the socket symbols even when ENABLE_LINK is OFF.
+    if(WIN32)
+        target_link_libraries(vbam-core PUBLIC ws2_32)
+    endif()
 endif()
 
 if(ENABLE_LINK)
@@ -115,10 +133,17 @@ if(ENABLE_LINK)
         gba/gbaLink.cpp
         gba/internal/gbaSockClient.cpp
         gba/internal/gbaSockClient.h
+        gba/linkUpnp.cpp
 
         PUBLIC
         gba/gbaLink.h
+        gba/linkUpnp.h
     )
+
+    # UPnP port mapping for the link server (a no-op stub without it).
+    if(ENABLE_UPNP)
+        target_link_libraries(vbam-core PRIVATE miniupnpc)
+    endif()
 
     target_include_directories(vbam-core PRIVATE ${SFML_INCLUDE_DIR} ${SFML_INCLUDE_DIR}/SFML/Network ${SFML_INCLUDE_DIR}/SFML/System)
 
@@ -126,13 +151,23 @@ if(ENABLE_LINK)
         PRIVATE ${SFML_LIBRARIES}
     )
 
-    # Add libintl.h
-    target_include_directories(vbam-core
-        PRIVATE ${LIBINTL_INC}
-    )
-    target_link_libraries(vbam-core
-        PRIVATE ${NLS_LIBS}
-    )
+    # gbaLink.cpp holds the 1 ms multimedia timer resolution
+    # (timeBeginPeriod/timeEndPeriod) while a link session is open.
+    if(WIN32)
+        target_link_libraries(vbam-core PRIVATE winmm)
+    endif()
+
+    # Add libintl.h (absent on platforms without gettext, e.g. the Android NDK)
+    if(LIBINTL_INC)
+        target_include_directories(vbam-core
+            PRIVATE ${LIBINTL_INC}
+        )
+    endif()
+    if(NLS_LIBS)
+        target_link_libraries(vbam-core
+            PRIVATE ${NLS_LIBS}
+        )
+    endif()
 endif()
 
 add_subdirectory(test)

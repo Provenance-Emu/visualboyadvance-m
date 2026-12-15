@@ -50,22 +50,30 @@ if(WIN32)
         ${SRCROOT}/Win32/WindowsHeader.hpp
     )
     source_group("windows" FILES ${PLATFORM_SRC})
+elseif(RETRO68)
+    set(PLATFORM_SRC
+        ${SRCROOT}/MacOS/include/filesystem.hpp
+        ${SRCROOT}/MacOS/Microseconds.hpp
+        ${SRCROOT}/MacOS/SleepImpl.cpp
+        ${SRCROOT}/MacOS/SleepImpl.hpp
+    )
+    source_group("macos" FILES ${PLATFORM_SRC})
 else()
     set(PLATFORM_SRC
         ${SRCROOT}/Unix/SleepImpl.cpp
         ${SRCROOT}/Unix/SleepImpl.hpp
     )
 
-    if(ANDROID)
-        set(PLATFORM_SRC ${PLATFORM_SRC}
-            ${SRCROOT}/Android/Activity.cpp
-            ${SRCROOT}/Android/Activity.hpp
-            ${SRCROOT}/Android/NativeActivity.cpp
-            ${SRCROOT}/Android/ResourceStream.cpp
-            ${SRCROOT}/Android/ResourceStream.hpp
-            ${SRCROOT}/Android/SuspendAwareClock.cpp
-        )
-    endif()
+#   if(ANDROID)
+#       set(PLATFORM_SRC ${PLATFORM_SRC}
+#           ${SRCROOT}/Android/Activity.cpp
+#           ${SRCROOT}/Android/Activity.hpp
+#           ${SRCROOT}/Android/NativeActivity.cpp
+#           ${SRCROOT}/Android/ResourceStream.cpp
+#           ${SRCROOT}/Android/ResourceStream.hpp
+#           ${SRCROOT}/Android/SuspendAwareClock.cpp
+#       )
+#   endif()
 
     source_group("unix" FILES ${PLATFORM_SRC})
 endif()
@@ -79,16 +87,18 @@ target_include_directories(sfml-system PRIVATE              ${CMAKE_CURRENT_SOUR
 target_compile_definitions(sfml-system PRIVATE   SFML_STATIC)
 target_compile_definitions(sfml-system INTERFACE SFML_STATIC)
 
-if(ANDROID)
+#if(ANDROID)
     # glad sources
-    target_include_directories(sfml-system SYSTEM BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/extlibs/headers/glad/include")
-endif()
+#    target_include_directories(sfml-system SYSTEM BEFORE PRIVATE "${PROJECT_SOURCE_DIR}/extlibs/headers/glad/include")
+#endif()
 
 # setup dependencies
-if(UNIX OR APPLE)
+if((UNIX OR APPLE) AND NOT ANDROID AND NOT RETRO68)
     target_link_libraries(sfml-system PRIVATE pthread)
 endif()
-if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+if(RETRO68)
+    # Toolbox calls only; nothing to link.
+elseif(UNIX AND NOT ANDROID AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
     target_link_libraries(sfml-system PRIVATE rt)
 elseif(WIN32)
     target_link_libraries(sfml-system PRIVATE winmm)
@@ -96,4 +106,11 @@ elseif(ANDROID)
     target_link_libraries(sfml-system PRIVATE android log)
 endif()
 
-target_link_libraries(sfml-system PRIVATE nonstd-lib ghc-filesystem)
+if(RETRO68)
+    # ghc::filesystem has no classic Mac OS backend; MacOS/include has the
+    # path type SFML needs (filesystem.hpp).
+    target_include_directories(sfml-system BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/MacOS/include)
+    target_link_libraries(sfml-system PRIVATE nonstd-lib)
+else()
+    target_link_libraries(sfml-system PRIVATE nonstd-lib ghc-filesystem)
+endif()

@@ -58,18 +58,25 @@ void BIOS_ArcTan()
     }
 #endif
 
-    int32_t i = reg[0].I;
-    int32_t a = -((i * i) >> 14);
-    int32_t b = ((0xA9 * a) >> 14) + 0x390;
-    b = ((b * a) >> 14) + 0x91C;
-    b = ((b * a) >> 14) + 0xFB6;
-    b = ((b * a) >> 14) + 0x16AA;
-    b = ((b * a) >> 14) + 0x2081;
-    b = ((b * a) >> 14) + 0x3651;
-    b = ((b * a) >> 14) + 0xA2F9;
-    reg[0].I = (i * b) >> 16;
-    reg[1].I = a;
-    reg[3].I = b;
+    // Use uint32_t for the multiply to get defined 2's-complement wraparound
+    // (matching the real ARM7 32-bit `mul` low-word). Plain `int32_t * int32_t`
+    // here is signed-overflow UB for inputs like 0xC000 (49152² > INT32_MAX),
+    // which `-O3` is allowed to "optimize" into wrong values — that's why the
+    // release build was failing 24 ArcTan edge-case tests while debug passed.
+    // Cast back to int32_t before the `>> 14` so the shift is arithmetic
+    // (matching ARM `asr`, which is what the real BIOS uses).
+    int32_t i = (int32_t)reg[0].I;
+    int32_t a = -((int32_t)((uint32_t)i * (uint32_t)i) >> 14);
+    int32_t b = ((int32_t)((uint32_t)0xA9 * (uint32_t)a) >> 14) + 0x390;
+    b = ((int32_t)((uint32_t)b * (uint32_t)a) >> 14) + 0x91C;
+    b = ((int32_t)((uint32_t)b * (uint32_t)a) >> 14) + 0xFB6;
+    b = ((int32_t)((uint32_t)b * (uint32_t)a) >> 14) + 0x16AA;
+    b = ((int32_t)((uint32_t)b * (uint32_t)a) >> 14) + 0x2081;
+    b = ((int32_t)((uint32_t)b * (uint32_t)a) >> 14) + 0x3651;
+    b = ((int32_t)((uint32_t)b * (uint32_t)a) >> 14) + 0xA2F9;
+    reg[0].I = (uint32_t)((int32_t)((uint32_t)i * (uint32_t)b) >> 16);
+    reg[1].I = (uint32_t)a;
+    reg[3].I = (uint32_t)b;
 
 #ifdef GBA_LOGGING
     if (systemVerbose & VERBOSE_SWI) {
@@ -99,9 +106,13 @@ void BIOS_ArcTan2()
         if (x == 0) {
             res = ((y >> 16) & 0x8000) + 0x4000;
         } else {
-            if ((abs(x) > abs(y)) || ((abs(x) == abs(y)) && (!((x < 0) && (y < 0))))) {
-                reg[1].I = x;
-                reg[0].I = y << 14;
+            // Use uint32_t for abs() to avoid UB on INT32_MIN, and cast
+            // shifts to uint32_t to avoid signed-overflow UB (ARM lsl wraps).
+            uint32_t ax = (uint32_t)(x < 0 ? -x : x);
+            uint32_t ay = (uint32_t)(y < 0 ? -y : y);
+            if ((ax > ay) || ((ax == ay) && (!((x < 0) && (y < 0))))) {
+                reg[1].I = (uint32_t)x;
+                reg[0].I = (uint32_t)((int32_t)((uint32_t)y << 14));
                 BIOS_Div();
                 BIOS_ArcTan();
                 if (x < 0)
@@ -109,7 +120,7 @@ void BIOS_ArcTan2()
                 else
                     res = (((y >> 16) & 0x8000) << 1) + reg[0].I;
             } else {
-                reg[0].I = x << 14;
+                reg[0].I = (uint32_t)((int32_t)((uint32_t)x << 14));
                 BIOS_Div();
                 BIOS_ArcTan();
                 res = (0x4000 + ((y >> 16) & 0x8000)) - reg[0].I;
@@ -214,13 +225,13 @@ void BIOS_BgAffineSet()
         src += 4;
         int32_t cy = CPUReadMemory(src);
         src += 4;
-        int16_t dispx = CPUReadHalfWordSigned(src);
+        int16_t dispx = (int16_t)CPUReadHalfWordSigned(src);
         src += 2;
-        int16_t dispy = CPUReadHalfWordSigned(src);
+        int16_t dispy = (int16_t)CPUReadHalfWordSigned(src);
         src += 2;
-        int16_t rx = CPUReadHalfWordSigned(src);
+        int16_t rx = (int16_t)CPUReadHalfWordSigned(src);
         src += 2;
-        int16_t ry = CPUReadHalfWordSigned(src);
+        int16_t ry = (int16_t)CPUReadHalfWordSigned(src);
         src += 2;
         uint16_t theta = DowncastU16(CPUReadHalfWord(src) >> 8);
         src += 4; // keep structure alignment
@@ -269,14 +280,26 @@ void BIOS_CpuSet()
 
     int count = cnt & 0x1FFFFF;
 
+    // BIOS CpuSet pre-aligns source/destination the same way the real
+    // BIOS does (`bic rX, rX, #3` for 32-bit; `#1` for 16-bit). Hardware
+    // exception: the SRAM region (0x0E.../0x0F...) sits on an 8-bit bus
+    // where each byte address returns a distinct value, so we skip the
+    // source-alignment there — matches mGBA's SRAM / SRAM-mirror tests.
+    // The SRAM mirror at 0x0F000000 is valid on hardware, so we extend
+    // the open-bus threshold past it.
+    const uint32_t kSourceOpenBus = 0x0FFFFFFF;
+    const uint8_t src_region = source >> 24;
+    const uint8_t dst_region = dest >> 24;
+    const bool src_is_sram = (src_region == 0x0E) || (src_region == 0x0F);
+    const bool dst_is_sram = (dst_region == 0x0E) || (dst_region == 0x0F);
+
     // 32-bit ?
     if ((cnt >> 26) & 1) {
-        // needed for 32-bit mode!
-        source &= 0xFFFFFFFC;
-        dest &= 0xFFFFFFFC;
+        if (!src_is_sram) source &= 0xFFFFFFFC;
+        if (!dst_is_sram) dest &= 0xFFFFFFFC;
         // fill ?
         if ((cnt >> 24) & 1) {
-            uint32_t value = (source > 0x0EFFFFFF ? 0x1CAD1CAD : CPUReadMemory(source));
+            uint32_t value = (source > kSourceOpenBus ? 0x1CAD1CAD : CPUReadMemory(source));
             while (count) {
                 CPUWriteMemory(dest, value);
                 dest += 4;
@@ -285,16 +308,22 @@ void BIOS_CpuSet()
         } else {
             // copy
             while (count) {
-                CPUWriteMemory(dest, (source > 0x0EFFFFFF ? 0x1CAD1CAD : CPUReadMemory(source)));
+                CPUWriteMemory(dest, (source > kSourceOpenBus ? 0x1CAD1CAD : CPUReadMemory(source)));
                 source += 4;
                 dest += 4;
                 count--;
             }
         }
     } else {
+        // Real BIOS CpuSet's 16-bit path does NOT pre-align source/dest
+        // (it just uses `ldrh`/`strh` which on ARM7TDMI produce a ROR'd
+        // halfword read and a low-halfword store). Our CPUReadHalfWord
+        // already models the ROR, and CPUWriteHalfWord handles region
+        // quirks — so we pass addresses through unmodified.
+        (void)src_is_sram; (void)dst_is_sram;
         // 16-bit fill?
         if ((cnt >> 24) & 1) {
-            uint16_t value = (source > 0x0EFFFFFF ? 0x1CAD : DowncastU16(CPUReadHalfWord(source)));
+            uint16_t value = (source > kSourceOpenBus ? 0x1CAD : DowncastU16(CPUReadHalfWord(source)));
             while (count) {
                 CPUWriteHalfWord(dest, value);
                 dest += 2;
@@ -303,7 +332,7 @@ void BIOS_CpuSet()
         } else {
             // copy
             while (count) {
-                CPUWriteHalfWord(dest, (source > 0x0EFFFFFF ? 0x1CAD : DowncastU16(CPUReadHalfWord(source))));
+                CPUWriteHalfWord(dest, (source > kSourceOpenBus ? 0x1CAD : DowncastU16(CPUReadHalfWord(source))));
                 source += 2;
                 dest += 2;
                 count--;
@@ -328,17 +357,25 @@ void BIOS_CpuFastSet()
     if (((source & 0xe000000) == 0) || ((source + (((cnt << 11) >> 9) & 0x1fffff)) & 0xe000000) == 0)
         return;
 
-    // needed for 32-bit mode!
-    source &= 0xFFFFFFFC;
-    dest &= 0xFFFFFFFC;
+    const uint8_t src_region = source >> 24;
+    const uint8_t dst_region = dest >> 24;
+    const bool src_is_sram = (src_region == 0x0E) || (src_region == 0x0F);
+    const bool dst_is_sram = (dst_region == 0x0E) || (dst_region == 0x0F);
+
+    // Source/destination alignment is the real BIOS's `bic r?, r?, #3`,
+    // except for the 8-bit-bus SRAM region where each byte address
+    // yields a distinct read/write slot (see BIOS_CpuSet above).
+    if (!src_is_sram) source &= 0xFFFFFFFC;
+    if (!dst_is_sram) dest &= 0xFFFFFFFC;
 
     int count = cnt & 0x1FFFFF;
+    const uint32_t kSourceOpenBus = 0x0FFFFFFF;
 
     // fill?
     if ((cnt >> 24) & 1) {
         while (count > 0) {
             // BIOS always transfers 32 bytes at a time
-            uint32_t value = (source > 0x0EFFFFFF ? 0xBAFFFFFB : CPUReadMemory(source));
+            uint32_t value = (source > kSourceOpenBus ? 0xBAFFFFFB : CPUReadMemory(source));
             for (int i = 0; i < 8; i++) {
                 CPUWriteMemory(dest, value);
                 dest += 4;
@@ -350,7 +387,7 @@ void BIOS_CpuFastSet()
         while (count > 0) {
             // BIOS always transfers 32 bytes at a time
             for (int i = 0; i < 8; i++) {
-                CPUWriteMemory(dest, (source > 0x0EFFFFFF ? 0xBAFFFFFB : CPUReadMemory(source)));
+                CPUWriteMemory(dest, (source > kSourceOpenBus ? 0xBAFFFFFB : CPUReadMemory(source)));
                 source += 4;
                 dest += 4;
             }
@@ -480,14 +517,23 @@ void BIOS_Div()
     }
 #endif
 
-    int number = reg[0].I;
-    int denom = reg[1].I;
-
-    if (denom != 0) {
-        reg[0].I = number / denom;
-        reg[1].I = number % denom;
-        int32_t temp = (int32_t)reg[0].I;
-        reg[3].I = temp < 0 ? (uint32_t)-temp : (uint32_t)temp;
+    int32_t numer = (int32_t)reg[0].I;
+    int32_t denom = (int32_t)reg[1].I;
+    if (denom == 0) {
+        // Real BIOS hangs for |numer| > 1; HLE approximation to avoid infinite loop.
+        reg[0].I = (numer >= 0) ? 1u : (uint32_t)-1;
+        reg[1].I = (uint32_t)numer;
+        reg[3].I = 1;
+    } else if (denom == -1 && numer == INT32_MIN) {
+        // abs(INT32_MIN) overflows; BIOS RSB wraps to INT32_MIN. Match that.
+        reg[0].I = (uint32_t)INT32_MIN;
+        reg[1].I = 0;
+        reg[3].I = (uint32_t)INT32_MIN;
+    } else {
+        div_t result = div((int)numer, (int)denom);
+        reg[0].I = (uint32_t)result.quot;
+        reg[1].I = (uint32_t)result.rem;
+        reg[3].I = (uint32_t)abs(result.quot);
     }
 #ifdef GBA_LOGGING
     if (systemVerbose & VERBOSE_SWI) {
@@ -697,7 +743,18 @@ void BIOS_LZ77UnCompVram()
                 int offset = (data & 0x0FFF);
                 uint32_t windowOffset = dest + byteCount - offset - 1;
                 for (int i2 = 0; i2 < length; i2++) {
-                    writeValue |= (CPUReadByte(windowOffset++) << byteShift);
+                    // VRAM can only be written as halfwords, so one byte may
+                    // sit unflushed in writeValue. If the LZ77 back-reference
+                    // points into that pending byte, read it from writeValue
+                    // rather than VRAM (where the write hasn't happened yet).
+                    uint8_t b;
+                    if (byteCount > 0 && windowOffset >= dest && windowOffset < dest + (uint32_t)byteCount) {
+                        b = (uint8_t)(writeValue >> ((windowOffset - dest) * 8));
+                    } else {
+                        b = CPUReadByte(windowOffset);
+                    }
+                    windowOffset++;
+                    writeValue |= (b << byteShift);
                     byteShift += 8;
                     byteCount++;
 
@@ -812,9 +869,9 @@ void BIOS_ObjAffineSet()
     int offset = reg[3].I;
 
     for (int i = 0; i < num; i++) {
-        int16_t rx = CPUReadHalfWordSigned(src);
+        int16_t rx = (int16_t)CPUReadHalfWordSigned(src);
         src += 2;
-        int16_t ry = CPUReadHalfWordSigned(src);
+        int16_t ry = (int16_t)CPUReadHalfWordSigned(src);
         src += 2;
         uint16_t theta = DowncastU16(CPUReadHalfWord(src) >> 8);
         src += 4; // keep structure alignment

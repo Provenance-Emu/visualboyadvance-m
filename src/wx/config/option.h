@@ -23,27 +23,21 @@ namespace config {
 // Values for kDispFilter.
 enum class Filter {
     kNone,
-    k2xsai,
     kSuper2xsai,
     kSupereagle,
     kPixelate,
     kAdvmame,
-    kBilinear,
     kBilinearplus,
     kScanlines,
     kTvmode,
-    kHQ2x,
-    kLQ2x,
-    kSimple2x,
-    kSimple3x,
-    kHQ3x,
-    kSimple4x,
     kHQ4x,
+    kLQ2x,
+    kSimple4x,
     kXbrz2x,
-    kXbrz3x,
-    kXbrz4x,
-    kXbrz5x,
     kXbrz6x,
+    kXbrz9x,
+    kScaleFX3x,
+    kScaleFX9x,
     kPlugin,  // This must always be last.
 
     // Do not add anything under here.
@@ -67,13 +61,29 @@ enum class RenderMethod {
     kSimple = 0,
     kOpenGL,
     kSDL,
+#if defined(VBAM_ENABLE_GLES)
+    // The OpenGL ES 2 renderer (GLESDrawingPanel): Android, and Linux/BSD
+    // with ENABLE_GLES.
+    kGLES,
+#endif  // VBAM_ENABLE_GLES
+#if defined(__WXMSW__)
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+    kDirect3d12,
+#endif
 #if defined(__WXMSW__) && !defined(NO_D3D)
     kDirect3d,
+#endif
+#elif defined(__WXRETRO68__)
+    // Classic Mac OS: CopyBits from an offscreen GWorld (QuickDrawDrawingPanel).
+    kQuickDraw,
 #elif defined(__WXMAC__)
     kQuartz2d,
 #ifndef NO_METAL
     kMetal,
 #endif
+#endif
+#ifndef NO_VULKAN
+    kVulkan,
 #endif
 
     // Do not add anything under here.
@@ -94,7 +104,9 @@ static constexpr size_t kNbColorCorrectionProfiles = static_cast<size_t>(ColorCo
 
 // Values for kAudioApi.
 enum class AudioApi {
+#if defined(VBAM_ENABLE_OPENAL)
     kOpenAL,
+#endif  // VBAM_ENABLE_OPENAL
     kSDL,
 #if defined(__WXMSW__)
     kDirectSound,
@@ -108,6 +120,15 @@ enum class AudioApi {
 #if defined(__WXMAC__)
     kCoreAudio,
 #endif
+#if defined(VBAM_ENABLE_AAUDIO)
+    kAAudio,
+#endif  // VBAM_ENABLE_AAUDIO
+#if defined(__WXRETRO68__)
+    kSoundManager,
+#endif  // __WXRETRO68__
+    // Outputs no audio; paces emulation with a timer. Always available, and
+    // used as the fallback when the selected driver fails to initialize.
+    kNull,
 
     // Do not add anything under here.
     kLast,
@@ -127,7 +148,7 @@ static constexpr size_t kNbSoundRate = static_cast<size_t>(AudioRate::kLast);
 
 // This is incremented whenever we want to change a default value between
 // release versions. The option update code is in load_opts.
-static constexpr uint32_t kIniLatestVersion = 2;
+static constexpr uint32_t kIniLatestVersion = 5;
 
 // Represents a single option saved in the INI file. Option does not own the
 // individual option, but keeps a pointer to where the data is actually saved.
@@ -252,6 +273,15 @@ public:
     bool SetGbPalette(const std::array<uint16_t, 8>& value);
     bool SetGbPaletteString(const wxString& value);
 
+    // The compiled-in default, recorded when the option was constructed, which
+    // happens before any configuration file is read. kInt and kUnsigned only.
+    int32_t GetIntDefault() const;
+    uint32_t GetUnsignedDefault() const;
+
+    // Restores the compiled-in default. Returns false for the types that do not
+    // record one.
+    bool ResetToDefault();
+
     // Min/Max accessors.
     double GetDoubleMin() const;
     double GetDoubleMax() const;
@@ -326,6 +356,10 @@ private:
     // in a compiler error if we use `size_t` here.
     const nonstd::variant<nonstd::monostate, double, int32_t, uint32_t> min_;
     const nonstd::variant<nonstd::monostate, double, int32_t, uint32_t, uint64_t> max_;
+
+    // Set in the kInt and kUnsigned constructors, after the initial value has
+    // been validated. Unused for the other types.
+    int64_t numeric_default_ = 0;
 };
 
 }  // namespace config

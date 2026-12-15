@@ -7,20 +7,195 @@
 #error "This file should not be compiled with NO_LINK."
 #endif  // defined(NO_LINK)
 
+// Classic Mac OS (Retro68): one emulator per machine in practice, no shared
+// memory, process-shared semaphores or lock files between applications.
+// There is no IPC (same-machine) link there; the network link runs on SFML's
+// sockets, which sit on MacTCP on that platform. The IPC code still compiles
+// (the GB/RFU paths reference its semaphores) on a process-local stand-in,
+// but InitIPC() refuses to start a session.
+#if defined(macintosh)
+#define VBAM_LINK_NO_IPC 1
+#endif
+
 #if defined(_WIN32)
 
-#include <Windows.h>
+#include <winsock2.h>
+#include <windows.h>
+// timeBeginPeriod/timeEndPeriod; not pulled in by windows.h under
+// WIN32_LEAN_AND_MEAN (which the MSVC toolchain file defines globally).
+#include <mmsystem.h>
 
-#else  // !defined(_WIN32)
+#elif defined(VBAM_LINK_NO_IPC)
+
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <stdint.h>
+
+#if defined(VBAM_RETRO68_PTHREADS)
+
+// newlib there has neither clock_gettime() nor nanosleep(); pthreads-retro68
+// has both, CLOCK_MONOTONIC on Microseconds() and a nap that lets its other
+// threads run.
+#include <pthread.h>
+
+#else  // !defined(VBAM_RETRO68_PTHREADS)
+
+#include "../../../third_party/sfml/include/SFML/System/Clock.hpp"
+#include "../../../third_party/sfml/include/SFML/System/Sleep.hpp"
+#include "../../../third_party/sfml/include/SFML/System/Time.hpp"
+
+// newlib there has neither clock_gettime() nor nanosleep(); the link's
+// waits and timestamps only need a monotonic clock and a nap, which SFML
+// provides on top of the Time Manager.
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 4
+#endif
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 1
+#endif
+
+static int clock_gettime(int, struct timespec* ts)
+{
+    static const sf::Clock epoch;
+    const int64_t us = epoch.getElapsedTime().asMicroseconds();
+    ts->tv_sec = (time_t)(us / 1000000);
+    ts->tv_nsec = (long)((us % 1000000) * 1000);
+    return 0;
+}
+
+static int nanosleep(const struct timespec* req, struct timespec* rem)
+{
+    sf::sleep(sf::microseconds((int64_t)req->tv_sec * 1000000 + req->tv_nsec / 1000));
+    if (rem) {
+        rem->tv_sec = 0;
+        rem->tv_nsec = 0;
+    }
+    return 0;
+}
+
+#endif  // defined(VBAM_RETRO68_PTHREADS)
+
+// The link semaphores, process-local (one emulator thread uses them: no
+// atomics needed).
+struct link_sem_t {
+    int32_t count;
+};
+
+#define LINK_SEM_FAILED ((link_sem_t*)-1)
+
+static inline int link_sem_trywait(link_sem_t* s)
+{
+    if (s->count > 0) {
+        s->count--;
+        return 0;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+static inline int link_sem_post(link_sem_t* s)
+{
+    s->count++;
+    return 0;
+}
+
+#else  // !defined(_WIN32) && !defined(VBAM_LINK_NO_IPC)
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <semaphore.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
+
+#if defined(__ANDROID__)
+// Bionic has no POSIX shared memory at all (there is no shm_open()/
+// shm_unlink()), and its named semaphores are declared but unimplemented:
+// <semaphore.h> carries the comment "These aren't actually implemented."
+// above sem_open()/sem_close()/sem_unlink(), which always fail with ENOSYS.
+// The Android IPC backend further down replaces both with a file-backed
+// shared mapping holding process-shared unnamed semaphores.
+#include <limits.h>
+#endif  // defined(__ANDROID__)
+
+// The IPC (same-machine) link keeps its whole session in one MAP_SHARED
+// mapping of a regular file, with the semaphores inside the mapping, on
+// platforms where named POSIX IPC is unavailable or unusable:
+//  - Android: Bionic has no shm_open() and its sem_open() is a stub.
+//  - macOS: an App Sandboxed process may only shm_open()/sem_open() names
+//    prefixed by an application-group identifier (which also has to fit
+//    PSHMNAMLEN/PSEMNAMLEN, 31 bytes), and named shm objects otherwise
+//    persist until reboot. A regular file in a directory every instance
+//    can reach (the sandbox container's $TMPDIR, or /tmp) sidesteps both.
+// Everywhere else (Linux, the BSDs) the named-object backend stays.
+#if defined(__ANDROID__) || defined(__APPLE__)
+#define VBAM_LINK_FILE_SHM 1
+#endif
+
+#include <stdint.h>
+
+// The link semaphores (linksync[], link_doorbell[], linkmem_lock).
+//
+// macOS never blocks in a semaphore: it has no sem_timedwait(), so every
+// timed wait below is already a sem_trywait() + 0.2 ms nanosleep poll (see
+// WaitForSingleObject). Since only trywait/post are ever needed, the
+// file-backed backend implements them as a plain atomic counter living in
+// the shared mapping -- process-shared by construction, with none of the
+// naming/entitlement constraints of sem_open() and no dependency on
+// sem_init(pshared), which macOS does not implement either.
+//
+// Every other POSIX build keeps the real sem_t, either sem_open()ed by
+// name (Linux, BSD) or sem_init()ed inside the shared mapping (Android).
+#if defined(__APPLE__)
+struct link_sem_t {
+    volatile int32_t count;
+};
+
+#define LINK_SEM_FAILED ((link_sem_t*)-1)
+
+static inline void link_sem_init(link_sem_t* s, int value)
+{
+    __atomic_store_n(&s->count, (int32_t)value, __ATOMIC_RELEASE);
+}
+
+static inline int link_sem_trywait(link_sem_t* s)
+{
+    int32_t v = __atomic_load_n(&s->count, __ATOMIC_ACQUIRE);
+    while (v > 0) {
+        if (__atomic_compare_exchange_n(&s->count, &v, v - 1, false,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        // v now holds the value that beat us; loop while there is a token.
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+static inline int link_sem_post(link_sem_t* s)
+{
+    __atomic_fetch_add(&s->count, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+#else
+typedef sem_t link_sem_t;
+#define LINK_SEM_FAILED SEM_FAILED
+#define link_sem_trywait sem_trywait
+#define link_sem_post sem_post
+#endif
 
 #endif  // defined(_WIN32)
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +203,20 @@
 
 #include "../../../third_party/sfml/include/SFML/Network.hpp"
 
+#if defined(__has_include)
+#if __has_include(<libintl.h>)
+#define VBAM_LINK_HAVE_LIBINTL 1
+#endif
+#else
+#define VBAM_LINK_HAVE_LIBINTL 1
+#endif
+
+#if defined(VBAM_LINK_HAVE_LIBINTL)
 #include <libintl.h>
+#else
+// No gettext (Retro68): the link's messages stay in English.
+#define gettext(x) (x)
+#endif
 #define _(x) gettext(x)
 
 #include "core/base/message.h"
@@ -36,6 +224,7 @@
 #include "core/gba/gba.h"
 #include "core/gba/gbaCpu.h"
 #include "core/gba/internal/gbaSockClient.h"
+#include "core/gba/linkUpnp.h"
 
 #ifdef _MSC_VER
 #if __STDC_WANT_SECURE_LIB__
@@ -62,9 +251,13 @@ const char* MakeInstanceFilename(const char* Input)
         free(result);
     }
 
-    result = (char*)malloc(strlen(Input) + 4);
-    char* p = strrchr((char*)Input, '.');
-    snprintf(result, strlen(Input) + 3, "%.*s-%d.%s", (int)(p - Input), Input, vbaid + 1, p + 1);
+    const size_t len = strlen(Input) + 16;
+    result = (char*)malloc(len);
+    const char* p = strrchr(Input, '.');
+    if (p != NULL)
+        snprintf(result, len, "%.*s-%d.%s", (int)(p - Input), Input, vbaid + 1, p + 1);
+    else
+        snprintf(result, len, "%s-%d", Input, vbaid + 1);
     return result;
 }
 
@@ -88,6 +281,26 @@ bool gba_link_enabled = false;
 
 bool speedhack = true;
 
+// Transfer-start doorbell, one per slot (see LinkAheadThrottleStep and the
+// ring in StartCableIPC). The master publishes a new transfer by bumping
+// linkmem->numtransfers, which peers only ever POLL -- there is no wakeup at
+// transfer start (the linksync tokens signal data readiness later in the
+// exchange). A peer napping in the ahead-throttle is therefore deaf to a
+// transfer it is needed for until its nap quantum expires: >= 1 ms on
+// Windows (Sleep(1)), which at a transfer-dense screen (FFTA link menus,
+// ~27 transfers/frame) gates the master's rendezvous ~14-16x per frame --
+// the measured 60->37 fps collapse that sets in once audio pacing engages.
+// The doorbell makes the nap interruptible: the master rings every live
+// peer when it publishes a transfer, and the throttle nap waits on the
+// bell instead of sleeping blind. Best-effort: creation failure just
+// leaves the old blind sleep.
+#if (defined __WIN32__ || defined _WIN32)
+static HANDLE link_doorbell[4];
+#else
+[[maybe_unused]] static link_sem_t* link_doorbell[4];
+#endif
+static int link_doorbell_self = -1;
+
 #define LOCAL_LINK_NAME "VBA link memory"
 
 #include <stdint.h>
@@ -96,107 +309,161 @@ uint16_t IP_LINK_PORT = 5738;
 
 std::string IP_LINK_BIND_ADDRESS = "*";
 
-#if !defined(_WIN32)
+// Directory holding the on-disk files backing the IPC (same-machine) link:
+// the whole shared mapping on Android and macOS (see LinkFileShmPath()) and
+// the flock(2) liveness/init lock files on other POSIX systems (see
+// LinkLockFilePath()). A frontend that knows a better location (an Android
+// app's own cache dir, say) can set this before InitLink(); when it is
+// empty a location is derived automatically.
+std::string LOCAL_LINK_DIR;
+
+// The byte a peer sends to announce it is leaving. inbuffer/outbuffer are
+// plain char, which is *unsigned* on ARM -- so on Android/AArch64 comparing
+// a received byte against -32 is always false and a clean disconnect would
+// never be recognized. Compare the byte value instead of the char.
+static const uint8_t kLinkGoodbyeByte = 0xe0;  // (uint8_t)-32
+
+// The byte tagging a General-Purpose-mode (RCNT GPIO) state frame on the
+// cable socket protocol: 4 bytes {4, kLinkGpByte, RCNT lo, RCNT hi}.
+// Length 4 is already accepted by every frame-length check, and 0xe1 is
+// distinct from every other live byte-1 value (tspeed 0-3, linkid << 2
+// in {4, 8, 12}, and the goodbye marker above).
+static const uint8_t kLinkGpByte = 0xe1;
+
+#if defined(_WIN32)
+
+// linksync[] are named SEMAPHORES on every platform: the cable path posts
+// counted tokens (ReleaseSemaphore with trgbas - 1) for up to 4 players.
+// The RFU and GB IPC paths, however, signal them through the event-style
+// SetEvent/ResetEvent names, matching the POSIX sem_t shims below. Win32's
+// real SetEvent()/ResetEvent() fail with ERROR_INVALID_HANDLE on a
+// semaphore handle -- silently -- so on Windows every one of those peer
+// wake-ups was lost and the other side's WaitForSingleObject always ran to
+// its full timeout: the link crawled at timer-tick speed while the POSIX
+// builds ran normally. Route the names onto semaphore operations instead.
+static void LinkSemSignal(HANDLE s)
+{
+    // Fails harmlessly at the max count (4): "event already set".
+    ReleaseSemaphore(s, 1, NULL);
+}
+
+static void LinkSemDrain(HANDLE s)
+{
+    while (WaitForSingleObject(s, 0) == WAIT_OBJECT_0) {
+    }
+}
+
+#define SetEvent LinkSemSignal
+#define ResetEvent LinkSemDrain
+
+// The link paths sleep and wait in ~1 ms units: Sleep(1) in the ahead
+// throttle, 1 ms semaphore timeouts in the RFU/GB lockstep. At the default
+// ~15.6 ms Windows scheduler tick each of those quantizes up an order of
+// magnitude, so a wait that should cost 1 ms costs a whole tick and the
+// linked game slows to a crawl. Hold the 1 ms multimedia timer resolution
+// for the life of the link session (matches the 0.2 ms nanosleep polls the
+// POSIX builds get natively).
+static bool link_timer_period_raised = false;
+
+static void LinkRaiseTimerResolution()
+{
+    if (!link_timer_period_raised)
+        link_timer_period_raised = (timeBeginPeriod(1) == TIMERR_NOERROR);
+}
+
+static void LinkRestoreTimerResolution()
+{
+    if (link_timer_period_raised) {
+        timeEndPeriod(1);
+        link_timer_period_raised = false;
+    }
+}
+
+#else  // !defined(_WIN32)
 
 #define ReleaseSemaphore(sem, nrel, orel) \
     do {                                  \
         for (int i = 0; i < nrel; i++)    \
-            sem_post(sem);                \
+            link_sem_post(sem);           \
     } while (0)
 #define WAIT_TIMEOUT -1
 
-#ifdef HAVE_SEM_TIMEDWAIT
-
-int WaitForSingleObject(sem_t* s, int t)
+static uint32_t GetTickCount()
 {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
+// The GB/RFU IPC paths use the named link semaphores as event-style wakeups.
+static void SetEvent(link_sem_t* s)
+{
+    link_sem_post(s);
+}
+
+static void ResetEvent(link_sem_t* s)
+{
+    while (link_sem_trywait(s) == 0)
+        ;
+}
+
+#ifdef HAVE_SEM_TIMEDWAIT
+
+// Android hands out CLOCK_REALTIME steps at will (NTP, the telephony stack,
+// the user), and a stepped wall clock makes a CLOCK_REALTIME sem_timedwait()
+// either return instantly or hang far past its deadline -- which for the link
+// means spurious comm errors or a wedged emulator. Bionic's monotonic variant
+// avoids that; it has existed since API 28.
+#if defined(__ANDROID__) && __ANDROID_API__ >= 28
+#define VBAM_LINK_TIMEDWAIT_CLOCK CLOCK_MONOTONIC
+#define vbam_link_sem_timedwait   sem_timedwait_monotonic_np
+#else
+#define VBAM_LINK_TIMEDWAIT_CLOCK CLOCK_REALTIME
+#define vbam_link_sem_timedwait   sem_timedwait
+#endif
+
+static int WaitForSingleObject(link_sem_t* s, int t)
+{
+    if (t <= 0)
+        return link_sem_trywait(s) ? WAIT_TIMEOUT : 0;
+
+    struct timespec ts;
+    clock_gettime(VBAM_LINK_TIMEDWAIT_CLOCK, &ts);
     ts.tv_sec += t / 1000;
     ts.tv_nsec += (t % 1000) * 1000000;
+    if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
     do {
-        if (!sem_timedwait(s, &ts))
+        if (!vbam_link_sem_timedwait(s, &ts))
             return 0;
     } while (errno == EINTR);
     return WAIT_TIMEOUT;
 }
 
-// urg.. MacOSX has no sem_timedwait (POSIX) or semtimedop (SYSV)
-// so we'll have to simulate it..
-// MacOSX also has no clock_gettime, and since both are "real-time", assume
-// anyone who doesn't have one also doesn't have the other
-
-// 2 ways to do this:
-//   - poll & sleep loop
-//   - poll & wait for timer interrupt loop
-
-// the first consumes more CPU and requires selection of a good sleep value
-
-// the second may interfere with other timers running on system, and
-// requires that a dummy signal handler be installed for SIGALRM
 #else
-#include <sys/time.h>
-#ifndef TIMEDWAIT_ALRM
-#define TIMEDWAIT_ALRM 1
-#endif
-#if TIMEDWAIT_ALRM
-#include <signal.h>
-static void alrmhand(int sig)
+// macOS has no sem_timedwait(); emulate it with the same bounded
+// sem_trywait + short-sleep poll LinkMemLock uses below. The previous
+// emulation parked in sem_wait() with a SIGALRM/setitimer interrupt,
+// which swapped a process-global signal handler and ITIMER_REAL on
+// every call -- unsafe with threads (the signal can be delivered to a
+// thread that is not in sem_wait(), leaving this one parked past its
+// deadline) and hostile to any other itimer user in the process.
+static int WaitForSingleObject(link_sem_t* s, int t)
 {
-    (void)sig;
-}
-#endif
-int WaitForSingleObject(sem_t* s, int t)
-{
-#if !TIMEDWAIT_ALRM
-    struct timeval ts;
-    gettimeofday(&ts, NULL);
-    ts.tv_sec += t / 1000;
-    ts.tv_usec += (t % 1000) * 1000;
-#else
-    struct sigaction sa, osa;
-    sigaction(SIGALRM, NULL, &osa);
-    sa = osa;
-    sa.sa_flags &= ~SA_RESTART;
-    sa.sa_handler = alrmhand;
-    sigaction(SIGALRM, &sa, NULL);
-    struct itimerval tv, otv;
-    tv.it_value.tv_sec = t / 1000;
-    tv.it_value.tv_usec = (t % 1000) * 1000;
-    // this should be 0/0, but in the wait loop, it's possible to
-    // have the signal fire while not in sem_wait().  This will ensure
-    // another signal within 1ms
-    tv.it_interval.tv_sec = 0;
-    tv.it_interval.tv_usec = 999;
-    setitimer(ITIMER_REAL, &tv, &otv);
-#endif
-    while (1) {
-#if !TIMEDWAIT_ALRM
-        if (!sem_trywait(s))
+    if (link_sem_trywait(s) == 0)
+        return 0;
+    if (t <= 0)
+        return WAIT_TIMEOUT;
+
+    const uint32_t start = GetTickCount();
+    do {
+        struct timespec ts = { 0, 200000 }; // 0.2 ms, as in LinkMemLock
+        nanosleep(&ts, NULL);
+        if (link_sem_trywait(s) == 0)
             return 0;
-        struct timeval ts2;
-        gettimeofday(&ts2, NULL);
-        if (ts2.tv_sec > ts.tv_sec || (ts2.tv_sec == ts.tv_sec && ts2.tv_usec > ts.tv_usec)) {
-            return WAIT_TIMEOUT;
-        }
-        // is .1 ms short enough?  long enough?  who knows?
-        struct timespec ts3;
-        ts3.tv_sec = 0;
-        ts3.tv_nsec = 100000;
-        nanosleep(&ts3, NULL);
-#else
-        if (!sem_wait(s)) {
-            setitimer(ITIMER_REAL, &otv, NULL);
-            sigaction(SIGALRM, &osa, NULL);
-            return 0;
-        }
-        getitimer(ITIMER_REAL, &tv);
-        if (tv.it_value.tv_sec || tv.it_value.tv_usec > 999)
-            continue;
-        setitimer(ITIMER_REAL, &otv, NULL);
-        sigaction(SIGALRM, &osa, NULL);
-        break;
-#endif
-    }
+    } while ((int)(GetTickCount() - start) < t);
     return WAIT_TIMEOUT;
 }
 #endif
@@ -211,6 +478,7 @@ int WaitForSingleObject(sem_t* s, int t)
 #define GP 5
 
 static int GetSIOMode(uint16_t, uint16_t);
+static void GpSocketRcntWritten(uint16_t value);
 static ConnectionState InitSocket();
 static void StartCableSocket(uint16_t siocnt);
 static ConnectionState ConnectUpdateSocket(char* const message, size_t size);
@@ -220,6 +488,8 @@ static void CloseSocket();
 const uint64_t TICKS_PER_FRAME = TICKS_PER_SECOND / 60;
 const uint64_t BITS_PER_SECOND = 115200;
 const uint64_t BYTES_PER_SECOND = BITS_PER_SECOND / 8;
+
+static constexpr uint8_t kRfuBroadcastPayloadWords = 6;
 
 static uint32_t lastjoybusupdate = 0;
 static uint32_t nextjoybusupdate = 0;
@@ -258,7 +528,7 @@ typedef struct {
     uint16_t rfu_reqid[5]; //id to join
     uint16_t rfu_clientidx[5]; //only used by clients
     int32_t rfu_linktime[5];
-    uint32_t rfu_broadcastdata[5][7]; //for 0x16/0x1d/0x1e?
+    uint32_t rfu_broadcastdata[5][kRfuBroadcastPayloadWords + 1]; //for 0x16/0x1d/0x1e?
     uint32_t rfu_gdata[5]; //for 0x17/0x19?/0x1e?
     int32_t rfu_state[5]; //0=none, 1=waiting for ACK
     uint8_t rfu_listfront[5];
@@ -269,19 +539,70 @@ typedef struct {
 	uint16_t rfu_qlist[5][256];
 	uint32_t rfu_datalist[5][256][255];
 	uint32_t rfu_timelist[5][256];*/
+
+    // Committed RCNT of each slot, published on every CPU write so peers in
+    // General-Purpose mode can read our driven pin levels. Zero (the
+    // creator's memset / zero-fill default) means "not in GP mode, drives
+    // nothing", which is exactly right for a slot that never wrote RCNT.
+    // Appended last so all existing field offsets are unchanged; sizeof
+    // still grows, so mismatched old/new builds refuse to share a session
+    // (the segment size / LinkFileShm layout checks catch it).
+    uint16_t gp_rcnt[5];
+
+    // Each slot's emulated-CPU tick counter (16.78 MHz), published on every
+    // LinkUpdate. This is what paces the IPC link at CPU rate: while the
+    // link is hot (a transfer happened within the last few frames), an
+    // instance whose clock runs more than a couple of frames ahead of a
+    // live peer's briefly sleeps instead of emulating onward, so two GUI
+    // processes advance in lockstep the way two real GBAs on one cable do.
+    // Single-writer per slot, wrapping uint32 arithmetic. Appended last:
+    // field offsets are unchanged, sizeof grows, so mismatched old/new
+    // builds refuse to share a session (layout check above).
+    uint32_t core_clock[4];
+
+    // An adapter session's pacing (RfuIpcPace): the slots in the host's
+    // room (bits), and each one's core_clock when the room took its
+    // current members, from which their progress is measured. Written by
+    // the host alone. Appended last, as above.
+    uint32_t rfu_pace_base[4];
+    uint8_t rfu_pace_mask;
 } LINKDATA;
 
+// A fresh IPC session's topology: the creator alone, in slot 0, nothing in
+// flight.
+static void LinkTopologyInit(LINKDATA* d)
+{
+    d->linkflags = 1;
+    d->numgbas = 1;
+    d->numtransfers = 0;
+    for (int i = 0; i < 5; i++)
+        d->linkdata[i] = 0xffff;
+    for (int i = 0; i < 4; i++) {
+        d->core_clock[i] = 0;
+        d->rfu_pace_base[i] = 0;
+    }
+    d->rfu_pace_mask = 0;
+}
+
 class RFUServer {
-    int numbytes;
+    [[maybe_unused]] int numbytes;
     sf::SocketSelector fdset;
-    int counter;
-    int done;
+    [[maybe_unused]] int counter;
+    [[maybe_unused]] int done;
     uint8_t current_host;
+    // How many more frames this server has sent each slave than it has had
+    // back from it (Send, Recv).
+    int lead[5] = {};
 
 public:
     sf::TcpSocket tcpsocket[5];
     sf::IpAddress udpaddr[5] = { sf::IpAddress{0}, sf::IpAddress{0}, sf::IpAddress{0}, sf::IpAddress{0}, sf::IpAddress{0} };
     RFUServer(void);
+    void ResetPacing(void)
+    {
+        for (int& l : lead)
+            l = 0;
+    }
     sf::Packet& Serialize(sf::Packet& packet, int slave);
     void DeSerialize(sf::Packet& packet, int slave);
     void Send(void);
@@ -296,6 +617,9 @@ public:
     sf::IpAddress serveraddr{0};
     unsigned short serverport;
     bool transferring;
+    // Server frames taken in that no exchange has been run against yet
+    // (Recv).
+    int unspent_frames = 0;
     RFUClient(void);
     void Send(void);
     void Recv(void);
@@ -305,7 +629,7 @@ public:
 };
 
 // RFU crap (except for numtransfers note...should probably check that out)
-static LINKDATA* linkmem = NULL;
+[[maybe_unused]] static LINKDATA* linkmem = NULL;
 static LINKDATA rfu_data;
 static uint8_t rfu_cmd, rfu_qsend, rfu_qrecv_broadcast_data_len;
 static int rfu_state, rfu_polarity, rfu_counter, rfu_masterq;
@@ -344,8 +668,6 @@ bool EmuReseted = true;
 bool LinkIsWaiting = false;
 bool LinkFirstTime = true;
 
-#if (defined _WIN32)
-
 static ConnectionState InitIPC();
 static void StartCableIPC(uint16_t siocnt);
 static void ReconnectCableIPC();
@@ -353,8 +675,6 @@ static void UpdateCableIPC(int ticks);
 static void StartRFU(uint16_t siocnt);
 static void UpdateRFUIPC(int ticks);
 static void CloseIPC();
-
-#endif
 
 struct LinkDriver {
     typedef ConnectionState(ConnectFunc)();
@@ -381,11 +701,9 @@ static GBASockClient* dol = NULL;
 static sf::IpAddress joybusHostAddr = sf::IpAddress::LocalHost;
 
 static const LinkDriver linkDrivers[] = {
-#if (defined __WIN32__ || defined _WIN32)
     { LINK_CABLE_IPC, InitIPC, NULL, StartCableIPC, UpdateCableIPC, CloseIPC, false },
     { LINK_RFU_IPC, InitIPC, NULL, StartRFU, UpdateRFUIPC, CloseIPC, false },
     { LINK_GAMEBOY_IPC, InitIPC, NULL, NULL, NULL, CloseIPC, false },
-#endif
     { LINK_CABLE_SOCKET, InitSocket, ConnectUpdateSocket, StartCableSocket, UpdateCableSocket, CloseSocket, true },
     { LINK_RFU_SOCKET, InitSocket, ConnectUpdateRFUSocket, StartRFUSocket, UpdateRFUSocket, CloseSocket, true },
     { LINK_GAMECUBE_DOLPHIN, JoyBusConnect, NULL, NULL, JoyBusUpdate, JoyBusShutdown, false },
@@ -404,9 +722,10 @@ typedef struct {
     sf::TcpListener tcplistener;
     uint16_t numslaves;
     int connectedSlaves;
-    int type;
     bool server;
-    bool speed; //speedhack
+    // speedhack toggle from EnableSpeedHacks(); currently write-only, kept
+    // because it is part of the public link configuration surface.
+    bool speed;
 } LANLINKDATA;
 
 class CableServer {
@@ -417,17 +736,14 @@ class CableServer {
     uint16_t* uint16_tinbuffer;
     int32_t* intoutbuffer;
     uint16_t* uint16_toutbuffer;
-    int counter;
-    int done;
+    [[maybe_unused]] int done;
 
 public:
     sf::TcpSocket tcpsocket[4];
     sf::IpAddress udpaddr[4] = { sf::IpAddress{0}, sf::IpAddress{0}, sf::IpAddress{0}, sf::IpAddress{0} };
     CableServer(void);
     void Send(void);
-    void Recv(void);
-    void SendGB(void);
-    bool RecvGB(void);
+    bool Recv(void);
 };
 
 class CableClient {
@@ -437,7 +753,7 @@ class CableClient {
     uint16_t* uint16_tinbuffer;
     int32_t* intoutbuffer;
     uint16_t* uint16_toutbuffer;
-    int numbytes;
+    [[maybe_unused]] int numbytes;
 
 public:
     sf::IpAddress serveraddr{0};
@@ -445,22 +761,44 @@ public:
     bool transferring;
     CableClient(void);
     void Send(void);
-    void Recv(void);
-    void SendGB(void);
-    bool RecvGB(void);
-    void CheckConn(void);
+    bool Recv(void);
+    // budget_ms bounds the frame receive once the selector says something
+    // is pending. The per-frame idle probe in CheckLinkConnection passes a
+    // small budget: Windows' select() can report an idle connected socket
+    // ready with nothing pending, and a full 50 ms budget there burned ~50
+    // ms per emulated frame (the client crawled at ~17 fps in socket mode
+    // while the server ran free). Frame completion itself is not the
+    // probe's job -- the tick-throttled poll and the transfer paths use
+    // the full budget.
+    void CheckConn(int budget_ms = 50);
+    // Wait up to timeout_ms for data from the master -- the socket-mode
+    // doorbell (see the ahead-throttle hold in UpdateCableSocket).
+    bool WaitData(int timeout_ms) { return fdset.wait(sf::milliseconds(timeout_ms)); }
 };
 
-static int linktimeout = 1;
+// Wall-clock budget for peer waits (IPC semaphore waits, socket recv retry
+// accumulation). Not user-configurable: the old 1 ms default dropped a
+// healthy peer on nearly every in-game transfer, and nothing the user could
+// set did better than 500. Tests set their own with SetLinkTimeout.
+static int linktimeout = 500;
 static LANLINKDATA lanlink;
 static uint16_t cable_data[4];
-static uint8_t cable_gb_data[4];
+// Add extra byte to suppress warning.
 static CableServer ls;
 static CableClient lc;
 
+static bool IsValidClientTopology(uint16_t playerId, uint16_t numSlaves)
+{
+    // The server is player 0 and the fixed-size link arrays hold at most
+    // three clients.  A client must therefore receive an ID in [1, 3]
+    // which is also present in the announced topology.
+    return numSlaves >= 1 && numSlaves <= 3 &&
+           playerId >= 1 && playerId <= numSlaves;
+}
+
 // time to end of single GBA's transfer, in 16.78 MHz clock ticks
 // first index is GBA #
-static const int trtimedata[4][4] = {
+[[maybe_unused]] static const int trtimedata[4][4] = {
     // 9600 38400 57600 115200
     { 34080, 8520, 5680, 2840 },
     { 65536, 16384, 10923, 5461 },
@@ -480,6 +818,176 @@ static const int trtimeend[3][4] = {
     { 133692, 33423, 22282, 11141 }
 };
 
+// The slave paces each transfer start to the master's published clock so
+// exchanges land at hardware-plausible emulated times. If the slave's clock
+// is further behind than this, the clocks are desynced (an instance was
+// paused or backgrounded, or the idle-overflow clamp fired on one side
+// only); waiting out the difference just serves dead air while the peer
+// waits for our reply, so resync and start immediately instead.
+static const int kMaxLinkClockLagTicks = 10 * (TICKS_PER_SECOND / 60);
+
+// Loose lockstep in the other direction: real linked GBAs share one wall
+// clock, but two emulator processes don't, and the master pays all the
+// blocking costs of the link (semaphore waits, socket receives), so the
+// slave's emulated clock tends to run AHEAD of the master's transfer
+// stream. A slave that gets several frames ahead piles up vblanks without
+// serial IRQs and the game declares the link dead (Pokémon errors after 10
+// quiet vblanks, mid-trade). Once the slave is more than this far ahead of
+// the last transfer, it briefly sleeps instead of emulating onward --
+// bounded by a per-gap wall budget so a master that legitimately stopped
+// transferring (scene fade, menu, or gone entirely) can only slow the
+// slave down for a moment, never freeze it.
+static const int kMaxLinkClockAheadTicks = 3 * (TICKS_PER_SECOND / 60);
+
+// CPU-rate lockstep for the IPC link (see LINKDATA::core_clock): while the
+// link is hot -- own clock within kHotWindowTicks of the last transfer --
+// an instance more than kMaxLinkLeadTicks of emulated time ahead of a live
+// peer sleeps briefly instead of emulating onward. Outside the hot window
+// (single-player sections, a peer that has not loaded a ROM yet) both
+// instances free-run.
+static const int32_t kMaxLinkLeadTicks = 2 * (TICKS_PER_SECOND / 60);
+static const int32_t kHotWindowTicks = 8 * (TICKS_PER_SECOND / 60);
+static uint32_t last_hot_own_clock = 0;
+static bool hot_ever_transferred = false;
+// Leads are measured relative to the moment the link became hot, NOT from
+// process start: instances legitimately diverge by minutes of emulated
+// time while the link is cold (one player boots or fast-forwards long
+// before the other reaches the Cable Club), and that pre-existing offset
+// is the game's business to synchronize, not ours. Pacing only equalizes
+// the RATE of progress while transfers are flowing.
+static bool link_was_hot = false;
+static uint32_t hot_base_own = 0;
+static uint32_t hot_base_peer[4] = { 0, 0, 0, 0 };
+// Generous: the throttle must ride out multi-second peer stalls (occluded
+// window, coalesced timers), not just
+// scheduler jitter. It only engages while this side is already several
+// frames ahead of the transfer stream, and it disengages the moment the
+// master publishes the next transfer, so a master that legitimately
+// paused transfers costs at most one budget's worth of slowdown before
+// the slave runs free again.
+static const int kAheadThrottleBudgetUs = 10000000;
+static int ahead_throttle_budget_us = kAheadThrottleBudgetUs;
+
+// How often an in-flight IPC wait re-verifies that a stalled peer's
+// process still exists (see LinkPeerAlive further down). A GUI emulator
+// process can stop emulating INDEFINITELY for reasons that have nothing to
+// do with the game -- an occluded window, timer coalescing, a dragged
+// window, GPU contention, an Android app in the background -- and a real
+// cable never times out, so there is deliberately NO wall-clock ceiling on
+// the wait itself. linktimeout is the probe granularity of the wait, not a
+// drop deadline; a peer that left cleanly cleared its flag and is dropped
+// immediately, one whose process died with the flag still set is caught by
+// the periodic liveness probe.
+static const int kPeerAliveProbeMs = 2000;
+
+// Wait for a linksync token during an in-flight IPC transfer. Returns
+// false when the wait should be abandoned (peer left the session, local
+// close requested, or the peer's process died). peer_mask selects
+// the linkflags bits that must stay set for the wait to keep going.
+static bool WaitForLinkToken(int sem_index, uint8_t peer_mask);
+
+// ---------------------------------------------------------------------------
+// Cable-path tracing: set VBAM_TRACE_CABLE=1 to stream per-transfer events
+// (starts, latches, commits, timeouts, drops) to stderr with linktime /
+// numtransfers stamps. Always compiled — unlike the VBAM_TRACE_SIO hooks in
+// gba.cpp, which only exist under the VBAM_HB_TRACE build flag — because a
+// game like Pokémon clocks nine transfers per frame and per-transfer
+// visibility is the only way to diagnose a stall in a release build. Cost
+// when disabled is one cached-bool test per event.
+// Trace sink: stderr when VBAM_TRACE_CABLE is set in the environment; a
+// per-process /tmp/vbam-cable-<pid>.log when the trigger file
+// /tmp/vbam-trace-cable exists (`touch /tmp/vbam-trace-cable`) -- that
+// second path is for GUI instances launched from Finder, whose stderr goes
+// nowhere. NULL means tracing is off.
+static FILE* CableTraceStream()
+{
+    static FILE* const stream = []() -> FILE* {
+        const char* v = getenv("VBAM_TRACE_CABLE");
+        if (v && *v && *v != '0')
+            return stderr;
+#ifndef _WIN32
+        if (FILE* trigger = fopen("/tmp/vbam-trace-cable", "r")) {
+            fclose(trigger);
+            char path[64];
+            snprintf(path, sizeof(path), "/tmp/vbam-cable-%d.log",
+                (int)getpid());
+            FILE* f = fopen(path, "w");
+            if (f)
+                setvbuf(f, NULL, _IOLBF, 0);
+            return f;
+        }
+#endif
+        return NULL;
+    }();
+    return stream;
+}
+
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void CableTrace(const char* fmt, ...)
+{
+    FILE* out = CableTraceStream();
+    if (!out)
+        return;
+    char buf[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    const uint32_t ms = GetTickCount();
+    fprintf(out, "[CABLE %u.%03u] %s\n", ms / 1000, ms % 1000, buf);
+}
+
+// RFU-path tracing: set VBAM_TRACE_RFU=1 (or `touch /tmp/vbam-trace-rfu`
+// for Finder-launched GUI instances) to stream every wireless-adapter
+// transfer to stderr / a per-pid log: the word the game clocked out, the
+// state machine's reply, and the state/command context. The adapter
+// protocol is a strict request/response lockstep, so this is the only
+// diagnostic that shows *which* exchange desynchronized a game's RFU
+// library. Same design as CableTraceStream above.
+static FILE* RfuTraceStream()
+{
+    static FILE* const stream = []() -> FILE* {
+        const char* v = getenv("VBAM_TRACE_RFU");
+        if (v && *v && *v != '0')
+            return stderr;
+#ifndef _WIN32
+        if (FILE* trigger = fopen("/tmp/vbam-trace-rfu", "r")) {
+            fclose(trigger);
+            char path[64];
+            snprintf(path, sizeof(path), "/tmp/vbam-rfu-%d.log",
+                (int)getpid());
+            FILE* f = fopen(path, "w");
+            if (f)
+                setvbuf(f, NULL, _IOLBF, 0);
+            return f;
+        }
+#endif
+        return NULL;
+    }();
+    return stream;
+}
+
+#if defined(__GNUC__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static void RfuTrace(const char* fmt, ...)
+{
+    FILE* out = RfuTraceStream();
+    if (!out)
+        return;
+    char buf[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    // The player, as two instances on one terminal share stderr.
+    const uint32_t ms = GetTickCount();
+    fprintf(out, "[RFU %u.%03u P%d] %s\n", ms / 1000, ms % 1000,
+        GetLinkPlayerId(), buf);
+}
+
 // Hodgepodge
 static uint8_t tspeed = 3;
 static int transfer_direction = 0;
@@ -487,19 +995,720 @@ static uint16_t linkid = 0;
 #if (defined __WIN32__ || defined _WIN32)
 static HANDLE linksync[4];
 #else
-static sem_t* linksync[4];
+[[maybe_unused]] static link_sem_t* linksync[4];
 #endif
 static int transfer_start_time_from_master = 0;
 #if (defined __WIN32__ || defined _WIN32)
 static HANDLE mmf = NULL;
 #else
-static int mmf = -1;
+[[maybe_unused]] static int mmf = -1;
 #endif
-static char linkevent[] =
-#if !(defined __WIN32__ || defined _WIN32)
-    "/"
+// Interprocess lock guarding *structural* mutations of the shared linkmem
+// metadata: slot allocation in InitIPC, the linkflags/numgbas connection
+// topology, numtransfers/trgbas bookkeeping, and disconnect cleanup. It is
+// deliberately NOT held across the per-transfer handshake waits on
+// linksync[] -- those semaphores coordinate who-sends-when between master
+// and slaves, and holding this lock across them would deadlock (the master
+// would wait for a slave that can't proceed without the same lock). Keep
+// every guarded region short and free of blocking waits.
+#if (defined __WIN32__ || defined _WIN32)
+static HANDLE linkmem_lock = NULL;
+#else
+static link_sem_t* linkmem_lock = LINK_SEM_FAILED;
 #endif
-    "VBA link event  ";
+
+// ---------------------------------------------------------------------------
+// Names of the shared IPC objects.
+//
+// VBAM_LINK_NAMESPACE (sanitized to [A-Za-z0-9_-], at most 10 chars) lets a
+// test harness or CI job run link sessions isolated from a real emulator on
+// the same machine. With it unset, every name is byte-identical to the
+// historical ones. Longest macOS-visible name is "/VBA link event <sfx>N" =
+// 17 + 10 chars, under the 31-char macOS shm/sem name limit.
+static const std::string& LinkNamespaceSuffix()
+{
+    static const std::string suffix = [] {
+        std::string s;
+        if (const char* env = getenv("VBAM_LINK_NAMESPACE")) {
+            for (const char* p = env; *p && s.size() < 10; p++)
+                if (isalnum((unsigned char)*p) || *p == '_' || *p == '-')
+                    s += *p;
+        }
+        return s;
+    }();
+    return suffix;
+}
+
+#if !(defined __WIN32__ || defined _WIN32) && !defined(VBAM_LINK_NO_IPC)
+// Open the lock file at path and take an exclusive flock(2) on it, blocking
+// until it is ours; returns the descriptor, or -1 if the file cannot be
+// opened or locked.
+//
+// The last instance out of a session deletes the lock files while it holds
+// this lock, so the session leaves nothing behind. A waiter blocked on the
+// same file then wakes holding a lock on a file that is no longer at that
+// path, while a newcomer may already have created and locked a fresh one
+// there. So once the lock is taken, check that the path still names the
+// locked file, and start over on the new one when it does not. Builds older
+// than this never deleted these files and do not check; only an old and a
+// new build starting in the same namespace, within the moment a session
+// ends, could both get the lock.
+static int LinkLockFileAcquire(const std::string& path, mode_t mode)
+{
+    for (;;) {
+        int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, mode);
+        if (fd < 0)
+            return -1;
+        fchmod(fd, mode); // umask-proof; any user may take the lock
+        int r;
+        do {
+            r = flock(fd, LOCK_EX);
+        } while (r != 0 && errno == EINTR);
+        if (r != 0) {
+            close(fd);
+            return -1;
+        }
+        struct stat held, named;
+        if (fstat(fd, &held) == 0 && stat(path.c_str(), &named) == 0
+            && held.st_dev == named.st_dev && held.st_ino == named.st_ino)
+            return fd;
+        close(fd); // deleted by the last one out of a session; retry
+    }
+}
+#endif
+
+#if (defined __WIN32__ || defined _WIN32)
+#define LINK_NAME_PREFIX ""
+#else
+#define LINK_NAME_PREFIX "/"
+#endif
+
+// The named-object backends (Windows, and POSIX outside VBAM_LINK_FILE_SHM).
+// The file-backed one keeps everything in one mapping and names nothing.
+#if !defined(VBAM_LINK_FILE_SHM)
+static std::string LinkShmName()
+{
+    return LINK_NAME_PREFIX LOCAL_LINK_NAME + LinkNamespaceSuffix();
+}
+
+static std::string LinkSemName(int i)
+{
+    return LINK_NAME_PREFIX "VBA link event " + LinkNamespaceSuffix() + (char)('1' + i);
+}
+
+static std::string LinkDoorbellName(int i)
+{
+    return LINK_NAME_PREFIX "VBA link doorbell " + LinkNamespaceSuffix() + (char)('1' + i);
+}
+
+static std::string LinkLockSemName()
+{
+    return LINK_NAME_PREFIX "VBA link lock" + LinkNamespaceSuffix();
+}
+#endif  // !defined(VBAM_LINK_FILE_SHM)
+
+#if !(defined __WIN32__ || defined _WIN32) && !defined(VBAM_LINK_FILE_SHM) && !defined(VBAM_LINK_NO_IPC)
+// The POSIX backend pairs the named objects above with two flock(2)-based
+// lock files, which the last instance out deletes along with the per-slot
+// liveness files, under ".init" (see LinkLockFileAcquire for why that is
+// safe):
+//  - ".init" is held exclusively for the whole of InitIPC's role selection
+//    and CloseIPC's last-one-out probe, so a joiner can never observe a
+//    half-initialized segment or race the creator for slot 0.
+//  - ".flock" is held shared by every attached instance for its whole
+//    session. flock locks die with their process (even on SIGKILL), so a
+//    LOCK_EX|LOCK_NB probe succeeding proves any existing shm/semaphores
+//    are a crashed run's leftovers: sweep them and recreate instead of
+//    joining a corpse (macOS shm objects otherwise persist until reboot).
+//    The Android backend below already works this way.
+// They live in a world-writable directory because the POSIX shm/sem
+// namespace is system-global: a per-user $TMPDIR would let two users'
+// probes disagree about one global object.
+static int link_liveness_fd = -1;
+
+static std::string LinkLockFilePath(const char* which)
+{
+    std::string dir = LOCAL_LINK_DIR;
+    if (dir.empty())
+        if (const char* env = getenv("VBAM_LINK_DIR"))
+            dir = env;
+    if (dir.empty())
+        dir = "/tmp";
+    return dir + "/vbam-link" + LinkNamespaceSuffix() + which;
+}
+
+// RAII holder of the exclusive ".init" lock.
+class LinkInitLock {
+public:
+    explicit LinkInitLock(const std::string& path)
+        : path_(path)
+    {
+        fd_ = LinkLockFileAcquire(path_, 0666);
+    }
+    ~LinkInitLock()
+    {
+        if (fd_ >= 0) {
+            flock(fd_, LOCK_UN);
+            close(fd_);
+        }
+    }
+    bool held() const { return fd_ >= 0; }
+    // Delete the lock file itself, keeping the lock until destruction: a
+    // waiter then finds the path gone or replaced and starts over.
+    void Unlink()
+    {
+        if (fd_ >= 0)
+            unlink(path_.c_str());
+    }
+    LinkInitLock(const LinkInitLock&) = delete;
+    LinkInitLock& operator=(const LinkInitLock&) = delete;
+
+private:
+    std::string path_;
+    int fd_ = -1;
+};
+#endif  // POSIX named-object backend
+
+#if (defined __WIN32__ || defined _WIN32)
+// Windows has no lock files to fence InitIPC with, but a named mutex does
+// the same: held for the whole of InitIPC's role selection and object
+// creation, and for CloseIPC's teardown, so a joiner never sees a session
+// whose creator has not yet claimed slot 0 or created the handshake
+// semaphores, nor one whose last member is halfway through closing it (its
+// objects vanish with their last handle). A holder that dies leaves it
+// abandoned, which the next waiter still acquires.
+static std::string LinkInitLockName()
+{
+    return "VBA link init " + LinkNamespaceSuffix();
+}
+
+// RAII holder of the init mutex.
+class LinkInitLock {
+public:
+    explicit LinkInitLock(const std::string& name)
+    {
+        mutex_ = CreateMutexA(NULL, FALSE, name.c_str());
+        if (mutex_ != NULL) {
+            const DWORD r = WaitForSingleObject(mutex_, INFINITE);
+            held_ = (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED);
+        }
+    }
+    ~LinkInitLock()
+    {
+        if (mutex_ != NULL) {
+            if (held_)
+                ReleaseMutex(mutex_);
+            CloseHandle(mutex_);
+        }
+    }
+    bool held() const { return held_; }
+    LinkInitLock(const LinkInitLock&) = delete;
+    LinkInitLock& operator=(const LinkInitLock&) = delete;
+
+private:
+    HANDLE mutex_ = NULL;
+    bool held_ = false;
+};
+#endif  // Windows
+
+#if defined(VBAM_LINK_FILE_SHM)
+// ---------------------------------------------------------------------------
+// File-backed IPC backend (Android, macOS)
+//
+// Bionic offers none of the named POSIX IPC this code was written against:
+// shm_open()/shm_unlink() do not exist, and sem_open()/sem_close()/
+// sem_unlink() are stubs that always fail with ENOSYS. memfd_create() is
+// API 30+ and, being anonymous, cannot be found by a peer by name anyway.
+// macOS has them, but an App Sandboxed process is only allowed to use
+// names prefixed by an application-group identifier (see the
+// VBAM_LINK_FILE_SHM note at the top of the file).
+//
+// So the entire session lives in one MAP_SHARED mapping of a regular file
+// in a directory every instance resolves identically -- the app's private
+// cache dir on Android, the sandbox container's $TMPDIR or /tmp on macOS --
+// with the structural lock and the four handshake semaphores placed
+// *inside* that mapping. On Android they are process-shared unnamed
+// semaphores (sem_init(..., pshared=1, ...) futexes on the shared address);
+// on macOS they are the atomic-counter link_sem_t above. Either way every
+// existing wait/post call site keeps working untouched.
+//
+// Each participant also holds a shared flock() on the file for as long as it
+// is connected. That answers the two questions the named-IPC version got
+// from O_EXCL: "am I the first instance?" is "can I take the lock
+// exclusively?", and "am I the last one out?" is the same probe at teardown.
+// Unlike a leftover shm object, it also makes a segment abandoned by a
+// crashed instance detectable -- nobody holds the lock, so the next instance
+// reinitializes it instead of joining a dead session with every slot marked
+// taken. Role selection is serialized through a separate lock file so two
+// instances starting at once cannot both decide they are the creator.
+// ---------------------------------------------------------------------------
+
+#define VBAM_LINK_SHM_MAGIC 0x4c4b4256u  // 'VBKL'
+
+struct LinkFileShm {
+    uint32_t magic;    // written last by the creator; joiners wait to see it
+    uint32_t layout;   // sizeof(LINKDATA), so a stale file of a different
+                       // build is rejected rather than misread
+    link_sem_t lock;        // the linkmem structural lock, initial count 1
+    link_sem_t sync[4];     // the per-slot handshake semaphores, initial count 0
+    link_sem_t doorbell[4]; // transfer-start doorbells (macOS only, see below)
+    LINKDATA data;     // what linkmem points at
+};
+
+static LinkFileShm* link_file_shm = NULL;
+static int link_file_shm_fd = -1;
+// Android: the app's private dir is already ours alone. macOS: /tmp is
+// shared by every user on the machine, and the named-object backend let
+// any user's instance join (0777 objects, 0666 lock files), so keep that.
+#if defined(__APPLE__)
+static const mode_t kLinkFileShmMode = 0666;
+#else
+static const mode_t kLinkFileShmMode = 0600;
+#endif
+static bool link_file_shm_created = false;
+static std::string link_file_shm_path;
+
+#if !defined(__APPLE__)
+// The app's own cache dir, derived without any framework calls: for an
+// Android app process /proc/self/cmdline is the package name (possibly with
+// a ":subprocess" suffix), and the Android user id is the uid divided by the
+// per-user offset. Returns an empty string when we are plainly not running
+// as an app (an adb-shell binary, a test runner), whose cmdline is a path.
+static std::string AndroidAppCacheDir()
+{
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return std::string();
+
+    char cmdline[192];
+    ssize_t n = read(fd, cmdline, sizeof(cmdline) - 1);
+    close(fd);
+    if (n <= 0)
+        return std::string();
+    cmdline[n] = '\0';
+
+    char* colon = strchr(cmdline, ':');
+    if (colon != NULL)
+        *colon = '\0';
+    // A package name, not a path to an executable.
+    if (cmdline[0] == '\0' || cmdline[0] == '/' || strchr(cmdline, '.') == NULL)
+        return std::string();
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "/data/user/%d/%s/cache",
+        (int)(getuid() / 100000), cmdline);
+    return std::string(path);
+}
+#endif  // !defined(__APPLE__)
+
+static bool LinkDirUsable(const std::string& dir)
+{
+    if (dir.empty())
+        return false;
+    struct stat st;
+    if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+        return false;
+    return access(dir.c_str(), R_OK | W_OK | X_OK) == 0;
+}
+
+// Locate the backing file, preferring anything the frontend or the user
+// pointed us at. All instances must resolve this to the same path, which is
+// why the candidates are process-independent.
+static const std::string& LinkFileShmPath()
+{
+    if (!link_file_shm_path.empty())
+        return link_file_shm_path;
+
+    const char* env_dir = getenv("VBAM_LINK_DIR");
+    const char* tmp_dir = getenv("TMPDIR");
+#if defined(__APPLE__)
+    // Under the App Sandbox the process cannot touch /tmp, but $TMPDIR is
+    // the container's own temp dir, shared by every instance of this bundle
+    // (containers are per bundle id, not per process) -- exactly the peers
+    // we can link with. Outside the sandbox keep /tmp, the system-global,
+    // world-writable place the old lock files lived in, so instances run
+    // by different users (or with different $TMPDIRs) still find each
+    // other; a per-user $TMPDIR is only the fallback.
+    const bool sandboxed = getenv("APP_SANDBOX_CONTAINER_ID") != NULL;
+    const std::string candidates[] = {
+        LOCAL_LINK_DIR,
+        env_dir != NULL ? std::string(env_dir) : std::string(),
+        sandboxed && tmp_dir != NULL ? std::string(tmp_dir) : std::string(),
+        std::string("/tmp"),
+        tmp_dir != NULL ? std::string(tmp_dir) : std::string(),
+    };
+#else
+    const char* run_dir = getenv("XDG_RUNTIME_DIR");
+    const std::string candidates[] = {
+        LOCAL_LINK_DIR,
+        env_dir != NULL ? std::string(env_dir) : std::string(),
+        tmp_dir != NULL ? std::string(tmp_dir) : std::string(),
+        run_dir != NULL ? std::string(run_dir) : std::string(),
+        AndroidAppCacheDir(),
+        std::string("/data/local/tmp"),
+    };
+#endif
+
+    for (const std::string& dir : candidates) {
+        if (LinkDirUsable(dir)) {
+            // Same VBAM_LINK_NAMESPACE isolation as the named objects, so
+            // concurrent test runs (and deliberately separate sessions)
+            // never share a segment.
+            link_file_shm_path = dir + "/vbam-link" + LinkNamespaceSuffix() + ".shm";
+            break;
+        }
+    }
+    return link_file_shm_path;
+}
+
+static void LinkFileShmUnlinkFiles()
+{
+    if (link_file_shm_path.empty())
+        return;
+    unlink(link_file_shm_path.c_str());
+    // The ".lock" init fence is left to its holder (LinkFileShmClose),
+    // since only an instance holding it may delete it (see
+    // LinkLockFileAcquire).
+    // The per-slot liveness files (see LinkAliveFilePath). Only ever
+    // reached when nobody holds the session's shared lock, so no live
+    // instance can still be flock-holding one of these.
+    for (int i = 0; i < 4; i++)
+        unlink((link_file_shm_path + ".slot" + (char)('0' + i)).c_str());
+}
+
+// Release our mapping and liveness lock; the last instance out also removes
+// the backing file so a later run starts from a clean slate.
+static void LinkFileShmClose()
+{
+    if (link_file_shm != NULL) {
+        void* base = link_file_shm;
+        link_file_shm = NULL;
+        munmap(base, sizeof(LinkFileShm));
+    }
+    if (link_file_shm_fd >= 0) {
+        // Under the same init fence LinkFileShmOpen() takes, so a joiner
+        // that has already opened the file but not yet probed it cannot
+        // have the path unlinked from under it (it would otherwise become
+        // the creator of an orphaned inode nobody else can find).
+        const std::string lock_path = link_file_shm_path + ".lock";
+        int init_fd = LinkLockFileAcquire(lock_path, kLinkFileShmMode);
+        // Taking the lock exclusively can only succeed if no other instance
+        // still holds its shared lock, i.e. we really are the last one out.
+        if (flock(link_file_shm_fd, LOCK_EX | LOCK_NB) == 0) {
+            LinkFileShmUnlinkFiles();
+            if (init_fd >= 0)
+                unlink(lock_path.c_str());
+        }
+        close(link_file_shm_fd);  // also drops the flock
+        link_file_shm_fd = -1;
+        if (init_fd >= 0) {
+            flock(init_fd, LOCK_UN);
+            close(init_fd);
+        }
+    }
+    link_file_shm_created = false;
+}
+
+// Map the shared session, creating and initializing it if we are first.
+// On success link_file_shm is mapped and link_file_shm_created says which role
+// we took; on failure nothing is left open.
+static bool LinkFileShmOpen()
+{
+    const std::string& path = LinkFileShmPath();
+    if (path.empty()) {
+        fprintf(stderr,
+            "gbaLink: no writable directory for the IPC link segment; set "
+            "VBAM_LINK_DIR or use the LAN link instead\n");
+        return false;
+    }
+
+    // Serialize creator/joiner selection across instances. Best effort: if
+    // the lock file cannot be opened we still work, just with the same
+    // startup race the named-IPC backends have.
+    const std::string lock_path = path + ".lock";
+    int init_fd = LinkLockFileAcquire(lock_path, kLinkFileShmMode);
+
+    link_file_shm_fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, kLinkFileShmMode);
+    if (link_file_shm_fd < 0) {
+        fprintf(stderr, "gbaLink: cannot open %s: %s\n", path.c_str(), strerror(errno));
+        if (init_fd >= 0) {
+            flock(init_fd, LOCK_UN);
+            close(init_fd);
+        }
+        return false;
+    }
+
+    // Nobody holding a shared lock means no live peer: we are the first
+    // instance, and anything already in the file is a crashed run's corpse.
+    link_file_shm_created = flock(link_file_shm_fd, LOCK_EX | LOCK_NB) == 0;
+
+    void* map = MAP_FAILED;
+    if (link_file_shm_created) {
+        if (ftruncate(link_file_shm_fd, 0) == 0
+            && ftruncate(link_file_shm_fd, (off_t)sizeof(LinkFileShm)) == 0) {
+            map = mmap(NULL, sizeof(LinkFileShm), PROT_READ | PROT_WRITE,
+                MAP_SHARED, link_file_shm_fd, 0);
+        }
+        if (map != MAP_FAILED) {
+            LinkFileShm* shm = (LinkFileShm*)map;
+            memset(shm, 0, sizeof(*shm));
+            fchmod(link_file_shm_fd, kLinkFileShmMode); // umask-proof
+#if defined(__APPLE__)
+            link_sem_init(&shm->lock, 1);
+            for (int i = 0; i < 4; i++) {
+                link_sem_init(&shm->sync[i], 0);
+                link_sem_init(&shm->doorbell[i], 0);
+            }
+            const bool ok = true;
+#else
+            bool ok = sem_init(&shm->lock, 1, 1) == 0;
+            for (int i = 0; i < 4 && ok; i++)
+                ok = sem_init(&shm->sync[i], 1, 0) == 0;
+#endif
+            if (!ok) {
+                fprintf(stderr, "gbaLink: sem_init failed: %s\n", strerror(errno));
+                munmap(map, sizeof(LinkFileShm));
+                map = MAP_FAILED;
+            } else {
+                // Claim slot 0 before publishing. The init lock is released
+                // below, before InitIPC() goes on, so a joiner can reach the
+                // slot search while the creator is still in InitIPC(); an
+                // empty topology would hand it slot 0 as well.
+                LinkTopologyInit(&shm->data);
+                shm->layout = (uint32_t)sizeof(LINKDATA);
+                // Publish last: a joiner spins on magic, and this release
+                // store is what makes the initialized semaphores visible.
+                __atomic_store_n(&shm->magic, VBAM_LINK_SHM_MAGIC, __ATOMIC_RELEASE);
+            }
+        }
+    } else {
+        // A peer is alive, so the segment is fully initialized -- the init
+        // lock above held us behind the creator until it published magic.
+        struct stat st;
+        if (fstat(link_file_shm_fd, &st) == 0
+            && (size_t)st.st_size >= sizeof(LinkFileShm)) {
+            map = mmap(NULL, sizeof(LinkFileShm), PROT_READ | PROT_WRITE,
+                MAP_SHARED, link_file_shm_fd, 0);
+        }
+        if (map != MAP_FAILED) {
+            LinkFileShm* shm = (LinkFileShm*)map;
+            if (__atomic_load_n(&shm->magic, __ATOMIC_ACQUIRE) != VBAM_LINK_SHM_MAGIC
+                || shm->layout != (uint32_t)sizeof(LINKDATA)) {
+                fprintf(stderr, "gbaLink: %s is not a usable link segment\n", path.c_str());
+                munmap(map, sizeof(LinkFileShm));
+                map = MAP_FAILED;
+            }
+        }
+    }
+
+    if (map == MAP_FAILED) {
+        if (link_file_shm_created) {
+            LinkFileShmUnlinkFiles();
+            if (init_fd >= 0)
+                unlink(lock_path.c_str());
+        }
+        close(link_file_shm_fd);
+        link_file_shm_fd = -1;
+        link_file_shm_created = false;
+        if (init_fd >= 0) {
+            flock(init_fd, LOCK_UN);
+            close(init_fd);
+        }
+        return false;
+    }
+
+    // Downgrade to (or take) the shared lock we hold while connected. Safe
+    // to do under the init lock: no other instance can be probing for the
+    // exclusive lock right now.
+    flock(link_file_shm_fd, LOCK_SH);
+    if (init_fd >= 0) {
+        flock(init_fd, LOCK_UN);
+        close(init_fd);
+    }
+
+    link_file_shm = (LinkFileShm*)map;
+    return true;
+}
+#endif  // defined(VBAM_LINK_FILE_SHM)
+
+// ---------------------------------------------------------------------------
+// Per-slot liveness for the IPC link.
+//
+// A stalled peer must never be dropped on a timer: a real cable never times
+// out, and a GUI emulator process can legitimately stop emulating for a
+// very long time (occluded or dragged window, modal dialog, an Android app
+// sent to the background). But a peer whose PROCESS died with its linkflags
+// bit still set would otherwise hang every wait forever, so each instance
+// holds a per-slot token that its OS releases on any exit, even SIGKILL: a
+// named kernel object on Windows (it vanishes when the owning process's
+// last handle closes), an flock(2)-held file everywhere else (the lock dies
+// with the process). LinkPeerAlive() probes that token to tell "slow" from
+// "gone" without ever putting a deadline on "slow".
+#if (defined __WIN32__ || defined _WIN32)
+static HANDLE link_alive_handle = NULL;
+
+static std::string LinkAliveName(int slot)
+{
+    return "VBA link alive " + LinkNamespaceSuffix() + (char)('1' + slot);
+}
+
+static void LinkAliveAcquire(int slot)
+{
+    if (link_alive_handle == NULL)
+        link_alive_handle = CreateEventA(NULL, TRUE, FALSE, LinkAliveName(slot).c_str());
+}
+
+static void LinkAliveRelease()
+{
+    if (link_alive_handle != NULL) {
+        CloseHandle(link_alive_handle);
+        link_alive_handle = NULL;
+    }
+}
+
+static bool LinkPeerAlive(int slot)
+{
+    // The named object exists exactly while some process holds a handle to
+    // it; close the probe handle immediately so we never keep a dead
+    // peer's token alive ourselves between probes.
+    HANDLE h = OpenEventA(SYNCHRONIZE, FALSE, LinkAliveName(slot).c_str());
+    if (h != NULL) {
+        CloseHandle(h);
+        return true;
+    }
+    return false;
+}
+
+#elif defined(VBAM_LINK_NO_IPC)
+
+// No IPC session can exist, so there is never a peer to probe.
+static void LinkAliveAcquire(int)
+{
+}
+
+static void LinkAliveRelease()
+{
+}
+
+[[maybe_unused]] static bool LinkPeerAlive(int)
+{
+    return true;
+}
+
+#else  // POSIX (including Android)
+
+static int link_alive_fd = -1;
+
+static std::string LinkAliveFilePath(int slot)
+{
+#if defined(VBAM_LINK_FILE_SHM)
+    // Next to the shared mapping, so every instance resolves the same file
+    // (LinkFileShmUnlinkFiles removes these with the session).
+    return LinkFileShmPath() + ".slot" + (char)('0' + slot);
+#else
+    char which[8];
+    snprintf(which, sizeof(which), ".slot%d", slot);
+    return LinkLockFilePath(which);
+#endif
+}
+
+static void LinkAliveAcquire(int slot)
+{
+    if (link_alive_fd >= 0)
+        return;
+    link_alive_fd = open(LinkAliveFilePath(slot).c_str(),
+        O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (link_alive_fd < 0)
+        return;
+    fchmod(link_alive_fd, 0666); // umask-proof; any user's instance may probe
+    // Never blocks: slot allocation is serialized, and a previous owner's
+    // lock died with its process. On failure this slot simply has no
+    // liveness token; peers then treat it as alive and keep waiting.
+    if (flock(link_alive_fd, LOCK_EX | LOCK_NB) != 0) {
+        close(link_alive_fd);
+        link_alive_fd = -1;
+    }
+}
+
+static void LinkAliveRelease()
+{
+    if (link_alive_fd >= 0) {
+        close(link_alive_fd); // drops the flock with it
+        link_alive_fd = -1;
+    }
+}
+
+static bool LinkPeerAlive(int slot)
+{
+    // A live owner holds LOCK_EX, so a non-blocking shared probe failing
+    // proves the peer is alive, and the probe succeeding proves nobody
+    // owns the slot. Can't-tell (no file, open failure) counts as alive:
+    // better to keep waiting on a peer we cannot verify than to drop a
+    // healthy one.
+    int fd = open(LinkAliveFilePath(slot).c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return true;
+    bool dead = (flock(fd, LOCK_SH | LOCK_NB) == 0);
+    close(fd); // drops the probe lock
+    return !dead;
+}
+
+#endif  // POSIX
+
+// Acquire the linkmem structural lock, giving up after timeout_ms so a
+// crashed peer that died holding the lock cannot wedge every other
+// instance forever. Returns true only when the lock was actually taken;
+// the caller must pass that result to LinkMemUnlock so a timed-out
+// acquisition never posts a token it does not own.
+static bool LinkMemLock(int timeout_ms)
+{
+#if (defined __WIN32__ || defined _WIN32)
+    if (linkmem_lock == NULL)
+        return false;
+    return WaitForSingleObject(linkmem_lock, timeout_ms) == WAIT_OBJECT_0;
+#else
+    if (linkmem_lock == LINK_SEM_FAILED)
+        return false;
+    if (link_sem_trywait(linkmem_lock) == 0)
+        return true;
+    uint32_t start = GetTickCount();
+    while ((int)(GetTickCount() - start) < timeout_ms) {
+        struct timespec ts = { 0, 200000 }; // 0.2 ms
+        nanosleep(&ts, NULL);
+        if (link_sem_trywait(linkmem_lock) == 0)
+            return true;
+    }
+    return false;
+#endif
+}
+
+static void LinkMemUnlock(bool held)
+{
+    if (!held)
+        return;
+#if (defined __WIN32__ || defined _WIN32)
+    if (linkmem_lock != NULL)
+        ReleaseSemaphore(linkmem_lock, 1, NULL);
+#else
+    if (linkmem_lock != LINK_SEM_FAILED)
+        link_sem_post(linkmem_lock);
+#endif
+}
+
+// RAII wrapper for LinkMemLock/Unlock. Best-effort: if acquisition times
+// out, held() is false and the region proceeds unguarded (degrading to the
+// legacy racy behavior only in the crash-recovery corner) rather than
+// deadlocking the emulator.
+class LinkMemGuard {
+    bool held_;
+
+public:
+    explicit LinkMemGuard(int timeout_ms = 500) : held_(LinkMemLock(timeout_ms)) {}
+    ~LinkMemGuard() { LinkMemUnlock(held_); }
+    bool held() const { return held_; }
+    LinkMemGuard(const LinkMemGuard&) = delete;
+    LinkMemGuard& operator=(const LinkMemGuard&) = delete;
+};
 
 inline static int GetSIOMode(uint16_t siocnt, uint16_t rcnt)
 {
@@ -522,12 +1731,188 @@ inline static int GetSIOMode(uint16_t siocnt, uint16_t rcnt)
     return GP;
 }
 
+// ---------------------------------------------------------------------------
+// General-Purpose (GP) mode: RCNT[15:14] = 10 turns the four cable lines
+// SC/SD/SI/SO into 4-bit GPIO (RCNT bits 0-3 data, 4-7 direction with
+// 1 = output, bit 8 = serial IRQ on SI falling edge). Games use it to probe
+// cable/peer presence and for custom protocols. The cable drivers exchange
+// each side's committed RCNT and model the wires here.
+//
+// Wiring of a standard GBA<->GBA cable: SC<->SC and SD<->SD straight
+// through, SO and SI crossed (each side's SO drives the other side's SI).
+// All lines are pulled up: a wire nobody drives reads 1. With more than two
+// IPC instances the shared lines are the wired-AND of every driver (the
+// 2-player case degenerates to exactly the crossed cable; real >2-player GP
+// wiring through multi cables is not modeled). The socket transport is
+// 2-player-exact: slave<->slave GP state is not relayed.
+
+// Which peer pin feeds each local pin: SC<-SC, SD<-SD, SI<-SO, SO<-SI.
+static const int kGpPeerPin[4] = { 0, 1, 3, 2 };
+
+// Process-local GP session state. Deliberately not serialized in save
+// states (like linktime/transfer_direction); it resets with Init*/Close*
+// and resynchronizes on the next RCNT write or peer update.
+// Set at the first completed lan-cable transfer; cleared on teardown.
+static bool sock_session_live = false;
+// Socket slave: the ahead hold let go because the master is running
+// without transfers; set until the master's next transfer start (see
+// UpdateCableSocket).
+static bool sock_hold_released = false;
+// Socket slave: GP state frames received from the master. Outside GP mode
+// they are the master's keepalive (below); any one at all means the master
+// sends them.
+static unsigned sock_master_gp_frames = 0;
+// Socket slave, against a master that never sent a keepalive (an older
+// build): wall time without a word before the hold lets go anyway.
+static const int kSockHoldDryMs = 1000;
+// Socket master: emulated ticks since its last transfer start. Past
+// kSockKeepaliveTicks it tells the slaves it is running but has nothing to
+// send, with a GP state frame of its current RCNT: every receiver since
+// GP mode was added caches it and goes on, and a slave holding for the
+// master's next transfer lets go. Silence then means the master is not
+// running (a modal dialog, a dragged or minimized window), and the slave
+// stays frozen with it -- the synched pause, as on the IPC link.
+static int sock_master_quiet_ticks = 0;
+static bool sock_master_streamed = false;
+static const int kSockKeepaliveTicks = 4 * (TICKS_PER_SECOND / 60);
+static bool gp_prev_si = false;
+static bool gp_prev_si_valid = false; // suppresses a phantom edge on entry
+static bool gp_mode_active = false;   // last committed RCNT was GP mode
+static uint16_t gp_peer_rcnt[4];      // socket: last state received per player
+static uint16_t gp_last_sent = 0;     // socket: last state we transmitted
+static int gp_poll_ticks = 0;         // socket: receive-poll throttle
+static bool gp_socket_sent_initial = false;
+
+static void GpResetState()
+{
+    gp_prev_si = false;
+    gp_prev_si_valid = false;
+    gp_mode_active = false;
+    for (int i = 0; i < 4; i++)
+        gp_peer_rcnt[i] = 0;
+    gp_last_sent = 0;
+    gp_poll_ticks = 0;
+    gp_socket_sent_initial = false;
+}
+
+// Recompute the local input pins from the peers' published RCNT values.
+// Rewrites ONLY data bits 0-3 whose direction bit says input; output-pin
+// data, direction, IRQ-enable, and mode bits pass through untouched (an
+// output pin reads back its own latch on hardware). A peer whose published
+// RCNT is not GP mode contributes no drive -- its pins belong to its SIO
+// engine -- which is also what makes mode transitions safe: leaving GP mode
+// publishes a non-GP value and the peers stop honoring our old levels.
+static uint16_t GpMergeInputs(uint16_t my, const uint16_t* peers, int npeers)
+{
+    uint16_t out = my;
+    for (int pin = 0; pin < 4; pin++) {
+        if (my & (1 << (pin + 4)))
+            continue; // output: the latch reads back, never rewritten
+        int level = 1; // pull-up default
+        for (int p = 0; p < npeers; p++) {
+            const uint16_t pr = peers[p];
+            if ((pr >> 14) != 2)
+                continue; // peer not in GP mode: not driving
+            const int pp = kGpPeerPin[pin];
+            if (pr & (1 << (pp + 4)))
+                level &= (pr >> pp) & 1; // wired-AND of all drivers
+        }
+        out = (uint16_t)((out & ~(1 << pin)) | (level << pin));
+    }
+    return out;
+}
+
+// Commit a merged RCNT and deliver the SI falling-edge IRQ. Called only
+// from the LinkUpdate paths, never from the register-write handler: an IRQ
+// raised synchronously inside the write could be discarded by a BIOS
+// IntrWait the game is just entering (see CPURaiseSioIRQ's contract).
+static void GpCommitMerged(uint16_t merged)
+{
+    if (merged != READ16LE(&g_ioMem[COMM_RCNT]))
+        UPDATE_REG(COMM_RCNT, merged);
+
+    const bool si = (merged >> 2) & 1;
+    if ((merged & 0x0100) && !(merged & 0x40) // IRQ enabled, SI is an input
+        && gp_prev_si_valid && gp_prev_si && !si)
+        CPURaiseSioIRQ();
+    gp_prev_si = si;
+    gp_prev_si_valid = true;
+}
+
+// Peers currently attached to the IPC session, by their published RCNT.
+static int GpIpcCollectPeers(uint16_t peers[4])
+{
+    int n = 0;
+    const int f = linkmem->linkflags;
+    for (int i = 0; i < 4; i++) {
+        if (i == linkid || !(f & (1 << i)))
+            continue;
+        peers[n++] = linkmem->gp_rcnt[i];
+    }
+    return n;
+}
+
+// A CPU write to RCNT was committed; publish it to the IPC session.
+// gp_rcnt[linkid] is a single aligned word with exactly one writer (us), so
+// no LinkMemGuard -- same discipline as the per-tick lastlinktime reads.
+static void GpIpcRcntWritten(uint16_t value)
+{
+    if (!linkmem)
+        return;
+
+    linkmem->gp_rcnt[linkid] = value;
+
+    // Refresh our input pins immediately so a write-then-read sequence sees
+    // current peer state. Data bits only: no IRQ, no gp_prev_si update --
+    // edge delivery stays in the update path (see GpCommitMerged).
+    if ((value >> 14) == 2) {
+        uint16_t peers[4];
+        const int n = GpIpcCollectPeers(peers);
+        const uint16_t merged = GpMergeInputs(value, peers, n);
+        if (merged != READ16LE(&g_ioMem[COMM_RCNT]))
+            UPDATE_REG(COMM_RCNT, merged);
+    }
+}
+
+// Per-tick GP servicing for the IPC cable driver (local RCNT is GP mode).
+static void GpIpcUpdate()
+{
+    if (!linkmem)
+        return;
+
+    // GP mode has no multiplayer transfer in flight; abandon any
+    // half-finished cycle from before the mode switch. Peers' waits on
+    // linksync[] are bounded by linktimeout, so nobody blocks forever.
+    transfer_direction = 0;
+
+    uint16_t peers[4];
+    const int n = GpIpcCollectPeers(peers);
+    GpCommitMerged(GpMergeInputs(READ16LE(&g_ioMem[COMM_RCNT]), peers, n));
+}
+
 LinkMode GetLinkMode()
 {
     if (linkDriver && gba_connection_state == LINK_OK)
         return linkDriver->mode;
     else
         return LINK_DISCONNECTED;
+}
+
+// A network session whose connection dropped: the client connects to the
+// server again, and the server waits for its players to come back, until the
+// link is closed (CloseLink). Driven by CheckLinkConnection.
+static bool link_reconnecting = false;
+
+bool IsLinkReconnecting()
+{
+    return link_reconnecting && linkDriver != nullptr;
+}
+
+LinkMode GetOpenLinkMode()
+{
+    if (IsLinkReconnecting())
+        return linkDriver->mode;
+    return GetLinkMode();
 }
 
 bool GetLinkServerHost(char* const host, size_t size)
@@ -571,6 +1956,9 @@ bool GetLinkServerHost(char* const host, size_t size)
         strncpy(host, lc.serveraddr.toString().c_str(), size);
 #endif
     }
+
+    // strncpy does not NUL-terminate a source exactly `size` bytes long.
+    host[size - 1] = '\0';
 
     return true;
 }
@@ -617,7 +2005,7 @@ void EnableSpeedHacks(bool enable)
     lanlink.speed = enable;
 }
 
-void BootLink(int m_type, const char* hostAddr, int timeout, bool m_hacks, int m_numplayers)
+void BootLink(int m_type, const char* hostAddr, bool m_hacks, int m_numplayers)
 {
     (void)m_numplayers; // unused param
     if (linkDriver) {
@@ -643,7 +2031,6 @@ void BootLink(int m_type, const char* hostAddr, int timeout, bool m_hacks, int m
         }
     }
 
-    SetLinkTimeout(timeout);
     EnableSpeedHacks(m_hacks);
 
     // Init link
@@ -676,7 +2063,7 @@ ConnectionState InitLink(LinkMode mode)
         return LINK_ABORT;
 
     // Do nothing if we are already connected
-    if (GetLinkMode() != LINK_DISCONNECTED) {
+    if (GetOpenLinkMode() != LINK_DISCONNECTED) {
         systemMessage(0, N_("Error, link already connected"));
         return LINK_ERROR;
     }
@@ -695,6 +2082,13 @@ ConnectionState InitLink(LinkMode mode)
         return LINK_ERROR;
     }
 
+#ifdef _WIN32
+    // Raised before connect() so the handshake waits already run at 1 ms
+    // granularity; restored in CloseLink (every failure path below funnels
+    // through it).
+    LinkRaiseTimerResolution();
+#endif
+
     // Connect the link
     gba_connection_state = linkDriver->connect();
 
@@ -705,23 +2099,92 @@ ConnectionState InitLink(LinkMode mode)
     return gba_connection_state;
 }
 
+bool LinkOwnsNormalSio(uint16_t siocnt)
+{
+    if (!linkDriver || !linkDriver->start || gba_connection_state != LINK_OK)
+        return false;
+    if (linkDriver->mode != LINK_RFU_IPC && linkDriver->mode != LINK_RFU_SOCKET)
+        return false;
+    return GetSIOMode(siocnt, READ16LE(&g_ioMem[COMM_RCNT])) == NORMAL32;
+}
+
+// The link observer (gbaLink.h) and its clock.
+static LinkObserver link_observer = nullptr;
+static uint64_t link_observer_clock = 0;
+
+void SetLinkObserver(LinkObserver observer)
+{
+    link_observer = observer;
+    link_observer_clock = 0;
+}
+
+uint64_t GetLinkObserverClock()
+{
+    return link_observer_clock;
+}
+
+void LinkObserveWrite(uint16_t addr, uint16_t value)
+{
+    if (link_observer == nullptr)
+        return;
+    LinkObservation e = {};
+    e.kind = LINK_OBSERVED_WRITE;
+    e.clock = link_observer_clock;
+    e.addr = addr;
+    e.value = value;
+    link_observer(e);
+}
+
+// A cable transfer has just been committed to SIOCNT and SIOMULTI0-3.
+static void LinkObserveCommit()
+{
+    if (link_observer == nullptr)
+        return;
+    LinkObservation e = {};
+    e.kind = LINK_OBSERVED_COMMIT;
+    e.clock = link_observer_clock;
+    e.value = READ16LE(&g_ioMem[COMM_SIOCNT]);
+    for (int i = 0; i < 4; i++)
+        e.multi[i] = READ16LE(&g_ioMem[COMM_SIOMULTI0 + 2 * i]);
+    link_observer(e);
+}
+
+// A Game Boy byte has gone through the link: `sent` went out and `got`
+// came in, on an exchange this game clocked (gbStartLink: LINK_OBSERVED_
+// GB_EXCHANGE, `answered` false when the peer never answered and the link
+// made up 0xff) or one the peer clocked (gbLinkUpdate: LINK_OBSERVED_GB_
+// RECEIVE).
+static bool gb_exchange_answered = false;
+
+static void LinkObserveGB(LinkObservedKind kind, uint8_t sent, uint8_t got,
+    bool answered)
+{
+    if (link_observer == nullptr)
+        return;
+    LinkObservation e = {};
+    e.kind = kind;
+    e.clock = link_observer_clock;
+    e.addr = answered ? 1 : 0;
+    e.value = sent;
+    e.multi[0] = got;
+    link_observer(e);
+}
+
 void StartLink(uint16_t siocnt)
 {
-    if (!linkDriver || !linkDriver->start) {
-        // We still need to update the SIOCNT register for consistency. Some
-        // games (e.g. Digimon Racing EUR) will be stuck in an infinite loop
-        // waiting git the SIOCNT register to be updated otherwise.
-        // This mimicks the NO_LINK behavior.
-        if (siocnt & 0x80) {
-            siocnt &= 0xff7f;
-            if (siocnt & 1 && (siocnt & 0x4000)) {
-                UPDATE_REG(COMM_SIOCNT, 0xFF);
-                IF |= 0x80;
-                UPDATE_REG(0x202, IF);
-                siocnt &= 0x7f7f;
-            }
-        }
-        UPDATE_REG(COMM_SIOCNT, siocnt);
+    LinkObserveWrite(COMM_SIOCNT, siocnt);
+
+    // Only drive a real transfer once the connection is fully established.
+    // The socket connect handshake runs inside a modal dialog that pumps
+    // the wx event loop, so emuMain (hence StartLink) can fire while the
+    // link is still LINK_NEEDS_UPDATE; dispatching to the driver then would
+    // touch half-open sockets and shared state mid-handshake.
+    if (!linkDriver || !linkDriver->start || gba_connection_state != LINK_OK) {
+        // Stand-alone (no real link cable) fallback. Some games rely on
+        // SIOCNT being updated so they don't hang; the shared helper
+        // commits the write with proper hardware-side masking (also used
+        // by the NO_LINK / libretro build — see gba.cpp).
+        SioStandaloneSiocntWrite(siocnt);
         return;
     }
 
@@ -746,32 +2209,136 @@ ConnectionState ConnectLinkUpdate(char* const message, size_t size)
 
 void StartGPLink(uint16_t value)
 {
-    UPDATE_REG(COMM_RCNT, value);
+    LinkObserveWrite(COMM_RCNT, value);
 
-    if (!value)
+    // The register-commit part (RCNT masking + the multiplayer-mode SIOCNT
+    // status bits) is shared with the NO_LINK / libretro build — see
+    // SioStandaloneRcntWrite in gba.cpp.
+    value = SioStandaloneRcntWrite(value, linkid);
+
+    // Publish the committed register to cable peers before the !value
+    // early-out below: writing 0 *leaves* GP mode, and the peers must see
+    // the departure or they would keep honoring our last driven levels.
+    // (The multiplayer paths' own RCNT status writes are direct UPDATE_REGs
+    // that never come through here, so the published value always reflects
+    // the last CPU write — the correct hardware model.)
+    switch (GetLinkMode()) {
+    case LINK_CABLE_IPC:
+        GpIpcRcntWritten(value);
+        break;
+    case LINK_CABLE_SOCKET:
+        GpSocketRcntWritten(value);
+        break;
+    default:
+        break;
+    }
+
+    if (!value) {
+        gp_mode_active = false;
         return;
+    }
 
-    switch (GetSIOMode(READ16LE(&g_ioMem[COMM_SIOCNT]), value)) {
-    case MULTIPLAYER:
-        value &= 0xc0f0;
-        value |= 3;
-        if (linkid)
-            value |= 4;
-        UPDATE_REG(COMM_SIOCNT, ((READ16LE(&g_ioMem[COMM_SIOCNT]) & 0xff8b) | (linkid ? 0xcu : 8u) | (linkid << 4u)));
-        break;
+    const bool now_gp = GetSIOMode(READ16LE(&g_ioMem[COMM_SIOCNT]), value) == GP;
+    if (now_gp && !gp_mode_active)
+        gp_prev_si_valid = false; // fresh GP entry: no phantom SI edge
+    gp_mode_active = now_gp;
 
-    case GP:
-#if (defined __WIN32__ || defined _WIN32)
-        if (GetLinkMode() == LINK_RFU_IPC)
-            rfu_state = RFU_INIT;
-#endif
-        break;
+    if (now_gp && GetLinkMode() == LINK_RFU_IPC)
+        rfu_state = RFU_INIT;
+}
+
+// Deferred link teardown.
+//
+// Several socket I/O helpers (CableServer/CableClient::Recv, the GB link's,
+// and RFUClient::Recv) detect a dropped peer while they are running *inside*
+// a linkDriver->update / gbStartLink / gbLinkUpdate call. Calling CloseLink()
+// from there is re-entrant: it nulls linkDriver and disconnects the very
+// sockets the caller is about to keep touching. Instead they request a
+// close, and the real CloseLink() runs at a safe point between emulation
+// steps (top of LinkUpdate / CheckLinkConnection / the GB serial hooks).
+static bool link_close_pending = false;
+
+static void RequestLinkClose()
+{
+    link_close_pending = true;
+}
+
+// True once a disconnect has been observed, even before CloseLink() has run,
+// so an in-flight exchange bails out immediately instead of issuing another
+// socket op on a dead connection.
+static bool LinkIsClosing()
+{
+    return link_close_pending || GetLinkMode() == LINK_DISCONNECTED;
+}
+
+static void BeginLinkReconnect();
+
+static bool LinkModeReconnects(LinkMode mode)
+{
+    return mode == LINK_CABLE_SOCKET || mode == LINK_RFU_SOCKET
+        || mode == LINK_GAMEBOY_SOCKET;
+}
+
+// A dropped network session reconnects (see link_reconnecting); anything
+// else closes.
+static void ProcessDeferredLinkClose()
+{
+    if (link_close_pending) {
+        link_close_pending = false;
+        if (LinkModeReconnects(GetLinkMode()))
+            BeginLinkReconnect();
+        else
+            CloseLink();
+    }
+}
+
+// See the declaration next to kPeerAliveProbeMs for the rationale. Blocking
+// here is deliberate: it freezes this instance's emulated time so its game
+// never observes the peer's stall -- exactly what a physical cable does.
+// There is NO wall-clock ceiling on the wait: a healthy-but-stalled peer is
+// waited out indefinitely on every platform. Only a peer that left the
+// session (flag cleared) or whose process died (liveness probe) ends it.
+static bool WaitForLinkToken(int sem_index, uint8_t peer_mask)
+{
+    if (peer_mask == 0)
+        return false; // no live peers to wait for
+    const int probe_ms = linktimeout > 0 ? linktimeout : 1;
+    int since_alive_probe_ms = 0;
+    for (;;) {
+        if (WaitForSingleObject(linksync[sem_index], probe_ms) != WAIT_TIMEOUT)
+            return true;
+        if (LinkIsClosing())
+            return false;
+        if ((linkmem->linkflags & peer_mask) != peer_mask)
+            return false; // peer left the session cleanly
+        since_alive_probe_ms += probe_ms;
+        if (since_alive_probe_ms >= kPeerAliveProbeMs) {
+            since_alive_probe_ms = 0;
+            for (int slot = 0; slot < 4; slot++) {
+                if ((peer_mask & (1 << slot)) && !LinkPeerAlive(slot)) {
+                    CableTrace("ipc wait: peer %d process died, giving up",
+                        slot);
+                    return false;
+                }
+            }
+        }
     }
 }
 
 void LinkUpdate(int ticks)
 {
+    // Perform any close requested by a socket helper on the previous step,
+    // before touching linkDriver again.
+    ProcessDeferredLinkClose();
+
     if (!linkDriver || !linkDriver->update) {
+        return;
+    }
+
+    // Don't step transfers until the connection is fully established. The
+    // socket connect handshake pumps the wx event loop from a modal dialog,
+    // so this can be reached mid-handshake (state == LINK_NEEDS_UPDATE).
+    if (gba_connection_state != LINK_OK) {
         return;
     }
 
@@ -779,21 +2346,60 @@ void LinkUpdate(int ticks)
     // path as short as possible
 
     linktime += ticks;
+    link_observer_clock += (uint64_t)ticks;
 
     linkDriver->update(ticks);
+
+    // update() may have flagged a dropped peer; tear it down now, out of
+    // the driver dispatch.
+    ProcessDeferredLinkClose();
 }
+
+static void LinkReconnectStep();
+static void LinkServerCheckReturning();
 
 void CheckLinkConnection()
 {
+    ProcessDeferredLinkClose();
+    link_upnp::DeliverMessages();
+
+    if (IsLinkReconnecting()) {
+        LinkReconnectStep();
+        return;
+    }
+
+    if (lanlink.server && LinkModeReconnects(GetLinkMode()))
+        LinkServerCheckReturning();
+
     if (GetLinkMode() == LINK_CABLE_SOCKET) {
         if (linkid && !lc.transferring) {
-            lc.CheckConn();
+            // Idle probe, throttled: what it watches for -- a dead
+            // connection or the master's first start frame -- needs no
+            // frame-accurate latency, and on Windows its selector wait
+            // costs about a millisecond a call (1 ms timer granularity),
+            // which adds up across frames. Four frames of latency is
+            // still immediate by eye. The millisecond budget keeps a
+            // selector that reports an idle socket ready (Windows does)
+            // from costing the full frame receive.
+            static int idle_probe_div = 0;
+            if ((idle_probe_div++ & 3) == 0)
+                lc.CheckConn(2);
         }
     }
+
+    ProcessDeferredLinkClose();
 }
 
 void CloseLink(void)
 {
+#ifdef _WIN32
+    // Balanced with the raise in InitLink; a no-op when never raised, so
+    // it is safe ahead of the driver check below.
+    LinkRestoreTimerResolution();
+#endif
+
+    link_reconnecting = false;
+
     if (!linkDriver || !linkDriver->close) {
         return; // Nothing to do
     }
@@ -804,6 +2410,171 @@ void CloseLink(void)
     return;
 }
 
+// ---------------------------------------------------------------------------
+// Socket I/O discipline.
+//
+// The connect handshake runs fully non-blocking (it is polled from a modal
+// UI dialog every 50 ms and must never stall a tick). Once a connection is
+// established the sockets run *blocking*: an SFML blocking send() loops
+// internally until everything is written (Partial is unreachable), and every
+// receive below is guarded by a selector wait with a bounded budget so a
+// stalled peer can cost the emulator thread at most ~50 ms per call.
+
+// Every link protocol here is a request/response exchange of tiny frames
+// (4-12 bytes, thousands per second in-game). With Nagle enabled the OS
+// holds each frame until the previous one is ACKed, and the peer's delayed
+// ACK stretches that to tens of milliseconds per exchange -- on Windows the
+// classic Nagle + 200 ms delayed-ACK interaction made the LAN link crawl no
+// matter how fast both emulators ran, the socket-transport twin of the
+// 15.6 ms timer-tick crawl fixed by LinkRaiseTimerResolution. Latency beats
+// throughput on a link cable; disable Nagle on every established socket.
+static void LinkSetNoDelay(sf::TcpSocket& sock)
+{
+    const int one = 1;
+    setsockopt(sock.getNativeHandle(), IPPROTO_TCP, TCP_NODELAY,
+        (const char*)&one, sizeof(one));
+}
+
+void GetLinkSocketNoDelay(int* sockets, int* nodelay)
+{
+    *sockets = *nodelay = 0;
+    auto check = [&](sf::TcpSocket& sock) {
+        if (sock.getRemotePort() == 0) // not connected
+            return;
+        (*sockets)++;
+        int on = 0;
+#if defined(_WIN32)
+        int len = sizeof(on);
+#else
+        socklen_t len = sizeof(on);
+#endif
+        if (getsockopt(sock.getNativeHandle(), IPPROTO_TCP, TCP_NODELAY,
+                (char*)&on, &len) == 0 && on)
+            (*nodelay)++;
+    };
+    check(lanlink.tcpsocket);
+    // The cable server's slaves are [1..3], the wireless server's [1..4].
+    for (int i = 1; i <= 3; i++)
+        check(ls.tcpsocket[i]);
+    for (int i = 1; i <= 4; i++)
+        check(rfu_server.tcpsocket[i]);
+}
+
+// The canonical goodbye frame: 4 bytes, length + marker, zero padding. Sent
+// in both directions with no reply round-trip -- a dying or dead peer can't
+// be counted on to answer, and waiting for one used to block the emulator.
+static void SendGoodbye(sf::TcpSocket& sock)
+{
+    char goodbye[4] = { 4, (char)kLinkGoodbyeByte, 0, 0 };
+    (void)sock.send(goodbye, sizeof(goodbye));
+}
+
+// A failed send is the only way an idle endpoint notices a vanished peer
+// (there may be nothing to receive for a long time); flag the close here.
+static bool CheckSendResult(sf::Socket::Status st)
+{
+    if (st == sf::Socket::Status::Disconnected || st == sf::Socket::Status::Error) {
+        RequestLinkClose();
+        return false;
+    }
+    return true;
+}
+
+enum class RecvResult { Ok, Timeout, Dropped };
+
+// Read exactly len bytes, spending at most budget_ms measured from the
+// caller's budget clock (shared across several reads of one frame set).
+static RecvResult ReceiveExact(sf::TcpSocket& sock, sf::SocketSelector& sel,
+    char* buf, size_t len, sf::Clock& budget, int budget_ms)
+{
+    size_t got = 0;
+    while (got < len) {
+        const int remaining = budget_ms - (int)budget.getElapsedTime().asMilliseconds();
+        if (remaining <= 0)
+            return RecvResult::Timeout;
+        sel.clear();
+        sel.add(sock);
+        if (!sel.wait(sf::milliseconds(remaining)))
+            continue; // re-checks the budget above
+        size_t nr = 0;
+        sf::Socket::Status st = sock.receive(buf + got, len - got, nr);
+        if (st == sf::Socket::Status::Disconnected || st == sf::Socket::Status::Error)
+            return RecvResult::Dropped;
+        // NotReady is only defensive here: established sockets are blocking.
+        got += nr;
+    }
+    return RecvResult::Ok;
+}
+
+// How long the rest of a frame may take once its length byte is in.
+static const int kLinkFrameRestMs = 1000;
+
+// The rest of a frame whose length byte has arrived, on a budget of its own.
+// It used to share what was left of the budget the wait for the frame
+// started with, so a frame that arrived near the end of it -- common on a
+// link whose round trip is longer than that budget, where the replies land
+// at any point in it -- found its remaining bytes, already received, past
+// the budget whenever the process was descheduled between the two reads. A
+// timeout mid-frame leaves the stream misaligned, so that was a dropped
+// player ("Player 2 disconnected.").
+static RecvResult ReceiveFrameRest(sf::TcpSocket& sock,
+    sf::SocketSelector& sel, char* buf, size_t len)
+{
+    sf::Clock rest;
+    return ReceiveExact(sock, sel, buf, len, rest, kLinkFrameRestMs);
+}
+
+// A General-Purpose-mode state frame (see kLinkGpByte).
+static void SendGpFrame(sf::TcpSocket& sock, uint16_t rcnt)
+{
+    char frame[4] = { 4, (char)kLinkGpByte, (char)(rcnt & 0xff), (char)(rcnt >> 8) };
+    CheckSendResult(sock.send(frame, sizeof(frame)));
+}
+
+// A CPU write to RCNT was committed; publish it to the socket session.
+// Send-on-change only, and only while GP mode is involved on our side (the
+// value entering or leaving GP mode both matter to the peers); blocking
+// sends from a register write match StartCableSocket's existing behavior.
+static void GpSocketRcntWritten(uint16_t value)
+{
+    if (gba_connection_state != LINK_OK)
+        return;
+    if (value == gp_last_sent)
+        return;
+    if ((value >> 14) != 2 && (gp_last_sent >> 14) != 2)
+        return;
+
+    gp_last_sent = value;
+    if (linkid) {
+        SendGpFrame(lanlink.tcpsocket, value);
+    } else {
+        for (int i = 1; i <= lanlink.numslaves; i++)
+            SendGpFrame(ls.tcpsocket[i], value);
+    }
+}
+
+// Client-side connect handshake state (see InitSocket/ConnectUpdateSocket).
+static sf::Clock connect_clock;
+static bool client_handshake_connected = false;
+static bool connect_attempt_failed = false;
+static int32_t last_connect_attempt_ms = 0;
+// The client keeps trying to reach the server for as long as the user
+// lets it: the connect poll runs inside a cancellable progress dialog, so
+// a wall-clock deadline would only second-guess the user (who may well
+// have started the client before the server on purpose). Attempts are
+// merely paced.
+static const int kConnectRetryMs = 500;
+
+// Accumulated missed-frame time in UpdateCableSocket, kept only for
+// tracing. A stalled peer never times the link out (a real cable doesn't);
+// only a real disconnect (goodbye frame, TCP drop, failed send) ends the
+// session.
+static int missed_recv_ms = 0;
+
+// Tick accumulator for the cable slave's idle poll for the master's next
+// start frame (see UpdateCableSocket).
+static int cable_poll_ticks = 0;
+
 // Server
 CableServer::CableServer(void)
 {
@@ -811,146 +2582,282 @@ CableServer::CableServer(void)
     uint16_tinbuffer = (uint16_t*)inbuffer;
     intoutbuffer = (int32_t*)outbuffer;
     uint16_toutbuffer = (uint16_t*)outbuffer;
+    // Never let uninitialized stack/heap bytes reach the wire.
+    memset(inbuffer, 0, sizeof(inbuffer));
+    memset(outbuffer, 0, sizeof(outbuffer));
 }
 
 void CableServer::Send(void)
 {
-    if (lanlink.type == 0) { // TCP
-        outbuffer[1] = tspeed;
-        WRITE16LE(&uint16_toutbuffer[1], cable_data[0]);
-        WRITE32LE(&intoutbuffer[1], transfer_start_time_from_master);
+    outbuffer[1] = tspeed;
+    WRITE16LE(&uint16_toutbuffer[1], cable_data[0]);
+    WRITE32LE(&intoutbuffer[1], transfer_start_time_from_master);
 
-        if (lanlink.numslaves == 1) {
-            if (lanlink.type == 0) {
-                outbuffer[0] = 8;
-                (void)tcpsocket[1].send(outbuffer, 8);
-            }
-        } else if (lanlink.numslaves == 2) {
-            WRITE16LE(&uint16_toutbuffer[4], cable_data[2]);
-            if (lanlink.type == 0) {
-                outbuffer[0] = 10;
-                (void)tcpsocket[1].send(outbuffer, 10);
-                WRITE16LE(&uint16_toutbuffer[4], cable_data[1]);
-                (void)tcpsocket[2].send(outbuffer, 10);
-            }
-        } else {
-            if (lanlink.type == 0) {
-                outbuffer[0] = 12;
-                WRITE16LE(&uint16_toutbuffer[4], cable_data[2]);
-                WRITE16LE(&uint16_toutbuffer[5], cable_data[3]);
-                (void)tcpsocket[1].send(outbuffer, 12);
-                WRITE16LE(&uint16_toutbuffer[4], cable_data[1]);
-                (void)tcpsocket[2].send(outbuffer, 12);
-                WRITE16LE(&uint16_toutbuffer[5], cable_data[2]);
-                (void)tcpsocket[3].send(outbuffer, 12);
-            }
-        }
+    if (lanlink.numslaves == 1) {
+        outbuffer[0] = 8;
+        CheckSendResult(tcpsocket[1].send(outbuffer, 8));
+    } else if (lanlink.numslaves == 2) {
+        outbuffer[0] = 10;
+        WRITE16LE(&uint16_toutbuffer[4], cable_data[2]);
+        CheckSendResult(tcpsocket[1].send(outbuffer, 10));
+        WRITE16LE(&uint16_toutbuffer[4], cable_data[1]);
+        CheckSendResult(tcpsocket[2].send(outbuffer, 10));
+    } else {
+        outbuffer[0] = 12;
+        WRITE16LE(&uint16_toutbuffer[4], cable_data[2]);
+        WRITE16LE(&uint16_toutbuffer[5], cable_data[3]);
+        CheckSendResult(tcpsocket[1].send(outbuffer, 12));
+        WRITE16LE(&uint16_toutbuffer[4], cable_data[1]);
+        CheckSendResult(tcpsocket[2].send(outbuffer, 12));
+        WRITE16LE(&uint16_toutbuffer[5], cable_data[2]);
+        CheckSendResult(tcpsocket[3].send(outbuffer, 12));
     }
-    return;
 }
 
-// Receive data from all slaves to master
-void CableServer::Recv(void)
+// Receive data from all slaves to master. Returns true only when every
+// slave's frame arrived intact this call; on a timeout the caller retries
+// on its next update tick (the stream is still frame-aligned then).
+bool CableServer::Recv(void)
 {
-    int numbytes;
-    if (lanlink.type == 0) { // TCP
-        fdset.clear();
+    fdset.clear();
 
-        for (int i = 0; i < lanlink.numslaves; i++)
-            fdset.add(tcpsocket[i + 1]);
+    for (int i = 0; i < lanlink.numslaves; i++)
+        fdset.add(tcpsocket[i + 1]);
 
-        if (fdset.wait(sf::milliseconds(50)) == 0) {
-            return;
-        }
-
-        for (int i = 0; i < lanlink.numslaves; i++) {
-            numbytes = 0;
-            inbuffer[0] = 1;
-            while (numbytes < inbuffer[0]) {
-                size_t nr;
-                (void)tcpsocket[i + 1].receive(inbuffer + numbytes, inbuffer[0] - numbytes, nr);
-                numbytes += (int)nr;
-            }
-            if (inbuffer[1] == -32) {
-                char message[30];
-                snprintf(message, sizeof(message), _("Player %d disconnected."), i + 2);
-                systemScreenMessage(message);
-                outbuffer[0] = 4;
-                outbuffer[1] = -32;
-                for (i = 1; i < lanlink.numslaves; i++) {
-                    (void)tcpsocket[i].send(outbuffer, 12);
-                    size_t nr;
-                    (void)tcpsocket[i].receive(inbuffer, 256, nr);
-                    tcpsocket[i].disconnect();
-                }
-                CloseLink();
-                return;
-            }
-            cable_data[i + 1] = READ16LE(&uint16_tinbuffer[1]);
-        }
-    }
-    return;
-}
-
-void CableServer::SendGB(void)
-{
-    if (counter == 0)
-        return;
-
-    if (lanlink.type == 0) { // TCP
-        if (lanlink.numslaves == 1) {
-            if (lanlink.type == 0) {
-                (void)tcpsocket[1].send(&cable_gb_data[0], 1);
-            }
-        }
-    }
-    counter = 0;
-}
-
-// Receive data from all slaves to master
-bool CableServer::RecvGB(void)
-{
-    if (counter == 1)
+    sf::Clock budget;
+    if (fdset.wait(sf::milliseconds(50)) == 0)
         return false;
 
-    int numbytes = 0;
-    if (lanlink.type == 0) { // TCP
-        fdset.clear();
-
-        for (int i = 0; i < lanlink.numslaves; i++)
-            fdset.add(tcpsocket[i + 1]);
-
-        if (fdset.wait(sf::milliseconds(1)) == 0) {
+    for (int i = 0; i < lanlink.numslaves; i++) {
+        RecvResult r = ReceiveExact(tcpsocket[i + 1], fdset, inbuffer, 1, budget, 50);
+        if (r == RecvResult::Timeout)
+            return false; // clean frame boundary; safe to retry
+        bool dropped = (r == RecvResult::Dropped);
+        if (!dropped) {
+            // A slave frame is always 4 bytes (CableClient::Send), as is
+            // the goodbye frame; any other length byte is a protocol
+            // desync. A timeout mid-frame would leave the stream
+            // misaligned, so it counts as a drop too.
+            dropped = inbuffer[0] != 4
+                || ReceiveFrameRest(tcpsocket[i + 1], fdset, inbuffer + 1, 3) != RecvResult::Ok;
+        }
+        if (dropped || (uint8_t)inbuffer[1] == kLinkGoodbyeByte) {
+            char message[30];
+            snprintf(message, sizeof(message), _("Player %d disconnected."), i + 2);
+            systemScreenMessage(message);
+            // Tell the remaining slaves and shut the session down. No
+            // reply round-trip: a dead peer never answers, and the old
+            // blocking wait for one could hang the emulator here.
+            for (int j = 1; j <= lanlink.numslaves; j++) {
+                if (j != i + 1)
+                    SendGoodbye(tcpsocket[j]);
+                tcpsocket[j].disconnect();
+            }
+            RequestLinkClose();
             return false;
         }
+        if ((uint8_t)inbuffer[1] == kLinkGpByte) {
+            // A GP state frame racing the transfer start; cache it and
+            // re-read this slave's actual data frame (same 50 ms budget).
+            gp_peer_rcnt[i + 1] = READ16LE(&uint16_tinbuffer[1]);
+            i--;
+            continue;
+        }
+        cable_data[i + 1] = READ16LE(&uint16_tinbuffer[1]);
+    }
+    return true;
+}
 
-        for (int i = 0; i < lanlink.numslaves; i++) {
-            numbytes = 0;
-            uint8_t recv_byte = 0;
+// The Game Boy link on a socket. Every transfer is a three-byte frame: its
+// kind, a sequence number and the byte:
+//
+//   request  the side whose game clocked the transfer (internal clock,
+//            gbStartLink) sends its byte, numbered;
+//   reply    the side listening (external clock, gbLinkUpdate) answers it
+//            with its own byte and the request's number;
+//   busy     a side that is clocking itself when the other's request comes
+//            answers it so, and neither gets the other's byte: two clock
+//            masters on a real cable shift in nothing from each other.
+//
+// The numbers let a side tell its exchange's reply from one that came too
+// late for an earlier exchange (which timed out and gave its game 0xff),
+// whatever each game has done since; without them a late reply was taken
+// for the next byte's and the two games stayed a byte apart. The kinds let
+// a request be told from a reply when both games clock at once, which used
+// to hand each the other's byte (both then took the listener's part and
+// waited for each other). One peer only (numslaves == 1).
+enum : uint8_t {
+    kGBFrameRequest = 0x01,
+    kGBFrameReply = 0x02,
+    kGBFrameBusy = 0x03,
+};
 
-            size_t nr;
-            (void)tcpsocket[i + 1].receive(&recv_byte, 1, nr);
-            numbytes += (int)nr;
+static struct {
+    uint8_t rx[3];   // a frame read in part
+    size_t rx_len;
+    uint8_t seq;     // our last request's number
+} gb_link;
 
-            if (numbytes != 0)
-                counter = 1;
+static void GBLinkReset()
+{
+    gb_link.rx_len = 0;
+    gb_link.seq = 0;
+}
 
-            if (inbuffer[1] == -32) {
-                char message[30];
-                snprintf(message, sizeof(message), _("Player %d disconnected."), i + 2);
-                systemScreenMessage(message);
-                for (i = 1; i < lanlink.numslaves; i++) {
-                    tcpsocket[i].disconnect();
-                }
-                CloseLink();
-                return false;
+static sf::TcpSocket& GBLinkSocket()
+{
+    return lanlink.server ? ls.tcpsocket[1] : lanlink.tcpsocket;
+}
+
+static void GBLinkDropped()
+{
+    if (lanlink.server) {
+        systemScreenMessage(_("Player 2 disconnected."));
+        ls.tcpsocket[1].disconnect();
+    } else
+        systemScreenMessage(_("Server disconnected."));
+    RequestLinkClose();
+}
+
+static void GBLinkSend(uint8_t kind, uint8_t seq, uint8_t data)
+{
+    const uint8_t frame[3] = { kind, seq, data };
+    CheckSendResult(GBLinkSocket().send(frame, sizeof(frame)));
+}
+
+// One look for a frame, without waiting: 1 when one was read into frame,
+// 0 when none (or only part of one) has arrived, -1 when the peer is gone or
+// sent something that is not a frame. The listening side polls with this at
+// every serial tick while it has a transfer armed -- some 55 times a frame.
+// It used to go through the selector with its minimal 1 ms wait, which
+// Windows rounds up to its timer tick; even a 1 us select() costs a few
+// hundred microseconds there, and a waiting slave ran at a fraction of full
+// speed (Pokémon Crystal's Cable Club check-in timed out on the master's
+// side). A non-blocking receive costs microseconds.
+static int GBLinkPoll(uint8_t frame[3])
+{
+    if (LinkIsClosing())
+        return 0;
+    sf::TcpSocket& sock = GBLinkSocket();
+    while (gb_link.rx_len < sizeof(gb_link.rx)) {
+        size_t nr = 0;
+        sock.setBlocking(false);
+        const sf::Socket::Status status = sock.receive(gb_link.rx + gb_link.rx_len,
+            sizeof(gb_link.rx) - gb_link.rx_len, nr);
+        sock.setBlocking(true);
+        if (status == sf::Socket::Status::Done && nr > 0) {
+            gb_link.rx_len += nr;
+            continue;
+        }
+        if (status == sf::Socket::Status::Disconnected || status == sf::Socket::Status::Error)
+            return -1;
+        return 0;
+    }
+    gb_link.rx_len = 0;
+    memcpy(frame, gb_link.rx, sizeof(gb_link.rx));
+    if (frame[0] < kGBFrameRequest || frame[0] > kGBFrameBusy)
+        return -1; // a peer speaking another protocol (an older build)
+    return 1;
+}
+
+// Waits up to timeout_ms for a frame, in <= 50 ms slices so a deferred close
+// request is honored promptly even with a long user-configured timeout.
+static int GBLinkWait(int timeout_ms, uint8_t frame[3])
+{
+    sf::Clock budget;
+    sf::SocketSelector fdset;
+    for (;;) {
+        const int r = GBLinkPoll(frame);
+        if (r != 0 || LinkIsClosing())
+            return r;
+        const int left = timeout_ms - (int)budget.getElapsedTime().asMilliseconds();
+        if (left <= 0)
+            return 0;
+        fdset.clear();
+        fdset.add(GBLinkSocket());
+        (void)fdset.wait(sf::milliseconds(left < 50 ? left : 50));
+    }
+}
+
+// The clocking side's transfer: send our byte and wait for its reply. False
+// (the game gets 0xff) when none comes in time, or the peer is clocking too.
+static bool GBLinkExchange(uint8_t b, int timeout_ms, uint8_t* out)
+{
+    const uint8_t seq = ++gb_link.seq;
+    GBLinkSend(kGBFrameRequest, seq, b);
+
+    sf::Clock budget;
+    for (;;) {
+        if (LinkIsClosing())
+            return false;
+        const int left = timeout_ms - (int)budget.getElapsedTime().asMilliseconds();
+        uint8_t frame[3];
+        const int r = left > 0 ? GBLinkWait(left, frame) : GBLinkPoll(frame);
+        if (r < 0) {
+            GBLinkDropped();
+            return false;
+        }
+        if (r == 0)
+            return false; // no listener: the transfer shifts in nothing
+        switch (frame[0]) {
+        case kGBFrameReply:
+            if (frame[1] == seq) {
+                *out = frame[2];
+                return true;
             }
-            if (numbytes > 0)
-                cable_gb_data[i + 1] = recv_byte;
+            break; // an earlier exchange's, too late: not ours
+        case kGBFrameBusy:
+            if (frame[1] == seq)
+                return false; // the peer was clocking too
+            break;
+        case kGBFrameRequest:
+            // The peer clocked a transfer of its own: at the same time as
+            // ours, or earlier, while this game was not listening. Either
+            // way this side is clocking, not listening, so it gets nothing
+            // (busy). Keep waiting for ours: a peer that has gone on to
+            // listen still answers it.
+            GBLinkSend(kGBFrameBusy, frame[1], 0xff);
+            break;
         }
     }
+}
 
-    return numbytes != 0;
+// The listening side, at a serial tick with a transfer armed: answer the
+// peer's request with our byte, if one has come. Replies and busy answers
+// to our own earlier requests that come now are too late: dropped.
+static bool GBLinkListen(uint8_t b, uint8_t* out)
+{
+    for (;;) {
+        uint8_t frame[3];
+        const int r = GBLinkPoll(frame);
+        if (r < 0) {
+            GBLinkDropped();
+            return false;
+        }
+        if (r == 0)
+            return false;
+        if (frame[0] == kGBFrameRequest) {
+            GBLinkSend(kGBFrameReply, frame[1], b);
+            *out = frame[2];
+            return true;
+        }
+    }
+}
+
+// A slave's answer to a master's transfer start while this side's game has
+// the port in General-Purpose mode: its SI/SO pins are GPIO then, outside
+// the chain, and on a cable the master's transfer completes all the same
+// and reads it as 0xffff. The two games switch modes at their own pace,
+// and on two machines one is always first: GP mode handling dropped such a
+// start (the drain discarded it, and a start the per-frame probe had taken
+// was cleared by GP servicing), the master waited for a reply that never
+// came and gave this side up as gone. Advance Wars between a Mac and a PC
+// never got past its first transfer: the Mac's game was at its link screen
+// while the PC's still had the port in GP mode at boot.
+static void SendNotTakingPart(sf::TcpSocket& sock)
+{
+    const uint8_t reply[4] = { 4, (uint8_t)(linkid << 2), 0xff, 0xff };
+    CheckSendResult(sock.send(reply, sizeof(reply)));
 }
 
 // Client
@@ -961,105 +2868,110 @@ CableClient::CableClient(void)
     intoutbuffer = (int32_t*)outbuffer;
     uint16_toutbuffer = (uint16_t*)outbuffer;
     transferring = false;
+    // Never let uninitialized stack/heap bytes reach the wire.
+    memset(inbuffer, 0, sizeof(inbuffer));
+    memset(outbuffer, 0, sizeof(outbuffer));
     return;
 }
 
-void CableClient::CheckConn(void)
+// Idle-time poll for the master starting a transfer (or leaving). The
+// socket is blocking, so probe with a short selector wait first; an idle
+// frame costs ~1 ms rather than parking the emulator thread in recv().
+void CableClient::CheckConn(int budget_ms)
 {
-    size_t nr;
-    (void)lanlink.tcpsocket.receive(inbuffer, 1, nr);
-    numbytes = (int)nr;
-    if (numbytes > 0) {
-        while (numbytes < inbuffer[0]) {
-            (void)lanlink.tcpsocket.receive(inbuffer + numbytes, inbuffer[0] - numbytes, nr);
-            numbytes += (int)nr;
-        }
-        if (inbuffer[1] == -32) {
-            outbuffer[0] = 4;
-            (void)lanlink.tcpsocket.send(outbuffer, 4);
-            systemScreenMessage(_("Server disconnected."));
-            CloseLink();
-            return;
-        }
-        transferring = true;
-        transfer_start_time_from_master = 0;
-        cable_data[0] = READ16LE(&uint16_tinbuffer[1]);
-        tspeed = inbuffer[1] & 3;
-        for (int i = 1, bytes = 4; i <= lanlink.numslaves; i++)
-            if (i != linkid) {
-                cable_data[i] = READ16LE(&uint16_tinbuffer[bytes]);
-                bytes++;
-            }
-    }
-    return;
-}
-
-bool CableClient::RecvGB(void)
-{
-    if (!transferring)
-        return false;
-
     fdset.clear();
-    // old code used socket # instead of mask again
     fdset.add(lanlink.tcpsocket);
-    // old code stripped off ms again
-    if (fdset.wait(sf::milliseconds(1)) == 0) {
-        return false;
-    }
-    numbytes = 0;
-    size_t nr;
-    uint8_t recv_byte = 0;
-
-    (void)lanlink.tcpsocket.receive(&recv_byte, 1, nr);
-    numbytes += (int)nr;
-
-    if (numbytes != 0)
-        transferring = false;
-
-    if (inbuffer[1] == -32) {
-        systemScreenMessage(_("Server disconnected."));
-        CloseLink();
-        return false;
-    }
-    if (numbytes > 0)
-        cable_gb_data[0] = recv_byte;
-
-    return numbytes != 0;
-}
-
-void CableClient::SendGB()
-{
-    if (transferring)
+    // Minimal-timeout probe (sf::Time::Zero would wait forever). This runs
+    // both from the frontend's per-frame CheckLinkConnection and from the
+    // tick-throttled idle poll in UpdateCableSocket, so it must cost
+    // microseconds, not milliseconds, when nothing is pending. Windows'
+    // select() can still report an idle socket ready, so the frame receive
+    // below takes its budget from the caller: the per-frame probe asks for
+    // milliseconds, the transfer paths for the full amount.
+    if (fdset.wait(sf::microseconds(1)) == 0)
         return;
 
-    (void)lanlink.tcpsocket.send(&cable_gb_data[1], 1);
-
+    sf::Clock budget;
+    RecvResult r = ReceiveExact(lanlink.tcpsocket, fdset, inbuffer, 1, budget, budget_ms);
+    if (r == RecvResult::Timeout)
+        return;
+    bool dropped = (r == RecvResult::Dropped);
+    if (!dropped) {
+        // Master frames are 8/10/12 bytes for 1/2/3 slaves; goodbye is 4.
+        uint8_t len = (uint8_t)inbuffer[0];
+        dropped = (len != 4 && len != 8 && len != 10 && len != 12)
+            || ReceiveFrameRest(lanlink.tcpsocket, fdset, inbuffer + 1, len - 1) != RecvResult::Ok;
+    }
+    if (dropped || (uint8_t)inbuffer[1] == kLinkGoodbyeByte) {
+        systemScreenMessage(_("Server disconnected."));
+        RequestLinkClose();
+        return;
+    }
+    if ((uint8_t)inbuffer[0] == 4 && (uint8_t)inbuffer[1] == kLinkGpByte) {
+        // A GP state frame, not a transfer start; just cache it. Outside
+        // GP mode it is the master's keepalive (see kSockKeepaliveTicks).
+        gp_peer_rcnt[0] = READ16LE(&uint16_tinbuffer[1]);
+        ++sock_master_gp_frames;
+        return;
+    }
+    if ((READ16LE(&g_ioMem[COMM_RCNT]) >> 14) == 2) {
+        SendNotTakingPart(lanlink.tcpsocket);
+        return;
+    }
     transferring = true;
+    sock_hold_released = false;
+    // The master's emulated time since its previous transfer completed
+    // (CableServer::Send). This used to be zeroed here, so a 2-player
+    // slave -- which only ever learns of a start through this poll -- had
+    // nothing to pace its reply or its lead against.
+    transfer_start_time_from_master = (int32_t)READ32LE(&intinbuffer[1]);
+    cable_data[0] = READ16LE(&uint16_tinbuffer[1]);
+    tspeed = inbuffer[1] & 3;
+    CableTrace("sock[%d] CheckConn transfer detected data=%04x speed=%d",
+        linkid, cable_data[0], tspeed);
+    for (int i = 1, bytes = 4; i <= lanlink.numslaves; i++)
+        if (i != linkid) {
+            cable_data[i] = READ16LE(&uint16_tinbuffer[bytes]);
+            bytes++;
+        }
+    return;
 }
 
-void CableClient::Recv(void)
+// Receive the master's frame. Returns true only when a full frame arrived;
+// on a timeout the caller retries next tick (the stream is frame-aligned),
+// and `transferring` is deliberately left alone -- clearing it re-armed
+// CheckConn, which then re-parsed this same frame with the clock field
+// forced to zero.
+bool CableClient::Recv(void)
 {
     fdset.clear();
-    // old code used socket # instead of mask again
     fdset.add(lanlink.tcpsocket);
-    // old code stripped off ms again
-    if (fdset.wait(sf::milliseconds(50)) == 0) {
-        transferring = false;
-        return;
+    sf::Clock budget;
+    if (fdset.wait(sf::milliseconds(50)) == 0)
+        return false;
+
+    RecvResult r = ReceiveExact(lanlink.tcpsocket, fdset, inbuffer, 1, budget, 50);
+    if (r == RecvResult::Timeout)
+        return false; // clean frame boundary; safe to retry
+    bool dropped = (r == RecvResult::Dropped);
+    if (!dropped) {
+        // Master frames are 8/10/12 bytes for 1/2/3 slaves; goodbye is 4.
+        // A timeout mid-frame would leave the stream misaligned, so it
+        // counts as a drop too.
+        uint8_t len = (uint8_t)inbuffer[0];
+        dropped = (len != 4 && len != 8 && len != 10 && len != 12)
+            || ReceiveFrameRest(lanlink.tcpsocket, fdset, inbuffer + 1, len - 1) != RecvResult::Ok;
     }
-    numbytes = 0;
-    inbuffer[0] = 1;
-    size_t nr;
-    while (numbytes < inbuffer[0]) {
-        (void)lanlink.tcpsocket.receive(inbuffer + numbytes, inbuffer[0] - numbytes, nr);
-        numbytes += (int)nr;
-    }
-    if (inbuffer[1] == -32) {
-        outbuffer[0] = 4;
-        (void)lanlink.tcpsocket.send(outbuffer, 4);
+    if (dropped || (uint8_t)inbuffer[1] == kLinkGoodbyeByte) {
         systemScreenMessage(_("Server disconnected."));
-        CloseLink();
-        return;
+        RequestLinkClose();
+        return false;
+    }
+    if ((uint8_t)inbuffer[0] == 4 && (uint8_t)inbuffer[1] == kLinkGpByte) {
+        // A GP state frame, not our transfer result; cache it and retry on
+        // the next update tick (the stream is still frame-aligned).
+        gp_peer_rcnt[0] = READ16LE(&uint16_tinbuffer[1]);
+        return false;
     }
     tspeed = inbuffer[1] & 3;
     cable_data[0] = READ16LE(&uint16_tinbuffer[1]);
@@ -1070,6 +2982,7 @@ void CableClient::Recv(void)
             bytes++;
         }
     }
+    return true;
 }
 
 void CableClient::Send()
@@ -1077,24 +2990,125 @@ void CableClient::Send()
     outbuffer[0] = 4;
     outbuffer[1] = (char)(linkid << 2);
     WRITE16LE(&uint16_toutbuffer[1], cable_data[linkid]);
-    (void)lanlink.tcpsocket.send(outbuffer, 4);
+    CheckSendResult(lanlink.tcpsocket.send(outbuffer, 4));
     return;
 }
 
-static ConnectionState InitSocket()
+// The OS error left behind by the last failed socket call. The bundled SFML
+// preserves it across its own err() logging, so this is reliable right after
+// a Status::Error return.
+static int LastSocketError()
+{
+#if defined(_WIN32)
+    return WSAGetLastError();
+#else
+    return errno;
+#endif
+}
+
+static const char* SocketErrorString(int error)
+{
+#if defined(_WIN32)
+    static char buf[256];
+    if (FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL,
+                       (DWORD)error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), buf,
+                       sizeof(buf), NULL) == 0) {
+        snprintf(buf, sizeof(buf), "socket error %d", error);
+    }
+    return buf;
+#else
+    return strerror(error);
+#endif
+}
+
+static bool IsAddrInUse(int error)
+{
+#if defined(_WIN32)
+    return error == WSAEADDRINUSE;
+#else
+    return error == EADDRINUSE;
+#endif
+}
+
+static bool IsAddrNotAvail(int error)
+{
+#if defined(_WIN32)
+    return error == WSAEADDRNOTAVAIL;
+#else
+    return error == EADDRNOTAVAIL;
+#endif
+}
+
+// How long one handshake poll waits for a player to connect: the modal
+// connect dialog's poll can afford it, the per-frame poll of a reconnect
+// cannot (sf::Time::Zero would wait forever, hence a microsecond).
+static sf::Time link_handshake_wait = sf::milliseconds(150);
+
+// Start every connection attempt from a clean transfer state so a previous
+// (possibly aborted, or dropped) session can't leak stale flags into the new
+// one.
+static void ResetSocketSession()
 {
     linkid = 0;
+    link_close_pending = false;
+    transfer_direction = 0;
+    missed_recv_ms = 0;
+    lc.transferring = false;
+    sock_session_live = false;
+    sock_hold_released = false;
+    sock_master_gp_frames = 0;
+    sock_master_quiet_ticks = 0;
+    sock_master_streamed = false;
+    rfu_client.transferring = false;
+    rfu_client.unspent_frames = 0;
+    rfu_server.ResetPacing();
+    GpResetState();
 
     for (int i = 0; i < 4; i++) {
         cable_data[i] = 0xffff;
     }
 
-    for (int i = 0; i < 4; i++) {
-        cable_gb_data[i] = 0xff;
+    GBLinkReset();
+    lanlink.connectedSlaves = 0;
+}
+
+// The client's connect to the server, non-blocking: ConnectUpdateSocket and
+// ConnectUpdateRFUSocket poll it to completion. quiet leaves a synchronous
+// failure unreported, for a reconnect that keeps trying.
+static ConnectionState StartSocketClientConnect(bool quiet)
+{
+    lc.serverport = IP_LINK_PORT;
+
+    lanlink.tcpsocket.setBlocking(false);
+    sf::Socket::Status status = lanlink.tcpsocket.connect(lc.serveraddr, lc.serverport);
+
+    connect_clock.restart();
+    client_handshake_connected = false;
+    // A synchronous failure (a refused connect, an unusable address)
+    // latches for the poll loop's paced retry; NotReady means the
+    // attempt is in flight and the poll's classification takes it from
+    // there. Only a synchronous Error is fatal here.
+    connect_attempt_failed = (status == sf::Socket::Status::Disconnected
+        || status == sf::Socket::Status::Error);
+    last_connect_attempt_ms = 0;
+
+    if (status == sf::Socket::Status::Error) {
+        if (!quiet)
+            systemMessage(0, N_("Could not initiate connection to %s port %d: %s"),
+                          lc.serveraddr.toString().c_str(), (int)lc.serverport,
+                          SocketErrorString(LastSocketError()));
+        return LINK_ERROR;
     }
+    return LINK_NEEDS_UPDATE;
+}
+
+static ConnectionState InitSocket()
+{
+    ResetSocketSession();
+    link_reconnecting = false;
+    link_handshake_wait = sf::milliseconds(150);
 
     if (lanlink.server) {
-        lanlink.connectedSlaves = 0;
         // should probably use GetPublicAddress()
         //sid->ShowServerIP(sf::IpAddress::getLocalAddress());
 
@@ -1107,28 +3121,140 @@ static ConnectionState InitSocket()
             if (resolved) {
                 bind_ip = resolved.value();
             } else {
+                systemMessage(0,
+                              N_("Could not resolve link server bind address \"%s\".\nUse \"*\" to listen on all interfaces."),
+                              IP_LINK_BIND_ADDRESS.c_str());
                 return LINK_ERROR;
             }
         }
 
         if (lanlink.tcplistener.listen(IP_LINK_PORT, bind_ip) == sf::Socket::Status::Error) {
-            // Note: old code closed socket & retried once on bind failure
-            return LINK_ERROR; // FIXME: error code?
+            int error = LastSocketError();
+
+            // A non-local bind address, typically the peer's IP typed into
+            // the Server IP field: fall back to listening on all interfaces.
+            if (IsAddrNotAvail(error) && bind_ip.toInteger() != 0) {
+                systemMessage(0,
+                              N_("Bind address \"%s\" is not a local address; listening on all interfaces instead."),
+                              IP_LINK_BIND_ADDRESS.c_str());
+
+                if (lanlink.tcplistener.listen(IP_LINK_PORT, sf::IpAddress{0}) != sf::Socket::Status::Error) {
+                    link_upnp::OnServerListening(IP_LINK_PORT, "*");
+                    return LINK_NEEDS_UPDATE;
+                }
+
+                error = LastSocketError();
+            }
+
+            if (IsAddrInUse(error)) {
+                systemMessage(0,
+                              N_("Port %d is already in use by another program (or another emulator instance acting as server).\nClose it or change the link port."),
+                              (int)IP_LINK_PORT);
+            } else {
+                systemMessage(0, N_("Failed to start link server on port %d: %s"),
+                              (int)IP_LINK_PORT, SocketErrorString(error));
+            }
+
+            return LINK_ERROR;
         } else {
+            // Forward the port on the router, in the background.
+            link_upnp::OnServerListening(IP_LINK_PORT, IP_LINK_BIND_ADDRESS);
             return LINK_NEEDS_UPDATE;
         }
     } else {
-        lc.serverport = IP_LINK_PORT;
+        // Non-blocking connect, polled to completion from the modal
+        // progress dialog, which stays responsive and cancellable.
+        return StartSocketClientConnect(false);
+    }
+}
 
-        lanlink.tcpsocket.setBlocking(false);
-        sf::Socket::Status status = lanlink.tcpsocket.connect(lc.serveraddr, lc.serverport);
-
-        if (status == sf::Socket::Status::Error || status == sf::Socket::Status::Disconnected) {
-            return LINK_ERROR;
+// A socket client's connect, until it is established: true while it is
+// still in flight (or being retried), false once it is up. Shared by the
+// cable and Game Boy client and the wireless adapter's: a receive() on a
+// connect still in flight fails (WSAENOTCONN on Windows), which read as the
+// server dropping the client whenever the connect took longer than a
+// loopback one, as it does across any real network.
+static bool ClientConnectPending(char* const message, size_t size)
+{
+    if (client_handshake_connected)
+        return false;
+#if defined(_WIN32)
+    // Classify the attempt with writability. A connect still in
+    // flight is the only kind that is not writable, and it is the
+    // only reliable signal on Windows: getpeername() reports
+    // success for a connect in flight, and recv() fails with
+    // WSAENOTCONN both while the SYN is being retransmitted and
+    // after a refused connect, so neither can tell the states
+    // apart. A connect whose port is not listening yet keeps
+    // retransmitting its SYN and lands when the server comes up,
+    // so an attempt in flight is simply left alone.
+    //
+    // Once resolved, a MSG_PEEK recv separates success -- data,
+    // or WSAEWOULDBLOCK with none yet, and nothing consumed, so
+    // the server's handshake packet stays intact for the receive
+    // below -- from failure (WSAENOTCONN), which the paced retry
+    // restarts.
+    SOCKET handle = (SOCKET)lanlink.tcpsocket.getNativeHandle();
+    fd_set wset;
+    FD_ZERO(&wset);
+    FD_SET(handle, &wset);
+    struct timeval tv0 = { 0, 0 };
+    if (select(0, nullptr, &wset, nullptr, &tv0) > 0
+            && FD_ISSET(handle, &wset)) {
+        char probe;
+        int pr = ::recv(handle, &probe, 1, MSG_PEEK);
+        if (pr > 0
+                || (pr == SOCKET_ERROR
+                    && WSAGetLastError() == WSAEWOULDBLOCK)) {
+            client_handshake_connected = true;
+            LinkSetNoDelay(lanlink.tcpsocket);
         } else {
-            return LINK_NEEDS_UPDATE;
+            // Resolved and failed (or closed by the peer): latch
+            // the failure so the paced retry restarts it.
+            connect_attempt_failed = true;
         }
     }
+#else
+    // getpeername() succeeds only once the TCP connection is
+    // ESTABLISHED -- the one platform where it is trustworthy;
+    // the Windows branch above works around it reporting success
+    // for a connect still in flight.
+    if (lanlink.tcpsocket.getRemoteAddress().has_value()) {
+        client_handshake_connected = true;
+        LinkSetNoDelay(lanlink.tcpsocket);
+    }
+#endif
+    if (!client_handshake_connected) {
+        // No deadline here: the user is watching a cancellable
+        // progress dialog, so how long to keep trying is their
+        // call, not a timer's.
+        const int32_t elapsed = (int32_t)connect_clock.getElapsedTime().asMilliseconds();
+
+        // A refused attempt (server not listening yet) reports
+        // its error exactly once, on the next socket op
+        // (ECONNREFUSED -> Error; later probes degrade to
+        // ENOTCONN -> Disconnected, which also means "still
+        // connecting" on macOS). Latch the failure and retry the
+        // connect, throttled, so starting the client first works.
+        // Windows latches failures in the classification above
+        // instead: its recv() cannot tell a dead socket from one
+        // whose connect is still in flight.
+#if !defined(_WIN32)
+        char probe;
+        size_t nr = 0;
+        if (lanlink.tcpsocket.receive(&probe, 1, nr) == sf::Socket::Status::Error)
+            connect_attempt_failed = true;
+#endif
+        if (connect_attempt_failed && elapsed - last_connect_attempt_ms >= kConnectRetryMs) {
+            last_connect_attempt_ms = elapsed;
+            connect_attempt_failed = false;
+            (void)lanlink.tcpsocket.connect(lc.serveraddr, lc.serverport);
+        }
+
+        snprintf(message, size, N_("Connecting to server..."));
+        return true;
+    }
+    return false;
 }
 
 static ConnectionState ConnectUpdateSocket(char* const message, size_t size)
@@ -1139,26 +3265,25 @@ static ConnectionState ConnectUpdateSocket(char* const message, size_t size)
         sf::SocketSelector fdset;
         fdset.add(lanlink.tcplistener);
 
-        if (fdset.wait(sf::milliseconds(150))) {
+        if (fdset.wait(link_handshake_wait)) {
             uint16_t nextSlave = (uint16_t)(lanlink.connectedSlaves + 1);
 
             sf::Socket::Status st = lanlink.tcplistener.accept(ls.tcpsocket[nextSlave]);
 
-            if (st == sf::Socket::Status::Error) {
-                for (int j = 1; j < nextSlave; j++)
-                    ls.tcpsocket[j].disconnect();
-
-                snprintf(message, size, N_("Network error."));
-                newState = LINK_ERROR;
-            } else {
+            // Anything but a completed accept just means "no new client
+            // this tick"; treating it as fatal (or counting a dead socket
+            // as a connected slave) broke the whole session.
+            if (st == sf::Socket::Status::Done) {
+                LinkSetNoDelay(ls.tcpsocket[nextSlave]);
                 sf::Packet packet;
                 packet << nextSlave << lanlink.numslaves;
 
-                (void)ls.tcpsocket[nextSlave].send(packet);
-
-                snprintf(message, size, N_("Player %d connected"), nextSlave);
-
-                lanlink.connectedSlaves++;
+                if (ls.tcpsocket[nextSlave].send(packet) == sf::Socket::Status::Done) {
+                    snprintf(message, size, N_("Player %d connected"), nextSlave);
+                    lanlink.connectedSlaves++;
+                } else {
+                    ls.tcpsocket[nextSlave].disconnect();
+                }
             }
         }
 
@@ -1174,6 +3299,8 @@ static ConnectionState ConnectUpdateSocket(char* const message, size_t size)
             newState = LINK_OK;
         }
     } else {
+        if (ClientConnectPending(message, size))
+            return LINK_NEEDS_UPDATE;
 
         sf::Packet packet;
         sf::Socket::Status status = lanlink.tcpsocket.receive(packet);
@@ -1187,26 +3314,31 @@ static ConnectionState ConnectUpdateSocket(char* const message, size_t size)
                 uint16_t receivedId, receivedSlaves;
                 packet >> receivedId >> receivedSlaves;
 
-                if (packet) {
-                    linkid = receivedId;
-                    lanlink.numslaves = receivedSlaves;
-
-                    snprintf(message, size, N_("Connected as #%d, Waiting for %d players to join"),
-                        linkid + 1, lanlink.numslaves - linkid);
+                if (!packet || !IsValidClientTopology(receivedId, receivedSlaves)) {
+                    snprintf(message, size, N_("Invalid link server response."));
+                    lanlink.tcpsocket.disconnect();
+                    return LINK_ERROR;
                 }
+
+                linkid = receivedId;
+                lanlink.numslaves = receivedSlaves;
+
+                snprintf(message, size, N_("Connected as #%d, Waiting for %d players to join"),
+                    linkid + 1, lanlink.numslaves - linkid);
             } else {
                 bool gameReady;
                 packet >> gameReady;
 
                 if (packet && gameReady) {
+                    // Established sockets run blocking from here on: every
+                    // receive is selector-guarded (see ReceiveExact), and a
+                    // blocking send can't return Partial. Left non-blocking,
+                    // the transfer loops spun on NotReady at 100% CPU.
+                    lanlink.tcpsocket.setBlocking(true);
                     newState = LINK_OK;
                     snprintf(message, size, N_("All players joined."));
                 }
             }
-
-            sf::SocketSelector fdset;
-            fdset.add(lanlink.tcpsocket);
-            (void)fdset.wait(sf::milliseconds(150));
         }
     }
 
@@ -1217,6 +3349,16 @@ void StartCableSocket(uint16_t value)
 {
     switch (GetSIOMode(value, READ16LE(&g_ioMem[COMM_RCNT]))) {
     case MULTIPLAYER: {
+        if (!linkid && lanlink.numslaves == 0) {
+        // No session peer: nothing is attached, so this is the bare
+        // console. Registers take the stand-alone hardware masking, and
+        // a lone master's Multi transfer never completes -- SD reads low
+        // with no other unit driving it, so the start bit stays busy and
+        // no serial IRQ fires (the suite's Multi timing tests
+        // encode exactly this as their bare-hardware timeout).
+        SioStandaloneSiocntWrite(value);
+        break;
+        }
         bool start = (value & 0x80) && !linkid && !transfer_direction;
         // clear start, seqno, si (RO on slave, start = pulse on master)
         value &= 0xff4b;
@@ -1228,9 +3370,25 @@ void StartCableSocket(uint16_t value)
                 value |= READ16LE(&g_ioMem[COMM_SIOCNT]) & 4;
         }
         if (start) {
+            // linktime overflows negative after ~128 s of emulated idle; a
+            // negative published clock would still work (the slave's gate
+            // passes trivially) but destroys the pacing semantics, so
+            // normalize before publishing.
+            if (linktime < 0)
+                linktime = 0;
+            // One keepalive ahead of the first transfer, so the slaves
+            // know from the start that this master sends them.
+            if (!sock_master_streamed) {
+                sock_master_streamed = true;
+                for (int i = 1; i <= lanlink.numslaves; i++)
+                    SendGpFrame(ls.tcpsocket[i], READ16LE(&g_ioMem[COMM_RCNT]));
+            }
+            sock_master_quiet_ticks = 0;
             cable_data[0] = READ16LE(&g_ioMem[COMM_SIODATA8]);
             transfer_start_time_from_master = linktime;
             tspeed = value & 3;
+            CableTrace("sock[%d] master start data=%04x speed=%d start_time=%d",
+                linkid, cable_data[0], tspeed, transfer_start_time_from_master);
             (void)ls.Send();
             transfer_direction = RECEIVING;
             linktime = 0;
@@ -1258,17 +3416,260 @@ void StartCableSocket(uint16_t value)
     case NORMAL32:
     case UART:
     default:
-        UPDATE_REG(COMM_SIOCNT, value);
+        // No cable-driver transfer exists for these modes: behave as a
+        // dangling cable (hardware-masked register commit; the
+        // cycle-accurate kSchedSio event drives completion).
+        SioStandaloneSiocntWrite(value);
         break;
     }
 }
 
+// Drain any frames pending on one peer socket while we are in GP mode. GP
+// state frames update the cache; a goodbye or dropped connection tears the
+// session down (mirroring CableServer/CableClient::Recv); anything else is
+// stale multiplayer traffic from before a mode switch -- parsed to its full
+// length and discarded so the stream stays frame-aligned. peer_index is the
+// peer's player id (server caches slave i at [i], the client caches the
+// server at [0]). Returns false when the link is going down.
+static bool GpSocketDrainOne(sf::TcpSocket& sock, int peer_index)
+{
+    sf::SocketSelector sel;
+    for (;;) {
+        sel.clear();
+        sel.add(sock);
+        // A real (minimal) timeout: sf::Time::Zero means wait forever.
+        if (!sel.wait(sf::microseconds(1)))
+            return true;
+
+        sf::Clock budget;
+        char buf[16];
+        RecvResult r = ReceiveExact(sock, sel, buf, 1, budget, 50);
+        if (r == RecvResult::Timeout)
+            return true; // clean frame boundary; drained again next poll
+        bool dropped = (r == RecvResult::Dropped);
+        if (!dropped) {
+            const uint8_t len = (uint8_t)buf[0];
+            dropped = (len != 4 && len != 8 && len != 10 && len != 12)
+                || ReceiveFrameRest(sock, sel, buf + 1, len - 1) != RecvResult::Ok;
+        }
+        if (dropped || (uint8_t)buf[1] == kLinkGoodbyeByte) {
+            if (linkid) {
+                systemScreenMessage(_("Server disconnected."));
+            } else {
+                char message[30];
+                snprintf(message, sizeof(message), _("Player %d disconnected."), peer_index + 1);
+                systemScreenMessage(message);
+                for (int j = 1; j <= lanlink.numslaves; j++) {
+                    if (j != peer_index)
+                        SendGoodbye(ls.tcpsocket[j]);
+                    ls.tcpsocket[j].disconnect();
+                }
+            }
+            RequestLinkClose();
+            return false;
+        }
+        if ((uint8_t)buf[1] == kLinkGpByte)
+            gp_peer_rcnt[peer_index] = (uint16_t)((uint8_t)buf[2] | ((uint16_t)(uint8_t)buf[3] << 8));
+        else if (linkid && (uint8_t)buf[0] != 4)
+            SendNotTakingPart(sock); // a master's start: see there
+        // else: a slave's late reply from before a mode switch; discarded
+    }
+}
+
+// Per-tick GP servicing for the socket cable driver (local RCNT is in GP
+// mode). 2-player-exact; the server does not relay slave<->slave GP state.
+static void GpSocketUpdate(int ticks)
+{
+    // GP mode has no multiplayer transfer in flight; clear the machinery so
+    // a half-finished cycle from before the mode switch can't resume, and
+    // never let GP quiescence accumulate toward the link-death timeout.
+    transfer_direction = SENDING;
+    lc.transferring = false;
+    missed_recv_ms = 0;
+
+    // State committed before the connection existed (or while the connect
+    // dialog was still up) was never transmitted; publish it once.
+    if (!gp_socket_sent_initial) {
+        gp_socket_sent_initial = true;
+        GpSocketRcntWritten(READ16LE(&g_ioMem[COMM_RCNT]));
+    }
+
+    // Throttle the receive poll: LinkUpdate runs every instruction batch,
+    // and even a minimal selector wait per call would swamp the emulator.
+    gp_poll_ticks += ticks;
+    if (gp_poll_ticks >= (int)(TICKS_PER_FRAME / 4)) {
+        gp_poll_ticks = 0;
+        if (linkid) {
+            if (!GpSocketDrainOne(lanlink.tcpsocket, 0))
+                return;
+        } else {
+            for (int i = 1; i <= lanlink.numslaves; i++)
+                if (!GpSocketDrainOne(ls.tcpsocket[i], i))
+                    return;
+        }
+    }
+
+    GpCommitMerged(GpMergeInputs(READ16LE(&g_ioMem[COMM_RCNT]),
+                                 linkid ? gp_peer_rcnt : gp_peer_rcnt + 1,
+                                 linkid ? 1 : lanlink.numslaves));
+}
+
+// Socket-mode flavor of the ahead-throttle nap for the lan cable client --
+// the network counterpart of the IPC transfer-start doorbell. Two
+// differences from the blind LinkAheadThrottleStep. (1) The nap waits on
+// the client's own socket, so the master's next transfer interrupts it
+// immediately (over sockets the transfer data itself is the bell; there is
+// no shared memory to ring through); on wake the caller polls at once
+// instead of waiting out the emulated-tick poll cadence, which a blind nap
+// starved to one look every ~70 quanta of wall time. (2) The caller tracks
+// consecutive dry quanta: several in a row mean there is no live transfer
+// stream to pace against (idle map screen, boot), so the hold is released
+// instead of burning the whole nap budget against dead air -- the failure
+// that froze a lan client for ~10 s after connecting (advancing ~64 ticks
+// per 1 ms nap) and then let it race unthrottled once the budget died,
+// while the server ran full speed.
+static bool LinkAheadThrottleStepSocket(bool* woke_by_data)
+{
+    *woke_by_data = false;
+    if (ahead_throttle_budget_us <= 0)
+        return false;
+    ahead_throttle_budget_us -= 1000;
+    *woke_by_data = lc.WaitData(1);
+    return true;
+}
+
 static void UpdateCableSocket(int ticks)
 {
-    (void)ticks; // unused param
-    if (linkid && transfer_direction == SENDING && lc.transferring && linktime >= transfer_start_time_from_master) {
+    if ((READ16LE(&g_ioMem[COMM_RCNT]) >> 14) == 2) {
+        GpSocketUpdate(ticks);
+        return;
+    }
+
+    // Master between transfers: the keepalive (see kSockKeepaliveTicks).
+    if (!linkid && sock_master_streamed && transfer_direction != RECEIVING) {
+        sock_master_quiet_ticks += ticks;
+        if (sock_master_quiet_ticks >= kSockKeepaliveTicks) {
+            sock_master_quiet_ticks = 0;
+            for (int i = 1; i <= lanlink.numslaves; i++)
+                SendGpFrame(ls.tcpsocket[i], READ16LE(&g_ioMem[COMM_RCNT]));
+        }
+    }
+
+    if (linkid && transfer_direction == SENDING) {
+        // linktime overflows negative after ~128 s of emulated time without
+        // a transfer; a negative clock deadlocks the send gate below until
+        // it wraps back positive (~128 s later). Pokémon reaches the Cable
+        // Club minutes into a session, so this window is hit in normal
+        // play, not just in pathological cases.
+        if (linktime < 0) {
+            CableTrace("sock[%d] idle-overflow clamp (linktime<0)", linkid);
+            linktime = 0;
+        }
+
+        // Between transfers, poll for the master's next start frame here
+        // rather than only in the frontend's once-per-frame
+        // CheckLinkConnection: a master chaining several transfers per
+        // frame off its timer interrupt (Pokémon clocks its whole command
+        // block back-to-back) outruns a 60 Hz poll unrecoverably.
+        if (!lc.transferring) {
+            cable_poll_ticks += ticks;
+            // Only poll for the master's next start frame while a session
+            // is actually live (sock_session_live is set once a transfer
+            // has completed). An idle client -- a game that never opens
+            // the link -- would otherwise pay 64 selector waits a frame
+            // forever, and Windows' select() costs about a millisecond
+            // per call: the client crawled at ~15 fps against an idle
+            // server while the same game ran free on the server side.
+            // The per-frame CheckLinkConnection probe still notices the
+            // master's first start frame within a frame.
+            if (cable_poll_ticks >= (int)(TICKS_PER_FRAME / 64)
+                && sock_session_live) {
+                cable_poll_ticks = 0;
+                lc.CheckConn();
+            }
+            if (!lc.transferring) {
+                // Between transfers, hold a slave that ran several frames
+                // ahead of the master's transfer stream (see
+                // kMaxLinkClockAheadTicks). The hold naps on the socket so
+                // the master's next start wakes us instantly (see
+                // LinkAheadThrottleStepSocket).
+                // Hard pacing, socket flavor: once a session is live, a
+                // client more than the clock-ahead cap past the master's
+                // stream BLOCKS on its socket -- zero emulation -- until the
+                // master's next transfer arrives. A sleep-and-continue nap
+                // creeps (~64 ticks per quantum), and against a paused
+                // master the creep walks the game into its quiet-vblank
+                // desync; blocking holds the client frozen (the synched
+                // pause) and doubles as the turbo lock. Escapes: data from
+                // the master (the socket is the doorbell), link teardown or
+                // mode exit, or a dead connection noticed by the periodic
+                // CheckConn.
+                // Only while this side's game is still servicing the link
+                // (serial IRQ enabled): a game that closed it -- Pokémon
+                // after a battle -- has nothing to keep in step with.
+                // And only while the master is streaming: a running game
+                // can go quiet with the link open (Pokémon back in the
+                // Cable Club room waits on its partner without transfers),
+                // and holding the slave then deadlocks both. The master's
+                // keepalive tells the two apart: it comes only from a
+                // master that is running without transfers, and the hold
+                // then lets go until the master's next transfer; a master
+                // that sends nothing at all is stalled, and the slave
+                // stays frozen with it. Against a master too old to send
+                // keepalives the hold lets go after kSockHoldDryMs of
+                // silence instead, as it cannot tell.
+                if (linktime > kMaxLinkClockAheadTicks
+                    && sock_session_live && !sock_hold_released
+                    && (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000)) {
+                    int dry = 0;
+                    sf::Clock quiet;
+                    while (!LinkIsClosing() && !lc.transferring
+                           && GetLinkMode() == LINK_CABLE_SOCKET) {
+                        bool woke_by_data = false;
+                        if (!LinkAheadThrottleStepSocket(&woke_by_data))
+                            break;
+                        ahead_throttle_budget_us += 1000;
+                        if (woke_by_data) {
+                            const unsigned gp_before = sock_master_gp_frames;
+                            cable_poll_ticks = 0;
+                            lc.CheckConn();
+                            dry = 0;
+                            quiet.restart();
+                            if (!lc.transferring
+                                && sock_master_gp_frames != gp_before) {
+                                sock_hold_released = true; // keepalive
+                                break;
+                            }
+                        } else if (sock_master_gp_frames == 0
+                                   && quiet.getElapsedTime().asMilliseconds()
+                                       >= kSockHoldDryMs) {
+                            sock_hold_released = true;
+                            break;
+                        } else if ((++dry & 511) == 0) {
+                            lc.CheckConn();
+                        }
+                    }
+                }
+                if (!lc.transferring)
+                    return;
+                sock_session_live = true;
+            }
+            ahead_throttle_budget_us = kAheadThrottleBudgetUs;
+        }
+    }
+
+    if (linkid && transfer_direction == SENDING && lc.transferring) {
+        // Pace our reply to the master's inter-transfer gap, but never
+        // wait out a clock desync bigger than the cap: past it the master
+        // is only serving dead air waiting for our reply.
+        if (transfer_start_time_from_master - linktime > kMaxLinkClockLagTicks)
+            linktime = transfer_start_time_from_master;
+        if (linktime < transfer_start_time_from_master)
+            return;
         cable_data[linkid] = READ16LE(&g_ioMem[COMM_SIODATA8]);
 
+        CableTrace("sock[%d] slave latch data=%04x linktime=%d start_time=%d",
+            linkid, cable_data[linkid], linktime, transfer_start_time_from_master);
         (void)lc.Send();
         UPDATE_REG(COMM_SIODATA32_L, cable_data[0]);
         UPDATE_REG(COMM_SIOCNT, READ16LE(&g_ioMem[COMM_SIOCNT]) | 0x80);
@@ -1276,49 +3677,272 @@ static void UpdateCableSocket(int ticks)
         linktime = 0;
     }
 
+    if (linkid && lanlink.numslaves == 1 && transfer_direction == RECEIVING
+        && linktime >= trtimeend[0][tspeed]) {
+        // 2-player slave: nothing more travels on the wire for this
+        // transfer -- SIOMULTI0 was committed at send time from the
+        // master's start frame and SIOMULTI1 is our own word -- so complete
+        // at the hardware transfer time and go idle. The old code parked in
+        // Recv() until the *next* start frame arrived, which delayed the
+        // last serial IRQ of every burst by a whole frame and turned any
+        // master-side lull into 50 ms emulation stalls that accumulated
+        // missed_recv_ms into a bogus "Link timeout." The next start frame
+        // is picked up by the tick-throttled poll above. 3-4 player
+        // sessions keep the pipelined path below: the other slaves' words
+        // genuinely travel in the master's next frame.
+        if (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000)
+            CPURaiseSioIRQ();
+
+        UPDATE_REG(COMM_SIOCNT, (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0xff0f) | (linkid << 4));
+        transfer_direction = SENDING;
+        linktime -= trtimeend[0][tspeed];
+
+        UPDATE_REG(COMM_SIOMULTI1, cable_data[1]);
+        // Absent slots read back 0xffff on hardware.
+        UPDATE_REG(COMM_SIOMULTI2, 0xffff);
+        UPDATE_REG(COMM_SIOMULTI3, 0xffff);
+        lc.transferring = false;
+        missed_recv_ms = 0;
+        // The session is live from the first completed transfer on. This
+        // used to be set only where the idle poll above itself detected a
+        // start -- and that poll, like the ahead hold, runs only once the
+        // session is live, so a slave that learned of every transfer from
+        // the frontend's throttled per-frame probe never got either: one
+        // transfer per probe (four frames), and no pacing at all.
+        sock_session_live = true;
+        CableTrace("sock[%d] commit M0=%04x M1=%04x M2=ffff M3=ffff irq=%d",
+            linkid, READ16LE(&g_ioMem[COMM_SIOMULTI0]), cable_data[1],
+            (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000) ? 1 : 0);
+        LinkObserveCommit();
+        return;
+    }
+
     if (transfer_direction == RECEIVING && linktime >= trtimeend[lanlink.numslaves - 1][tspeed]) {
-        if (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000) {
-            IF |= 0x80;
-            UPDATE_REG(0x202, IF);
+        // Commit the transfer (IRQ, SIOCNT, SIOMULTI) only when the peer
+        // frames actually arrived. The old code committed unconditionally,
+        // publishing the *previous* transfer's cable_data as this one's
+        // result on any 50 ms hiccup -- a silent, undetectable desync.
+        // On a miss, stay in RECEIVING and retry next update, forever: a
+        // real cable never times out, and a stalled peer (occluded or
+        // dragged window, coalesced timers, an Android app backgrounded)
+        // only freezes progress -- the stream is still frame-aligned when
+        // it comes back. A peer that actually DIED is caught by the TCP
+        // layer instead (goodbye frame or Dropped status in
+        // Recv/CheckSendResult), so no wall-clock budget is needed on any
+        // platform.
+        bool received;
+        if (linkid) {
+            lc.transferring = true;
+            received = lc.Recv();
+        } else {
+            received = ls.Recv(); // Receive data from all of the slaves
         }
+
+        if (!received) {
+            if (LinkIsClosing())
+                return; // drop already flagged; CloseLink runs after update
+            missed_recv_ms += 50;
+            CableTrace("sock[%d] recv miss (missed_recv_ms=%d)", linkid,
+                missed_recv_ms);
+            return;
+        }
+        missed_recv_ms = 0;
+
+        if (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000)
+            CPURaiseSioIRQ();
 
         UPDATE_REG(COMM_SIOCNT, (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0xff0f) | (linkid << 4));
         transfer_direction = SENDING;
         linktime -= trtimeend[lanlink.numslaves - 1][tspeed];
 
-        if (linkid) {
-            lc.transferring = true;
-            lc.Recv();
-        } else {
-            ls.Recv(); // Receive data from all of the slaves
-        }
         UPDATE_REG(COMM_SIOMULTI1, cable_data[1]);
         UPDATE_REG(COMM_SIOMULTI2, cable_data[2]);
         UPDATE_REG(COMM_SIOMULTI3, cable_data[3]);
+        CableTrace("sock[%d] commit M0=%04x M1=%04x M2=%04x M3=%04x irq=%d",
+            linkid, READ16LE(&g_ioMem[COMM_SIOMULTI0]), cable_data[1],
+            cable_data[2], cable_data[3],
+            (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000) ? 1 : 0);
+        LinkObserveCommit();
     }
 }
 
 static void CloseSocket()
 {
+    // The GB byte stream has no framing, so the -32 goodbye marker used by
+    // the GBA protocol would be read back as transfer data; GB peers detect
+    // the plain TCP disconnect instead.
+    bool send_goodbye = GetLinkMode() != LINK_GAMEBOY_SOCKET;
+
     if (linkid) {
-        char outbuffer[4];
-        outbuffer[0] = 4;
-        outbuffer[1] = -32;
-        if (lanlink.type == 0)
-            (void)lanlink.tcpsocket.send(outbuffer, 4);
+        if (send_goodbye)
+            SendGoodbye(lanlink.tcpsocket);
     } else {
-        char outbuffer[12];
-        int i;
-        outbuffer[0] = 12;
-        outbuffer[1] = -32;
-        for (i = 1; i <= lanlink.numslaves; i++) {
-            if (lanlink.type == 0) {
-                (void)ls.tcpsocket[i].send(outbuffer, 12);
-            }
+        for (int i = 1; i <= lanlink.numslaves; i++) {
+            if (send_goodbye)
+                SendGoodbye(ls.tcpsocket[i]);
             ls.tcpsocket[i].disconnect();
         }
     }
     lanlink.tcpsocket.disconnect();
+
+    // Free the listening port and any RFU per-slave sockets. These used to
+    // leak: the listener kept the link port bound for the whole process
+    // lifetime, and RFU server sessions leaked their slave sockets.
+    lanlink.tcplistener.close();
+    link_upnp::OnServerClosed();
+    for (int i = 1; i <= 4; i++)
+        rfu_server.tcpsocket[i].disconnect();
+    lanlink.connectedSlaves = 0;
+    GpResetState();
+}
+
+// Reconnecting a dropped network session.
+//
+// A dropped connection (TCP reset or close, goodbye frame, failed send, a
+// frame that makes no sense) used to close the link, and the players had
+// to start it again by hand on both sides. Now the session stays open: the
+// client connects to the server again, paced like the first connect, and
+// the server keeps listening and takes its players back through the same
+// handshake as at the start. It goes on until the link is closed (Stop
+// Link, another ROM, quitting). The games run unlinked meanwhile, as with
+// the cable pulled out.
+
+// Paces a client's new handshake after one failed.
+static sf::Clock reconnect_clock;
+static bool reconnect_restart_pending = false;
+
+static sf::TcpSocket& LinkSlaveSocket(int i)
+{
+    return linkDriver && linkDriver->mode == LINK_RFU_SOCKET
+        ? rfu_server.tcpsocket[i] : ls.tcpsocket[i];
+}
+
+static void BeginLinkReconnect()
+{
+    const bool server = lanlink.server;
+
+    if (server) {
+        // Every player goes back through the handshake, so the ones still
+        // connected are let go too: they reconnect at once.
+        for (int i = 1; i <= 3; i++)
+            ls.tcpsocket[i].disconnect();
+        for (int i = 1; i <= 4; i++)
+            rfu_server.tcpsocket[i].disconnect();
+    } else {
+        lanlink.tcpsocket.disconnect();
+    }
+
+    ResetSocketSession();
+    GpResetState();
+    link_reconnecting = true;
+    link_handshake_wait = sf::microseconds(1);
+    gba_connection_state = LINK_NEEDS_UPDATE;
+
+    if (server) {
+        systemScreenMessage(_("Link lost; waiting for the players to reconnect..."));
+    } else {
+        systemScreenMessage(_("Link lost; reconnecting to the server..."));
+        reconnect_restart_pending = StartSocketClientConnect(true) == LINK_ERROR;
+        reconnect_clock.restart();
+    }
+    CableTrace("reconnect: link lost (%s)", server ? "server" : "client");
+}
+
+// One poll of the reconnect, from CheckLinkConnection (once a frame).
+static void LinkReconnectStep()
+{
+    if (reconnect_restart_pending) {
+        if (reconnect_clock.getElapsedTime().asMilliseconds() < kConnectRetryMs)
+            return;
+        reconnect_clock.restart();
+        lanlink.tcpsocket.disconnect();
+        ResetSocketSession();
+        reconnect_restart_pending = StartSocketClientConnect(true) == LINK_ERROR;
+        if (reconnect_restart_pending)
+            return;
+    }
+
+    char message[128] = "";
+    const ConnectionState state = linkDriver->connectUpdate(message, sizeof(message));
+    if (message[0]) {
+        static char last[128];
+        if (strcmp(last, message) != 0) {
+            snprintf(last, sizeof(last), "%s", message);
+            CableTrace("reconnect: %s", message);
+        }
+    }
+    if (state == LINK_OK) {
+        link_reconnecting = false;
+        link_handshake_wait = sf::milliseconds(150);
+        gba_connection_state = LINK_OK;
+        systemScreenMessage(lanlink.server ? _("All players reconnected.")
+                                           : _("Reconnected to the server."));
+    } else if (state != LINK_NEEDS_UPDATE) {
+        // The server let us go mid-handshake (it was still noticing the
+        // drop, or it is full): start over, paced.
+        CableTrace("reconnect: handshake failed, starting over");
+        gba_connection_state = LINK_NEEDS_UPDATE;
+        reconnect_restart_pending = true;
+        reconnect_clock.restart();
+    }
+}
+
+// Whether a player's connection is still up, as far as can be told without
+// reading from it: a peer that closed or reset it has left something to
+// read that says so.
+static bool LinkSocketAlive(sf::TcpSocket& sock)
+{
+#if defined(macintosh)
+    (void)sock;
+    return true; // the MacTCP layer cannot peek
+#else
+    const auto handle = sock.getNativeHandle();
+    char probe;
+#if defined(_WIN32)
+    fd_set rset;
+    FD_ZERO(&rset);
+    FD_SET(handle, &rset);
+    struct timeval tv0 = { 0, 0 };
+    if (select(0, &rset, nullptr, nullptr, &tv0) <= 0)
+        return true; // nothing to read
+    return ::recv(handle, &probe, 1, MSG_PEEK) > 0;
+#else
+    const ssize_t n = ::recv(handle, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n < 0)
+        return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+    return n > 0;
+#endif
+#endif
+}
+
+// A server whose players are all connected gets a new connection: one of
+// them coming back from a drop the server has not noticed, as it does not
+// while the link is idle (nothing is sent to fail). Checked twice a second;
+// a dead player's connection sends the session into the reconnect, and a
+// connection that is no player's own is turned away.
+static void LinkServerCheckReturning()
+{
+    static sf::Clock check_clock;
+    if (check_clock.getElapsedTime().asMilliseconds() < 500)
+        return;
+    check_clock.restart();
+
+    sf::SocketSelector sel;
+    sel.add(lanlink.tcplistener);
+    if (!sel.wait(sf::microseconds(1)))
+        return;
+    sf::TcpSocket newcomer;
+    if (lanlink.tcplistener.accept(newcomer) != sf::Socket::Status::Done)
+        return;
+    newcomer.disconnect();
+
+    for (int i = 1; i <= lanlink.numslaves; i++) {
+        if (!LinkSocketAlive(LinkSlaveSocket(i))) {
+            RequestLinkClose();
+            ProcessDeferredLinkClose();
+            return;
+        }
+    }
 }
 
 // call this to clean up crashed program's shared state
@@ -1326,12 +3950,44 @@ static void CloseSocket()
 // this may be necessary under MSW as well, but I wouldn't know how
 void CleanLocalLink()
 {
-#if !(defined __WIN32__ || defined _WIN32)
-    shm_unlink("/" LOCAL_LINK_NAME);
-    for (int i = 0; i < 4; i++) {
-        linkevent[sizeof(linkevent) - 2] = '1' + i;
-        sem_unlink(linkevent);
+#if defined(VBAM_LINK_FILE_SHM)
+    // Everything lives in one file, so dropping it clears the whole session.
+    // Only do that when no instance is still attached, otherwise the peers
+    // that remain would keep running against a mapping nobody can find.
+    const std::string& path = LinkFileShmPath();
+    if (path.empty())
+        return;
+    int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        LinkFileShmUnlinkFiles();
+    close(fd);
+#elif !(defined __WIN32__ || defined _WIN32) && !defined(VBAM_LINK_NO_IPC)
+    // Crash recovery is automatic these days -- InitIPC sweeps a dead
+    // session's leftovers once nobody holds the liveness lock -- so this
+    // manual escape hatch only sweeps when it can prove no instance is
+    // attached; unguarded, it used to nuke a *live* session's IPC.
+    // Under ".init", like InitIPC and CloseIPC, so the lock files can go too.
+    LinkInitLock init_lock(LinkLockFilePath(".init"));
+    int fd = open(LinkLockFilePath(".flock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        shm_unlink(LinkShmName().c_str());
+        for (int i = 0; i < 4; i++) {
+            sem_unlink(LinkSemName(i).c_str());
+            sem_unlink(LinkDoorbellName(i).c_str());
+        }
+        sem_unlink(LinkLockSemName().c_str());
+        if (init_lock.held()) {
+            unlink(LinkLockFilePath(".flock").c_str());
+            for (int i = 0; i < 4; i++)
+                unlink(LinkAliveFilePath(i).c_str());
+            init_lock.Unlink();
+        }
     }
+    close(fd);
 #endif
 }
 
@@ -1448,8 +4104,7 @@ static void JoyBusUpdate(int ticks)
         // Generate SIO interrupt if we can
         if (((cmd == JOY_CMD_RESET) || (cmd == JOY_CMD_READ) || (cmd == JOY_CMD_WRITE))
             && (READ16LE(&g_ioMem[COMM_JOYCNT]) & JOYCNT_INT_ENABLE)) {
-            IF |= 0x80;
-            UPDATE_REG(0x202, IF);
+            CPURaiseSioIRQ();
         }
 
         lastcommand = 0;
@@ -1462,11 +4117,29 @@ static void JoyBusShutdown()
     dol = NULL;
 }
 
-#define MAX_CLIENTS lanlink.numslaves + 1
+#define MAX_CLIENTS (lanlink.numslaves + 1)
+
+// One queued packet of a peer's, into the receive ring. The sender's id
+// indexes the five-player tables when the game takes the packet (0x26), so
+// one out of range from a broken or hostile peer is given its own player's:
+// it can no longer write past them. (The length is a byte and the packet
+// holds 255 words: it cannot overrun.)
+static void RFUReadQueued(sf::Packet& packet, rfu_datarec& rec, int from)
+{
+    packet >> rec.len;
+    for (int k = 0; k < rec.len; k++)
+        packet >> rec.data[k];
+    packet >> rec.gbaid;
+    if (!packet || rec.gbaid >= MAX_CLIENTS)
+        rec.gbaid = (uint8_t)from;
+}
 
 // Server
 RFUServer::RFUServer(void)
 {
+    // Nobody has declared themselves host yet; without this the "is host"
+    // flag serialized to every client was an indeterminate stack value.
+    current_host = 0;
     for (int j = 0; j < 5; j++)
         rfu_data.rfu_signal[j] = 0;
 }
@@ -1502,7 +4175,9 @@ sf::Packet& RFUServer::Serialize(sf::Packet& packet, int slave)
         }
     }
 
-    packet << linktime; // Synchronise clocks by setting slave clock to master clock
+    // Synchronise clocks by setting slave clock to master clock. Sent as
+    // int32_t: int is not one of Packet's types where int32_t is long.
+    packet << static_cast<int32_t>(linktime);
     return packet;
 }
 
@@ -1524,14 +4199,8 @@ void RFUServer::DeSerialize(sf::Packet& packet, int slave)
             packet >> rfu_data.rfu_is_host[i];
             packet >> num_data_sent;
 
-            for (int j = rfu_data.rfu_listback[i]; j <= (rfu_data.rfu_listback[i] + num_data_sent); j++) {
-                packet >> rfu_data.rfu_datalist[i][j & 0xff].len;
-
-                for (int k = 0; k < rfu_data.rfu_datalist[i][j & 0xff].len; k++)
-                    packet >> rfu_data.rfu_datalist[i][j & 0xff].data[k];
-
-                packet >> rfu_data.rfu_datalist[i][j & 0xff].gbaid;
-            }
+            for (int j = rfu_data.rfu_listback[i]; j <= (rfu_data.rfu_listback[i] + num_data_sent); j++)
+                RFUReadQueued(packet, rfu_data.rfu_datalist[i][j & 0xff], slave);
 
             rfu_data.rfu_listback[i] = (rfu_data.rfu_listback[i] + num_data_sent) & 0xff;
         }
@@ -1540,64 +4209,60 @@ void RFUServer::DeSerialize(sf::Packet& packet, int slave)
 
 void RFUServer::Send(void)
 {
-    if (lanlink.type == 0) { // TCP
+    // One fresh packet per slave: Serialize() appends to the packet it is
+    // given, so reusing one packet sent slave 2 a copy of slave 1's frame
+    // followed by its own (and slave 3 all three).
+    for (int i = 1; i <= lanlink.numslaves && i <= 3; i++) {
         sf::Packet packet;
-        if (lanlink.numslaves == 1) {
-            if (lanlink.type == 0) {
-                (void)tcpsocket[1].send(Serialize(packet, 1));
-            }
-        } else if (lanlink.numslaves == 2) {
-            if (lanlink.type == 0) {
-                (void)tcpsocket[1].send(Serialize(packet, 1));
-                (void)tcpsocket[2].send(Serialize(packet, 2));
-            }
-        } else {
-            if (lanlink.type == 0) {
-                (void)tcpsocket[1].send(Serialize(packet, 1));
-                (void)tcpsocket[2].send(Serialize(packet, 2));
-                (void)tcpsocket[3].send(Serialize(packet, 3));
-            }
-        }
+        if (tcpsocket[i].send(Serialize(packet, i)) == sf::Socket::Status::Done)
+            lead[i]++;
     }
 }
+
+// The most frames the server runs ahead of a slave, about four frames of
+// the game's: the exchanges come every 3000 cycles.
+static const int RFU_SOCKET_MAX_LEAD = 4 * 280896 / 3000;
 
 // Receive data from all slaves to master
 void RFUServer::Recv(void)
 {
-    //int numbytes;
-    if (lanlink.type == 0) { // TCP
-        fdset.clear();
-
-        for (int i = 0; i < lanlink.numslaves; i++)
-            fdset.add(tcpsocket[i + 1]);
-
-        //bool all_ready = false;
-        //while (!all_ready)
-        //{
-        //	fdset.wait(sf::milliseconds(1));
-        //	int count = 0;
-        //	for (int sl = 0; sl < lanlink.numslaves; sl++)
-        //	{
-        //		if (fdset.isReady(tcpsocket[sl + 1]))
-        //			count++;
-        //	}
-        //	if (count == lanlink.numslaves)
-        //		all_ready = true;
-        //}
-
-        for (int i = 0; i < lanlink.numslaves; i++) {
+    for (int i = 1; i <= lanlink.numslaves && i <= 3; i++) {
+        tcpsocket[i].setBlocking(false);
+        // Every frame that has arrived (see RFUClient::Recv). A client runs
+        // an exchange, and sends a frame, for each of the server's, so the
+        // frames the server is owed say how far ahead it is. Nothing held
+        // it back before: when it got the CPU and its client did not, it
+        // ran seconds of the game ahead, the client's data reached its game
+        // that late, and the game's RFU library gave the session up. Past
+        // the lead it waits for the client, as long as a client waits for
+        // it (RFUClient::Recv), which leaves room for an Internet link's
+        // round trip of up to about 60 ms before the game slows.
+        bool waited = false;
+        for (;;) {
             sf::Packet packet;
-            tcpsocket[i + 1].setBlocking(false);
-            sf::Socket::Status status = tcpsocket[i + 1].receive(packet);
-            if (status == sf::Socket::Status::Disconnected) {
+            sf::Socket::Status status = tcpsocket[i].receive(packet);
+            if (status == sf::Socket::Status::Disconnected || status == sf::Socket::Status::Error) {
                 char message[30];
-                snprintf(message, sizeof(message), _("Player %d disconnected."), i + 1);
+                snprintf(message, sizeof(message), _("Player %d disconnected."), i);
                 systemScreenMessage(message);
-                //tcpsocket[i + 1].disconnect();
-                //CloseLink();
-                //return;
+                RequestLinkClose();
+                return;
             }
-            DeSerialize(packet, i + 1);
+            // Only deserialize a fully-received packet. The old code ran
+            // DeSerialize even on a partial/failed receive, writing
+            // garbage over rfu_data for that slave.
+            if (status == sf::Socket::Status::Done) {
+                DeSerialize(packet, i);
+                if (lead[i] > 0)
+                    lead[i]--;
+                continue;
+            }
+            if (lead[i] <= RFU_SOCKET_MAX_LEAD || waited)
+                break;
+            fdset.clear();
+            fdset.add(tcpsocket[i]);
+            if (fdset.wait(sf::milliseconds(166)) == 0)
+                waited = true; // a stalled client: the game goes on
         }
     }
 }
@@ -1661,20 +4326,17 @@ void RFUClient::DeSerialize(sf::Packet& packet)
             packet >> rfu_data.rfu_is_host[i];
             packet >> num_data_sent;
 
-            for (int j = rfu_data.rfu_listback[i]; j <= (rfu_data.rfu_listback[i] + num_data_sent); j++) {
-                packet >> rfu_data.rfu_datalist[i][j & 0xff].len;
-
-                for (int k = 0; k < rfu_data.rfu_datalist[i][j & 0xff].len; k++)
-                    packet >> rfu_data.rfu_datalist[i][j & 0xff].data[k];
-
-                packet >> rfu_data.rfu_datalist[i][j & 0xff].gbaid;
-            }
+            for (int j = rfu_data.rfu_listback[i]; j <= (rfu_data.rfu_listback[i] + num_data_sent); j++)
+                RFUReadQueued(packet, rfu_data.rfu_datalist[i][j & 0xff], 0);
 
             rfu_data.rfu_listback[i] = (rfu_data.rfu_listback[i] + num_data_sent) & 0xff;
         }
     }
 
-    packet >> linktime; // Synchronise clocks by setting slave clock to master clock
+    // Synchronise clocks by setting slave clock to master clock
+    int32_t master_linktime = 0;
+    packet >> master_linktime;
+    linktime = master_linktime;
 }
 
 void RFUClient::Send()
@@ -1683,28 +4345,75 @@ void RFUClient::Send()
     (void)lanlink.tcpsocket.send(Serialize(packet));
 }
 
+// Deserializes every server frame that has arrived; returns how many, or
+// -1 once the server is gone.
+static int RFUClientTakeFrames(RFUClient& client)
+{
+    int frames = 0;
+    for (;;) {
+        sf::Packet packet;
+        sf::Socket::Status status = lanlink.tcpsocket.receive(packet);
+        if (status == sf::Socket::Status::Disconnected || status == sf::Socket::Status::Error) {
+            systemScreenMessage(_("Server disconnected."));
+            RequestLinkClose();
+            return -1;
+        }
+        if (status != sf::Socket::Status::Done)
+            return frames; // partial / not ready: nothing more yet
+        client.DeSerialize(packet);
+        frames++;
+    }
+}
+
+// One exchange's worth of the server. The client runs an exchange per frame
+// of the server's, and waits for one when it has none in hand, so the two
+// games keep the same pace (the server waits in turn for a client that
+// falls behind: RFUServer::Recv). The data of every frame that has arrived
+// is taken in at once, though: taking one frame per exchange made a burst
+// of them (a stall, an Internet link's jitter) a backlog that the data
+// queued behind, reaching the game seconds late, and the game's RFU
+// library gave the session up.
 void RFUClient::Recv(void)
 {
     if (rfu_data.numgbas < 2)
         return;
 
-    fdset.clear();
-    // old code used socket # instead of mask again
     lanlink.tcpsocket.setBlocking(false);
-    fdset.add(lanlink.tcpsocket);
-    if (fdset.wait(sf::milliseconds(166)) == 0) {
-        systemScreenMessage(_("Server timed out."));
-        //transferring = false;
-        //return;
-    }
-    sf::Packet packet;
-    sf::Socket::Status status = lanlink.tcpsocket.receive(packet);
-    if (status == sf::Socket::Status::Disconnected) {
-        systemScreenMessage(_("Server disconnected."));
-        CloseLink();
+    int frames = RFUClientTakeFrames(*this);
+    if (frames < 0)
         return;
+    unspent_frames += frames;
+    if (unspent_frames == 0) {
+        // Wait for a whole frame, not its first bytes: a frame split across
+        // TCP segments wakes the wait with part of it, and returning then
+        // ran the exchange without the server's data, as if none had come.
+        sf::Clock budget;
+        for (;;) {
+            const int32_t left = 166 - budget.getElapsedTime().asMilliseconds();
+            fdset.clear();
+            fdset.add(lanlink.tcpsocket);
+            if (left <= 0 || fdset.wait(sf::milliseconds(left)) == 0) {
+                // No data within the window. Bail instead of falling
+                // through to receive(): the old code deserialized an
+                // unfilled packet, which wrote zeros over rfu_data and
+                // corrupted the RFU state. Rate-limit the message; on a
+                // slow link this fired every 166 ms.
+                static sf::Clock timeout_message_clock;
+                if (timeout_message_clock.getElapsedTime().asMilliseconds() > 3000) {
+                    timeout_message_clock.restart();
+                    systemScreenMessage(_("Server timed out."));
+                }
+                return;
+            }
+            frames = RFUClientTakeFrames(*this);
+            if (frames < 0)
+                return;
+            if (frames > 0)
+                break;
+        }
+        unspent_frames += frames;
     }
-    DeSerialize(packet);
+    unspent_frames--;
 }
 
 static ConnectionState ConnectUpdateRFUSocket(char* const message, size_t size)
@@ -1715,25 +4424,27 @@ static ConnectionState ConnectUpdateRFUSocket(char* const message, size_t size)
         sf::SocketSelector fdset;
         fdset.add(lanlink.tcplistener);
 
-        if (fdset.wait(sf::milliseconds(150))) {
-            int nextSlave = lanlink.connectedSlaves + 1;
+        if (fdset.wait(link_handshake_wait)) {
+            // uint16_t to match the client's `packet >> receivedId`; as an
+            // int this serialized 4 bytes where the client read 2, so the
+            // client parsed id 0 and never finished the handshake.
+            uint16_t nextSlave = (uint16_t)(lanlink.connectedSlaves + 1);
 
             sf::Socket::Status st = lanlink.tcplistener.accept(rfu_server.tcpsocket[nextSlave]);
 
-            if (st == sf::Socket::Status::Error) {
-                for (int j = 1; j < nextSlave; j++)
-                    rfu_server.tcpsocket[j].disconnect();
-
-                snprintf(message, size, N_("Network error."));
-                newState = LINK_ERROR;
-            } else {
+            // Anything but a completed accept just means "no new client
+            // this tick".
+            if (st == sf::Socket::Status::Done) {
+                LinkSetNoDelay(rfu_server.tcpsocket[nextSlave]);
                 sf::Packet packet;
                 packet << nextSlave << lanlink.numslaves;
 
-                (void)rfu_server.tcpsocket[nextSlave].send(packet);
-
-                snprintf(message, size, N_("Player %d connected"), nextSlave);
-                lanlink.connectedSlaves++;
+                if (rfu_server.tcpsocket[nextSlave].send(packet) == sf::Socket::Status::Done) {
+                    snprintf(message, size, N_("Player %d connected"), nextSlave);
+                    lanlink.connectedSlaves++;
+                } else {
+                    rfu_server.tcpsocket[nextSlave].disconnect();
+                }
             }
         }
 
@@ -1750,6 +4461,8 @@ static ConnectionState ConnectUpdateRFUSocket(char* const message, size_t size)
             newState = LINK_OK;
         }
     } else {
+        if (ClientConnectPending(message, size))
+            return LINK_NEEDS_UPDATE;
 
         sf::Packet packet;
         lanlink.tcpsocket.setBlocking(false);
@@ -1759,18 +4472,26 @@ static ConnectionState ConnectUpdateRFUSocket(char* const message, size_t size)
             snprintf(message, size, N_("Network error."));
             newState = LINK_ERROR;
         } else if (status == sf::Socket::Status::Done) {
+            // First completed receive proves the connection is established
+            // (and survives any connect retry, which swaps the underlying
+            // socket handle).
+            LinkSetNoDelay(lanlink.tcpsocket);
 
             if (linkid == 0) {
                 uint16_t receivedId, receivedSlaves;
                 packet >> receivedId >> receivedSlaves;
 
-                if (packet) {
-                    linkid = receivedId;
-                    lanlink.numslaves = receivedSlaves;
-
-                    snprintf(message, size, N_("Connected as #%d, Waiting for %d players to join"),
-                        linkid + 1, lanlink.numslaves - linkid);
+                if (!packet || !IsValidClientTopology(receivedId, receivedSlaves)) {
+                    snprintf(message, size, N_("Invalid link server response."));
+                    lanlink.tcpsocket.disconnect();
+                    return LINK_ERROR;
                 }
+
+                linkid = receivedId;
+                lanlink.numslaves = receivedSlaves;
+
+                snprintf(message, size, N_("Connected as #%d, Waiting for %d players to join"),
+                    linkid + 1, lanlink.numslaves - linkid);
             } else {
                 bool gameReady;
                 packet >> gameReady;
@@ -1783,7 +4504,7 @@ static ConnectionState ConnectUpdateRFUSocket(char* const message, size_t size)
 
             sf::SocketSelector fdset;
             fdset.add(lanlink.tcpsocket);
-            (void)fdset.wait(sf::milliseconds(150));
+            (void)fdset.wait(link_handshake_wait);
         }
     }
 
@@ -1810,8 +4531,7 @@ static void StartRFUSocket(uint16_t value)
         if ((value & 0x5080) == (SIO_TRANS_32BIT | SIO_IRQ_ENABLE | SIO_TRANS_START)) { //0x5083 //game tried to send wireless command but w/o the adapter
             if (READ16LE(&g_ioMem[COMM_SIOCNT]) & SIO_IRQ_ENABLE) //IRQ Enable
             {
-                IF |= 0x80; //Serial Communication
-                UPDATE_REG(0x202, IF); //Interrupt Request Flags / IRQ Acknowledge
+                CPURaiseSioIRQ(); //Serial Communication
             }
             value &= ~SIO_TRANS_START; //Start bit.7 reset //may cause the game to retry sending again
             value |= SIO_TRANS_FLAG_SEND_DISABLE; //SO bit.3 set automatically upon transfer completion
@@ -1825,7 +4545,13 @@ static void StartRFUSocket(uint16_t value)
     switch (GetSIOMode(value, READ16LE(&g_ioMem[COMM_RCNT]))) {
     case NORMAL8:
         rfu_polarity = 0;
-        UPDATE_REG(COMM_SIOCNT, value);
+        SioStandaloneSiocntWrite(value);
+        return;
+    case MULTIPLAYER:
+    case UART:
+        // The wireless adapter does not participate in Multi or UART
+        // mode: bare-console stand-alone semantics.
+        SioStandaloneSiocntWrite(value);
         return;
         break;
     case NORMAL32:
@@ -1853,6 +4579,9 @@ static void StartRFUSocket(uint16_t value)
                 rfu_transfer_end = 256;
 
             uint16_t siodata_h = READ16LE(&g_ioMem[COMM_SIODATA32_H]);
+            RfuTrace("sock st=%d out=%08X cnt=%04X cmd=%02X pol=%d",
+                rfu_state, READ32LE(&g_ioMem[COMM_SIODATA32_L]), value,
+                rfu_cmd, rfu_polarity);
             switch (rfu_state) {
             case RFU_INIT:
                 if (READ32LE(&g_ioMem[COMM_SIODATA32_L]) == 0xb0bb8001) {
@@ -1970,6 +4699,13 @@ static void StartRFUSocket(uint16_t value)
                             // on MarioGolfAdv lobby(might be due to leftover data when switching from host to join mode at the same time?)
                             rfu_id = (uint16_t)rfu_masterdata[0];
                             gbaid = (rfu_id - 0x61f1) >> 3;
+                            // The id is a room's that a peer broadcast:
+                            // one that names no player is ours (no join),
+                            // not an index past the player tables.
+                            if (gbaid < 0 || gbaid >= rfu_data.numgbas || gbaid >= 5) {
+                                gbaid = linkid;
+                                rfu_id = (uint16_t)((linkid << 3) + 0x61f1);
+                            }
                             rfu_idx = rfu_id;
                             gbaidx = gbaid;
                             rfu_lastcmd2 = 0;
@@ -1992,6 +4728,7 @@ static void StartRFUSocket(uint16_t value)
                             rfu_numclients = 0;
                             rfu_data.rfu_is_host[linkid] = 0; //to prevent both GBAs from acting as Host and thinking both of them have Client?
                             rfu_data.rfu_q[linkid] = 0; //to prevent leftover data from previous session received immediately in the new session
+                            [[fallthrough]];
                         case 0x1d: // no visible difference
                             rfu_data.rfu_is_host[linkid] = 0;
                             memset(rfu_masterdata, 0, sizeof(rfu_data.rfu_broadcastdata[linkid]));
@@ -2115,6 +4852,7 @@ static void StartRFUSocket(uint16_t value)
                             rfu_data.rfu_listfront[linkid] = 0;
                             rfu_data.rfu_listback[linkid] = 0;
                             rfu_data.rfu_q[linkid] = 0; //to prevent leftover data from previous session received immediately in the new session
+                            [[fallthrough]];
                         case 0x1b: //host, might reset some data? may be used in the middle of host<->client communication w/o causing clients to dc?
                             rfu_data.rfu_broadcastdata[linkid][0] = 0; //0 may cause player unable to join in pokemon union room?
                             rfu_cmd ^= 0x80;
@@ -2145,6 +4883,7 @@ static void StartRFUSocket(uint16_t value)
 
                         case 0x3d: // init/reset rfu data
                             rfu_initialized = false;
+                            [[fallthrough]];
                         case 0x10: // init/reset rfu data
                             if (linkid != gbaid) { //(rfu_data.numgbas >= 2)
                                 rfu_data.rfu_is_host[gbaid] &= ~(1 << linkid); //rfu_data.rfu_request[gbaid] = 0;
@@ -2196,11 +4935,19 @@ static void StartRFUSocket(uint16_t value)
                                     if (qdata_len == 0 && ctr == 0)
                                         ok = true; //0-size data
 
-                                    //if (ok) //next data is not a duplicate of currently unprocessed data
-                                    if (rfu_qrecv_broadcast_data_len < 2 || qdata_len > 1) {
-                                        if (rfu_qrecv_broadcast_data_len > 1) { //stop here if next data is different than currently unprocessed non-ping data
-                                            //break;
-                                        }
+                                    // As the IPC path does: a packet that
+                                    // differs from the one in hand is left
+                                    // queued for the next receive. This
+                                    // took the newest of the peer's queued
+                                    // packets and dropped the rest, which
+                                    // the drain of every arrived frame
+                                    // (RFUClient::Recv) queues together
+                                    // whenever one side is a frame behind:
+                                    // the games lost blocks (a trade's
+                                    // party data) and gave the session up.
+                                    if (ok && (rfu_qrecv_broadcast_data_len < 2 || qdata_len > 1)) {
+                                        if (rfu_qrecv_broadcast_data_len > 1) //stop here if next data is different than currently unprocessed non-ping data
+                                            break;
 
                                         if (qdata_len >= rfu_qrecv_broadcast_data_len) {
                                             rfu_masterq = rfu_qrecv_broadcast_data_len = qdata_len;
@@ -2282,6 +5029,7 @@ static void StartRFUSocket(uint16_t value)
                             } else {
                                 log("IgnoredSend[%02X] %d\n", rfu_cmd, rfu_qsend2);
                             }
+                            [[fallthrough]];
                         //TODO: there is still a chance for 0x25 to be used at the same time on both GBA (both GBAs acting as client but keep sending & receiving using 0x25 & 0x26 for infinity w/o updating the screen much)
                         //Waiting here for previous data to be received might be too late! as new data already sent before finalization cmd
                         case 0x27: // wait for data ?
@@ -2343,10 +5091,37 @@ static void StartRFUSocket(uint16_t value)
                         else
                             rfu_buf = READ32LE(&g_ioMem[COMM_SIODATA32_L]);
                     }
-                } else { //unknown COMM word //in MarioGolfAdv (when a player/client exiting lobby), There is a possibility COMM = 0x7FFE8001, PrevVAL = 0x5087, PrevCOM = 0, is this part of initialization?
-                    log("%09d: UnkCOM %08X  %04X  %08X %08X\n", linktime, READ32LE(&g_ioMem[COMM_SIODATA32_L]), PrevVAL, PrevCOM, PrevDAT);
-                    if ((READ32LE(&g_ioMem[COMM_SIODATA32_L]) >> 24) != 0x7ff)
-                        rfu_state = RFU_INIT; //to prevent the next reinit words from getting in finalization processing (here), may cause MarioGolfAdv to show Linking error when this occurs instead of continuing with COMM cmd
+                } else { //unknown COMM word
+                    // Three cases land here:
+                    //  1. The game's RFU library restarts the adapter login
+                    //     mid-session: the first handshake word carries the
+                    //     "NI" key halfword in the LSBs (e.g. 0x7FFF494E when
+                    //     our last reply was 0x8000xxxx). Drop back to
+                    //     RFU_INIT with a clean slate so the NINTENDO
+                    //     handshake is served by the login echo; stale
+                    //     polarity/command state from the aborted session
+                    //     would otherwise flip the SI bit during login and
+                    //     make the library retry forever.
+                    //  2. A stray login-tail word with the 0x7FF prefix
+                    //     (MarioGolfAdv sends 0x7FFE8001 when a client exits
+                    //     the lobby): must NOT reset the state machine or the
+                    //     game shows "Linking error" instead of continuing.
+                    //     (The old `>> 24 != 0x7ff` guard meant this but a
+                    //     byte can never equal 0x7ff, so it always reset.)
+                    //  3. Garbage: resync via a fresh login.
+                    const uint32_t com = READ32LE(&g_ioMem[COMM_SIODATA32_L]);
+                    log("%09d: UnkCOM %08X  %04X  %08X %08X\n", linktime, com, PrevVAL, PrevCOM, PrevDAT);
+                    if ((com & 0xFFFF) == 0x494E) { // login restart ("NI")
+                        rfu_state = RFU_INIT;
+                        rfu_polarity = 0;
+                        rfu_cmd = 0;
+                        rfu_cmd2 = 0;
+                        rfu_lastcmd = 0;
+                        rfu_lastcmd2 = 0;
+                        rfu_waiting = false;
+                    } else if ((com >> 20) != 0x7ff) {
+                        rfu_state = RFU_INIT;
+                    }
                     rfu_buf = (READ16LE(&g_ioMem[COMM_SIODATA32_L]) << 16) | siodata_h;
                 }
                 break;
@@ -2359,7 +5134,11 @@ static void StartRFUSocket(uint16_t value)
 
                 switch (rfu_cmd) {
                 case 0x16:
-                    rfu_data.rfu_broadcastdata[linkid][1 + rfu_counter++] = READ32LE(&g_ioMem[COMM_SIODATA32_L]);
+                    if (rfu_counter < kRfuBroadcastPayloadWords) {
+                        rfu_data.rfu_broadcastdata[linkid][1 + rfu_counter] =
+                            READ32LE(&g_ioMem[COMM_SIODATA32_L]);
+                    }
+                    rfu_counter++;
                     break;
 
                 case 0x17:
@@ -2443,11 +5222,21 @@ static void StartRFUSocket(uint16_t value)
 
         if (rfu_polarity)
             value ^= 4; // sometimes it's the other way around
+        [[fallthrough]];
     default:
         UPDATE_REG(COMM_SIOCNT, value);
         return;
     }
 }
+
+// How long, in emulated cycles, the adapter has been holding the transfer
+// in flight for data from the peer (see LinkRFUUpdateSocket).
+static int rfu_socket_waited = 0;
+
+// The longest it holds one: a frame for a reply to the game's own data
+// (as UpdateRFUIPC waits 16 ms), and as good as none for a bare wait.
+static const int RFU_SOCKET_REPLY_WAIT = 280896;
+static const int RFU_SOCKET_DATA_WAIT = 16780;
 
 bool LinkRFUUpdateSocket()
 {
@@ -2463,6 +5252,28 @@ bool LinkRFUUpdateSocket()
                         }
                         rfu_buf = 0x80000000;
                     } else {
+                        // A wait for the peer's data (the second half of
+                        // 0x25 and 0x27, or a receive after non-important
+                        // data): the adapter answers when the data is in,
+                        // as the IPC path does (LinkRFUUpdate). Answering
+                        // at once had the game poll a receive that found
+                        // nothing, every time, as the peer's reply was
+                        // still on its way: it resent its data and never
+                        // got past the session's first exchange. The
+                        // transfer stays in flight while the exchanges
+                        // with the peer go on (UpdateRFUSocket), up to a
+                        // limit, after which the game gets the answer it
+                        // got before and retries.
+                        const bool reply = rfu_cmd == 0xa5 || rfu_cmd == 0xb5
+                            || rfu_cmd == 0x11 || rfu_cmd == 0x1a || rfu_cmd == 0x26;
+                        const bool bare = rfu_cmd == 0xa7 || rfu_cmd == 0xb7;
+                        const int limit = reply ? RFU_SOCKET_REPLY_WAIT
+                                                : bare ? RFU_SOCKET_DATA_WAIT : 0;
+                        if (rfu_socket_waited < limit
+                            && rfu_data.rfu_signal[linkid]
+                            && rfu_data.rfu_listfront[linkid] == rfu_data.rfu_listback[linkid])
+                            return false;
+                        rfu_socket_waited = 0;
                         if (rfu_cmd == 0xa5 || rfu_cmd == 0xa7 || rfu_cmd == 0xb5 || rfu_cmd == 0xb7 || rfu_cmd == 0xee)
                             rfu_polarity = 1;
                         if (rfu_cmd == 0xa5 || rfu_cmd == 0xa7)
@@ -2476,6 +5287,7 @@ bool LinkRFUUpdateSocket()
                             rfu_buf = 0x80000000;
                     }
                     rfu_waiting = false;
+                    rfu_socket_waited = 0;
                 }
             }
             UPDATE_REG(COMM_SIODATA32_L, (uint16_t)rfu_buf);
@@ -2487,6 +5299,17 @@ bool LinkRFUUpdateSocket()
 
 static void UpdateRFUSocket(int ticks)
 {
+    if (rfu_waiting && transfer_direction == RECEIVING && rfu_transfer_end <= 0)
+        rfu_socket_waited += ticks;
+
+    // Age the in-flight transfer like the IPC path does (UpdateRFUIPC);
+    // without this a started exchange only completed when the broadcast
+    // timer below happened to zero rfu_transfer_end, up to 3000 ticks
+    // late. The RFU library polls the start bit with a short timeout,
+    // reads SIODATA32 before the reply is committed, fails its login
+    // validation and restarts the NINTENDO handshake forever.
+    rfu_transfer_end -= ticks;
+
     rfu_last_broadcast_time -= ticks;
 
     if (rfu_last_broadcast_time < 0) {
@@ -2506,7 +5329,10 @@ static void UpdateRFUSocket(int ticks)
                 }
             }
         }
-        rfu_transfer_end = 0;
+        // (rfu_transfer_end is aged by ticks above; historically it was
+        // only zeroed here, which made every SIO exchange complete at the
+        // whim of this 3000-tick broadcast timer instead of after the
+        // 256/2048-tick transfer the game's RFU library expects.)
 
         if (rfu_last_broadcast_time < 0)
             rfu_last_broadcast_time = 3000;
@@ -2518,9 +5344,11 @@ static void UpdateRFUSocket(int ticks)
             if (transfer_direction == RECEIVING && rfu_transfer_end <= 0) {
                 transfer_direction = SENDING;
                 uint16_t value = READ16LE(&g_ioMem[COMM_SIOCNT]);
+                RfuTrace("sock st=%d  in=%08X cnt=%04X cmd=%02X pol=%d done",
+                    rfu_state, READ32LE(&g_ioMem[COMM_SIODATA32_L]), value,
+                    rfu_cmd, rfu_polarity);
                 if (value & SIO_IRQ_ENABLE) {
-                    IF |= 0x80;
-                    UPDATE_REG(0x202, IF);
+                    CPURaiseSioIRQ();
                 }
 
                 //if (rfu_polarity) value ^= 4;
@@ -2537,9 +5365,7 @@ static void UpdateRFUSocket(int ticks)
 void gbInitLink()
 {
     if (GetLinkMode() == LINK_GAMEBOY_IPC) {
-#if (defined __WIN32__ || defined _WIN32)
         gbInitLinkIPC();
-#endif
     } else {
         LinkIsWaiting = false;
         LinkFirstTime = true;
@@ -2548,6 +5374,11 @@ void gbInitLink()
 
 uint8_t gbStartLink(uint8_t b) //used on internal clock
 {
+    // A dropped peer detected on the previous byte defers its close to here
+    // (the GB serial path does not run LinkUpdate); perform it before we
+    // touch the sockets again.
+    ProcessDeferredLinkClose();
+
     uint8_t dat = 0xff; //master (w/ internal clock) will gets 0xff if slave is turned off (or not ready yet also?)
     //if(linkid) return 0xff; //b; //Slave shouldn't be sending from here
     //int gbSerialOn = (gbMemory[0xff02] & 0x80); //not needed?
@@ -2558,25 +5389,12 @@ uint8_t gbStartLink(uint8_t b) //used on internal clock
         return 0xff;
 
     //Single Computer
+    gb_exchange_answered = false;
     if (GetLinkMode() == LINK_GAMEBOY_IPC) {
-#if (defined __WIN32__ || defined _WIN32)
         dat = gbStartLinkIPC(b);
-#endif
-    } else {
+    } else if (GetLinkMode() == LINK_GAMEBOY_SOCKET) {
         if (lanlink.numslaves == 1) {
-            if (lanlink.server) {
-                cable_gb_data[0] = b;
-                ls.SendGB();
-
-                if (ls.RecvGB())
-                    dat = cable_gb_data[1];
-            } else {
-                cable_gb_data[1] = b;
-                lc.SendGB();
-
-                if (lc.RecvGB())
-                    dat = cable_gb_data[0];
-            }
+            gb_exchange_answered = GBLinkExchange(b, linktimeout, &dat);
 
             LinkIsWaiting = false;
             LinkFirstTime = true;
@@ -2584,11 +5402,14 @@ uint8_t gbStartLink(uint8_t b) //used on internal clock
                 LinkFirstTime = false;
         }
     }
+    LinkObserveGB(LINK_OBSERVED_GB_EXCHANGE, b, dat, gb_exchange_answered);
     return dat;
 }
 
 uint16_t gbLinkUpdate(uint8_t b, int gbSerialOn) //used on external clock
 {
+    ProcessDeferredLinkClose();
+
     uint8_t dat = b; //0xff; //slave (w/ external clocks) won't be getting 0xff if master turned off
     uint8_t recvd = 0;
 
@@ -2599,53 +5420,144 @@ uint16_t gbLinkUpdate(uint8_t b, int gbSerialOn) //used on external clock
         if (gba_link_enabled) {
             //Single Computer
             if (GetLinkMode() == LINK_GAMEBOY_IPC) {
-#if (defined __WIN32__ || defined _WIN32)
-                return gbLinkUpdateIPC(b, gbSerialOn);
-#endif
-            } else {
+                const uint16_t r = gbLinkUpdateIPC(b, gbSerialOn);
+                if (r & 1)
+                    LinkObserveGB(LINK_OBSERVED_GB_RECEIVE, b,
+                        (uint8_t)(r >> 8), true);
+                return r;
+            } else if (GetLinkMode() == LINK_GAMEBOY_SOCKET) {
                 if (lanlink.numslaves == 1) {
-                    if (lanlink.server) {
-                        recvd = ls.RecvGB() ? 1 : 0;
-                        if (recvd) {
-                            dat = cable_gb_data[1];
-                            LinkIsWaiting = false;
-                        } else
-                            LinkIsWaiting = true;
-
-                        if (!LinkIsWaiting) {
-                            cable_gb_data[0] = b;
-                            ls.SendGB();
-                        }
-                    } else {
-                        recvd = lc.RecvGB() ? 1 : 0;
-                        if (recvd) {
-                            dat = cable_gb_data[0];
-                            LinkIsWaiting = false;
-                        } else
-                            LinkIsWaiting = true;
-
-                        if (!LinkIsWaiting) {
-                            cable_gb_data[1] = b;
-                            lc.SendGB();
-                        }
-                    }
+                    recvd = GBLinkListen(b, &dat) ? 1 : 0;
+                    LinkIsWaiting = !recvd;
                 }
             }
 	}
         if (dat == 0xff /*||dat==0x00||b==0x00*/) //dat==0xff||dat==0x00
             LinkFirstTime = true;
     }
+    if (recvd)
+        LinkObserveGB(LINK_OBSERVED_GB_RECEIVE, b, dat, true);
     return ((dat << 8) | (recvd & (uint8_t)0xff));
 }
 
+// Undo a partially-completed InitIPC. release_slot says the shared topology
+// already records our slot claim and must be rolled back; that path takes
+// the structural lock, so callers must NOT hold a LinkMemGuard when passing
+// release_slot = true. The creator tears the whole session down (it is the
+// only member); a joiner only detaches.
+static void AbortIPCInit([[maybe_unused]] bool firstone, bool release_slot)
+{
+    if (release_slot && linkmem != NULL) {
+        LinkMemGuard guard;
+        int f = linkmem->linkflags & ~(1 << vbaid);
+        linkmem->linkflags = (uint8_t)f;
+        int highest = 0;
+        for (int i = 0; i < 4; i++)
+            if (f & (1 << i))
+                highest = i + 1;
+        linkmem->numgbas = (uint8_t)highest;
+    }
+    LinkAliveRelease();
 #if (defined __WIN32__ || defined _WIN32)
+    for (int i = 0; i < 4; i++) {
+        if (linksync[i] != NULL) {
+            CloseHandle(linksync[i]);
+            linksync[i] = NULL;
+        }
+        if (link_doorbell[i] != NULL) {
+            CloseHandle(link_doorbell[i]);
+            link_doorbell[i] = NULL;
+        }
+    }
+    if (linkmem_lock != NULL) {
+        CloseHandle(linkmem_lock);
+        linkmem_lock = NULL;
+    }
+    if (linkmem != NULL) {
+        UnmapViewOfFile(linkmem);
+        linkmem = NULL;
+    }
+    if (mmf != NULL) {
+        CloseHandle(mmf);
+        mmf = NULL;
+    }
+#elif defined(VBAM_LINK_FILE_SHM)
+    // Everything lives in the shared mapping; there is nothing to close
+    // per-object, and LinkFileShmClose() handles last-out cleanup.
+    for (int i = 0; i < 4; i++)
+        linksync[i] = NULL;
+    linkmem_lock = LINK_SEM_FAILED;
+    if (linkmem != NULL) {
+        linkmem = NULL;
+        LinkFileShmClose();
+    }
+#elif defined(VBAM_LINK_NO_IPC)
+    // InitIPC() never opens anything here.
+    for (int i = 0; i < 4; i++) {
+        linksync[i] = NULL;
+        link_doorbell[i] = NULL;
+    }
+    link_doorbell_self = -1;
+    linkmem_lock = LINK_SEM_FAILED;
+    linkmem = NULL;
+#else
+    for (int i = 0; i < 4; i++) {
+        if (linksync[i] != NULL && linksync[i] != LINK_SEM_FAILED) {
+            sem_close(linksync[i]);
+            if (firstone)
+                sem_unlink(LinkSemName(i).c_str());
+        }
+        linksync[i] = NULL;
+        if (link_doorbell[i] != NULL && link_doorbell[i] != LINK_SEM_FAILED) {
+            sem_close(link_doorbell[i]);
+            if (firstone)
+                sem_unlink(LinkDoorbellName(i).c_str());
+        }
+        link_doorbell[i] = NULL;
+    }
+    link_doorbell_self = -1;
+    if (linkmem_lock != LINK_SEM_FAILED) {
+        sem_close(linkmem_lock);
+        if (firstone)
+            sem_unlink(LinkLockSemName().c_str());
+        linkmem_lock = LINK_SEM_FAILED;
+    }
+    if (linkmem != NULL) {
+        munmap(linkmem, sizeof(LINKDATA));
+        linkmem = NULL;
+    }
+    if (mmf >= 0) {
+        close(mmf);
+        mmf = -1;
+    }
+    if (firstone)
+        shm_unlink(LinkShmName().c_str());
+    if (link_liveness_fd >= 0) {
+        close(link_liveness_fd);
+        link_liveness_fd = -1;
+    }
+#endif
+    vbaid = 0;
+    linkid = 0;
+}
 
 static ConnectionState InitIPC()
 {
+    vbaid = 0;
     linkid = 0;
 
+#if defined(VBAM_LINK_NO_IPC)
+    systemMessage(0, N_("The same-machine (IPC) link is not available on this system. Use a network link instead."));
+    return LINK_ERROR;
+#else
+
 #if (defined __WIN32__ || defined _WIN32)
-    if ((mmf = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(LINKDATA), LOCAL_LINK_NAME)) == NULL) {
+    // Serialize the whole of role selection and object creation against
+    // other instances, as the POSIX backend's .init lock does (see
+    // LinkInitLock).
+    LinkInitLock init_lock(LinkInitLockName());
+
+    if ((mmf = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(LINKDATA), LinkShmName().c_str())) == NULL) {
         systemMessage(0, N_("Error creating file mapping"));
         return LINK_ERROR;
     }
@@ -2657,104 +5569,245 @@ static ConnectionState InitIPC()
 
     if ((linkmem = (LINKDATA*)MapViewOfFile(mmf, FILE_MAP_WRITE, 0, 0, sizeof(LINKDATA))) == NULL) {
         CloseHandle(mmf);
+        mmf = NULL;
         systemMessage(0, N_("Error mapping file"));
         return LINK_ERROR;
     }
-#else
-    if ((mmf = shm_open("/" LOCAL_LINK_NAME, O_RDWR | O_CREAT | O_EXCL, 0777)) < 0) {
-        vbaid = 1;
-        mmf = shm_open("/" LOCAL_LINK_NAME, O_RDWR, 0);
-    } else
-        vbaid = 0;
-    if (mmf < 0 || ftruncate(mmf, sizeof(LINKDATA)) < 0 || !(linkmem = (LINKDATA*)mmap(NULL, sizeof(LINKDATA), PROT_READ | PROT_WRITE, MAP_SHARED, mmf, 0))) {
+#elif defined(VBAM_LINK_FILE_SHM)
+    if (!LinkFileShmOpen()) {
         systemMessage(0, N_("Error creating file mapping"));
-        if (mmf) {
-            if (!vbaid)
-                shm_unlink("/" LOCAL_LINK_NAME);
-            close(mmf);
-        }
+        return LINK_ERROR;
     }
+    // Same role split as the liveness probe below: the creator is machine
+    // 0, everyone else searches for a free slot further down.
+    vbaid = link_file_shm_created ? 0 : 1;
+    linkmem = &link_file_shm->data;
+#else
+    // Serialize the whole of role selection + segment creation against
+    // other instances (CloseIPC's last-one-out probe takes it too). A
+    // joiner therefore never sees a half-initialized segment, and two
+    // simultaneous starters cannot both become machine 0.
+    LinkInitLock init_lock(LinkLockFilePath(".init"));
+
+    const std::string shm_name = LinkShmName();
+    bool posix_creator = false;
+    link_liveness_fd = open(LinkLockFilePath(".flock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (link_liveness_fd >= 0 && init_lock.held()) {
+        fchmod(link_liveness_fd, 0666);
+        // Nobody holding the liveness lock means no instance is attached,
+        // so any existing shm/semaphores are a crashed run's leftovers
+        // (they persist until reboot on macOS). Sweep them and start a
+        // fresh session rather than joining a corpse.
+        posix_creator = (flock(link_liveness_fd, LOCK_EX | LOCK_NB) == 0);
+        if (posix_creator) {
+            shm_unlink(shm_name.c_str());
+            for (int i = 0; i < 4; i++) {
+                sem_unlink(LinkSemName(i).c_str());
+                sem_unlink(LinkDoorbellName(i).c_str());
+            }
+            sem_unlink(LinkLockSemName().c_str());
+        }
+        mmf = shm_open(shm_name.c_str(), posix_creator ? (O_RDWR | O_CREAT | O_EXCL) : O_RDWR, 0777);
+    } else {
+        // Degraded fallback (no usable lock file): the historical O_EXCL
+        // role heuristic, without stale-crash recovery.
+        if (link_liveness_fd >= 0) {
+            close(link_liveness_fd);
+            link_liveness_fd = -1;
+        }
+        if ((mmf = shm_open(shm_name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0777)) >= 0)
+            posix_creator = true;
+        else
+            mmf = shm_open(shm_name.c_str(), O_RDWR, 0);
+    }
+    vbaid = posix_creator ? 0 : 1;
+    // Only the creator may size the segment; on macOS a second ftruncate
+    // on an already-sized shm object fails with EINVAL.
+    if (mmf < 0 || (posix_creator && ftruncate(mmf, sizeof(LINKDATA)) < 0)
+        || (linkmem = (LINKDATA*)mmap(NULL, sizeof(LINKDATA), PROT_READ | PROT_WRITE, MAP_SHARED, mmf, 0)) == MAP_FAILED) {
+        linkmem = NULL;
+        AbortIPCInit(posix_creator, false);
+        systemMessage(0, N_("Error creating file mapping"));
+        return LINK_ERROR;
+    }
+    if (posix_creator)
+        memset(linkmem, 0, sizeof(LINKDATA));
 #endif
 
     // get lowest-numbered available machine slot
     bool firstone = !vbaid;
-    if (firstone) {
-        linkmem->linkflags = 1;
-        linkmem->numgbas = 1;
-        linkmem->numtransfers = 0;
-        for (int i = 0; i < 4; i++)
-            linkmem->linkdata[i] = 0xffff;
-    } else {
-        // FIXME: this should be done while linkmem is locked
-        // (no xfer in progress, no other vba trying to connect)
-        int n = linkmem->numgbas;
-        int f = linkmem->linkflags;
-        for (int i = 0; i <= n; i++)
-            if (!(f & (1 << i))) {
-                vbaid = i;
-                break;
-            }
-        if (vbaid == 4) {
+
+    // Create/open the structural lock before touching the shared topology.
+    // The creator initializes it unlocked (count 1); late joiners open it,
+    // retrying briefly because the creator may not have created it yet
+    // (only possible in the degraded no-lock-file fallback; under the
+    // .init fence the creator finished before any joiner got here).
 #if (defined __WIN32__ || defined _WIN32)
-            UnmapViewOfFile(linkmem);
-            CloseHandle(mmf);
+    linkmem_lock = firstone
+        ? CreateSemaphoreA(NULL, 1, 1, LinkLockSemName().c_str())
+        : OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, false, LinkLockSemName().c_str());
+    for (int tries = 0; linkmem_lock == NULL && !firstone && tries < 100; tries++) {
+        Sleep(2);
+        linkmem_lock = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, false, LinkLockSemName().c_str());
+    }
+#elif defined(VBAM_LINK_FILE_SHM)
+    // Lives in the shared mapping; the creator initialized it to count 1
+    // before publishing the segment, so it is ready for everyone.
+    linkmem_lock = &link_file_shm->lock;
 #else
-            munmap(linkmem, sizeof(LINKDATA));
-            if (!vbaid)
-                shm_unlink("/" LOCAL_LINK_NAME);
-            close(mmf);
+    if (firstone)
+        sem_unlink(LinkLockSemName().c_str()); // drop any stale lock from a crashed run
+    linkmem_lock = sem_open(LinkLockSemName().c_str(), firstone ? (O_CREAT | O_EXCL) : 0, 0777, 1);
+    for (int tries = 0; linkmem_lock == LINK_SEM_FAILED && !firstone && tries < 100; tries++) {
+        struct timespec ts = { 0, 2000000 }; // 2 ms
+        nanosleep(&ts, NULL);
+        linkmem_lock = sem_open(LinkLockSemName().c_str(), 0, 0777, 1);
+    }
 #endif
-            systemMessage(0, N_("5 or more GBAs not supported."));
-            return LINK_ERROR;
+
+    {
+        // Slot allocation is a read-modify-write on the shared topology
+        // (numgbas/linkflags); serialize it so two instances starting at
+        // the same time cannot claim the same vbaid. (Old FIXME here.)
+        LinkMemGuard guard;
+        if (firstone) {
+#if defined(VBAM_LINK_FILE_SHM)
+            // Done in LinkFileShmOpen(), and a joiner may already have taken
+            // slot 1 since: starting over here would drop it.
+#else
+            LinkTopologyInit(linkmem);
+#endif
+        } else {
+            int n = linkmem->numgbas;
+            int f = linkmem->linkflags;
+            for (int i = 0; i <= n; i++)
+                if (!(f & (1 << i))) {
+                    vbaid = i;
+                    break;
+                }
+            if (vbaid == 4) {
+                // Release the structural lock by hand before AbortIPCInit
+                // closes it; the guard's destructor then finds it gone and
+                // does nothing.
+                LinkMemUnlock(guard.held());
+                AbortIPCInit(firstone, false);
+                systemMessage(0, N_("5 or more GBAs not supported."));
+                return LINK_ERROR;
+            }
+            if (vbaid == n)
+                linkmem->numgbas = (uint8_t)(n + 1);
+            linkmem->linkflags = (uint8_t)(f | (1 << vbaid));
+            // Don't inherit a previous occupant's published GP pin state.
+            linkmem->gp_rcnt[vbaid] = 0;
+            // Join the CPU-rate lockstep in sync with the incumbents: a
+            // fresh clock of 0 would read as "hours behind", making every
+            // running peer stall against us (or us free-run against them).
+            uint32_t max_clock = 0;
+            for (int i = 0; i < 4; i++)
+                if (i != vbaid && (f & (1 << i))
+                    && (int32_t)(linkmem->core_clock[i] - max_clock) > 0)
+                    max_clock = linkmem->core_clock[i];
+            linkmem->core_clock[vbaid] = max_clock;
         }
-        if (vbaid == n)
-            linkmem->numgbas = (uint8_t)(n + 1);
-        linkmem->linkflags = (uint8_t)(f | (1 << vbaid));
     }
     linkid = (uint16_t)vbaid;
+    link_doorbell_self = (int)linkid;
+    // Publish our per-slot liveness token before any peer could start
+    // waiting on us (see LinkPeerAlive).
+    LinkAliveAcquire(vbaid);
+    GpResetState();
 
-    for (int i = 0; i < 4; i++) {
-        linkevent[sizeof(linkevent) - 2] = (char)i + '1';
-#if (defined __WIN32__ || defined _WIN32)
-        linksync[i] = firstone ? CreateSemaphoreA(NULL, 0, 4, linkevent) : OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, false, linkevent);
-        if (linksync[i] == NULL) {
-            UnmapViewOfFile(linkmem);
-            CloseHandle(mmf);
-            for (int j = 0; j < i; j++) {
-                CloseHandle(linksync[j]);
-            }
-            systemMessage(0, N_("Error opening event"));
-            return LINK_ERROR;
-        }
-#else
-        if ((linksync[i] = sem_open(linkevent,
-                 firstone ? O_CREAT | O_EXCL : 0,
-                 0777, 0))
-            == SEM_FAILED) {
-            if (firstone)
-                shm_unlink("/" LOCAL_LINK_NAME);
-            munmap(linkmem, sizeof(LINKDATA));
-            close(mmf);
-            for (j = 0; j < i; j++) {
-                sem_close(linksync[i]);
-                if (firstone) {
-                    linkevent[sizeof(linkevent) - 2] = (char)i + '1';
-                    sem_unlink(linkevent);
-                }
-            }
-            systemMessage(0, N_("Error opening event"));
-            return LINK_ERROR;
-        }
-#endif
+    // The GB serial path is strictly 2-player: it indexes linkcmd/linkdata/
+    // linksync with 1 - linkid, so a third instance would index [-1].
+    if (linkDriver != NULL && linkDriver->mode == LINK_GAMEBOY_IPC && vbaid > 1) {
+        AbortIPCInit(firstone, true);
+        systemMessage(0, N_("The GB link supports only 2 players."));
+        return LINK_ERROR;
     }
 
+#if defined(VBAM_LINK_FILE_SHM)
+    // The handshake semaphores are part of the shared mapping; there is
+    // nothing to open, and no stale named object to clean up.
+    for (int i = 0; i < 4; i++) {
+        linksync[i] = &link_file_shm->sync[i];
+#if defined(__APPLE__)
+        // Same best-effort transfer-start doorbell the named-object
+        // backends have, just living in the mapping.
+        link_doorbell[i] = &link_file_shm->doorbell[i];
+#else
+        // Not wired on Android (never exercised there); the throttle keeps
+        // its blind nap.
+        link_doorbell[i] = NULL;
+#endif
+    }
+#else
+    for (int i = 0; i < 4; i++) {
+#if (defined __WIN32__ || defined _WIN32)
+        linksync[i] = firstone ? CreateSemaphoreA(NULL, 0, 4, LinkSemName(i).c_str())
+                               : OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, false, LinkSemName(i).c_str());
+        if (linksync[i] == NULL) {
+            AbortIPCInit(firstone, !firstone);
+            systemMessage(0, N_("Error opening event"));
+            return LINK_ERROR;
+        }
+        // Best-effort doorbell: on failure the throttle falls back to the
+        // blind nap, nothing else depends on it.
+        link_doorbell[i] = firstone ? CreateSemaphoreA(NULL, 0, 16, LinkDoorbellName(i).c_str())
+                                    : OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, false, LinkDoorbellName(i).c_str());
+#else
+        if (firstone) {
+            // remove any stale semaphore left over from a crashed instance
+            // (redundant after the liveness sweep; still needed in the
+            // degraded no-lock-file fallback)
+            sem_unlink(LinkSemName(i).c_str());
+            sem_unlink(LinkDoorbellName(i).c_str());
+        }
+        if ((linksync[i] = sem_open(LinkSemName(i).c_str(),
+                 firstone ? O_CREAT | O_EXCL : 0,
+                 0777, 0))
+            == LINK_SEM_FAILED) {
+            linksync[i] = NULL;
+            AbortIPCInit(firstone, !firstone);
+            systemMessage(0, N_("Error opening event"));
+            return LINK_ERROR;
+        }
+        // Best-effort doorbell: on failure the throttle falls back to the
+        // blind nap, nothing else depends on it.
+        if ((link_doorbell[i] = sem_open(LinkDoorbellName(i).c_str(),
+                 firstone ? O_CREAT | O_EXCL : 0,
+                 0777, 0))
+            == LINK_SEM_FAILED)
+            link_doorbell[i] = NULL;
+#endif
+    }
+#endif  // defined(VBAM_LINK_FILE_SHM)
+
+#if !(defined __WIN32__ || defined _WIN32) && !defined(VBAM_LINK_FILE_SHM)
+    // Hold the session-long shared liveness lock. The creator converts its
+    // exclusive probe lock; safe under the init lock, since no other
+    // instance can be probing right now.
+    if (link_liveness_fd >= 0)
+        flock(link_liveness_fd, LOCK_SH);
+#endif
+
     return LINK_OK;
+#endif  // defined(VBAM_LINK_NO_IPC)
 }
 
 static void StartCableIPC(uint16_t value)
 {
     switch (GetSIOMode(value, READ16LE(&g_ioMem[COMM_RCNT]))) {
     case MULTIPLAYER: {
+        if (linkmem->numgbas <= 1) {
+        // No session peer: nothing is attached, so this is the bare
+        // console. Registers take the stand-alone hardware masking, and
+        // a lone master's Multi transfer never completes -- SD reads low
+        // with no other unit driving it, so the start bit stays busy and
+        // no serial IRQ fires (the suite's Multi timing tests
+        // encode exactly this as their bare-hardware timeout).
+        SioStandaloneSiocntWrite(value);
+        break;
+        }
         bool start = (value & 0x80) && !linkid && !transfer_direction;
         // clear start, seqno, si (RO on slave, start = pulse on master)
         value &= 0xff4b;
@@ -2766,6 +5819,12 @@ static void StartCableIPC(uint16_t value)
                 value |= READ16LE(&g_ioMem[COMM_SIOCNT]) & 4;
         }
         if (start) {
+            // Reading the topology (numgbas/linkflags) to pick trgbas and
+            // then publishing numtransfers/lastlinktime is a read-modify-
+            // write shared with joining/leaving instances; serialize it.
+            // The linksync drain below uses a zero timeout (non-blocking),
+            // so the lock is never held across a blocking wait.
+            LinkMemGuard guard;
             if (linkmem->numgbas > 1) {
                 // find first active attached GBA
                 // doing this first reduces the potential
@@ -2803,14 +5862,46 @@ static void StartCableIPC(uint16_t value)
                 else
                     linkmem->numtransfers = numtransfers;
 
+                // Ring every live peer's doorbell: a peer napping in the
+                // ahead-throttle wakes immediately instead of discovering
+                // the new transfer at its next nap boundary.
+                for (int i = 0; i < 4; i++) {
+                    if (i == (int)linkid || !(linkmem->linkflags & (1 << i)))
+                        continue;
+                    if (link_doorbell[i] != NULL)
+#if (defined __WIN32__ || defined _WIN32)
+                        ReleaseSemaphore(link_doorbell[i], 1, NULL);
+#else
+                        link_sem_post(link_doorbell[i]);
+#endif
+                }
+
                 transfer_direction = 1;
                 linktime = 0;
                 tspeed = value & 3;
                 WRITE32LE(&g_ioMem[COMM_SIOMULTI0], 0xffffffff);
                 WRITE32LE(&g_ioMem[COMM_SIOMULTI2], 0xffffffff);
                 value &= ~0x40;
+                CableTrace("ipc[%d] start #%u data=%04x speed=%d trgbas=%d lastlinktime=%d",
+                    linkid, (unsigned)numtransfers, linkmem->linkdata[0], tspeed,
+                    linkmem->trgbas, linkmem->lastlinktime);
             } else {
-                value |= 0x40; // comm error
+                // No partner in the session. Real hardware still clocks a
+                // lone master's transfer out: its own word shows up in
+                // SIOMULTI0, the absent slots read back 0xffff, the error
+                // bit is set (SI stays high with no slaves), and the
+                // completion IRQ fires when the transfer time elapses.
+                // Setting only the error bit here left a game that starts
+                // a probe transfer and IntrWaits on the serial IRQ hanging
+                // at a white screen until a second instance appeared.
+                UPDATE_REG(COMM_SIOMULTI0, READ16LE(&g_ioMem[COMM_SIODATA8]));
+                UPDATE_REG(COMM_SIOMULTI1, 0xffff);
+                WRITE32LE(&g_ioMem[COMM_SIOMULTI2], 0xffffffff);
+                value |= 0x40; // comm error: no slaves attached
+                value |= 0x80; // busy until the scheduled completion
+                CableTrace("ipc[%d] lone-master start data=%04x", linkid,
+                    READ16LE(&g_ioMem[COMM_SIODATA8]));
+                CPUScheduleSioCompletion(trtimedata[0][value & 3]);
             }
         }
         value |= (transfer_direction != 0) << 7;
@@ -2832,13 +5923,21 @@ static void StartCableIPC(uint16_t value)
     case NORMAL32:
     case UART:
     default:
-        UPDATE_REG(COMM_SIOCNT, value);
+        // No cable-driver transfer exists for these modes: behave as a
+        // dangling cable (hardware-masked register commit; the
+        // cycle-accurate kSchedSio event drives completion).
+        SioStandaloneSiocntWrite(value);
         break;
     }
 }
 
+// Re-add this instance to the shared topology after it was dropped.
+// Guards its own linkflags/numgbas read-modify-write; callers (in
+// UpdateCableIPC) must NOT already hold the lock, since it is not
+// recursive.
 static void ReconnectCableIPC()
 {
+    LinkMemGuard guard;
     int f = linkmem->linkflags;
     int n = linkmem->numgbas;
     if (f & (1 << linkid)) {
@@ -2849,28 +5948,200 @@ static void ReconnectCableIPC()
     if (n < linkid + 1)
         linkmem->numgbas = (uint8_t)(linkid + 1);
     numtransfers = linkmem->numtransfers;
+    // Rejoin the CPU-rate lockstep in sync with the peers (see InitIPC).
+    uint32_t max_clock = 0;
+    for (int i = 0; i < 4; i++)
+        if (i != (int)linkid && (f & (1 << i))
+            && (int32_t)(linkmem->core_clock[i] - max_clock) > 0)
+            max_clock = linkmem->core_clock[i];
+    linkmem->core_clock[linkid] = max_clock;
     systemScreenMessage(_("Lost link; reconnected"));
 }
 
-static void UpdateCableIPC(int)
+// The lockstep pacing tolerates kMaxLinkLeadTicks (two frames) of skew, so the
+// shared clock does not need per-tick precision. Publishing it on every
+// LinkUpdate wrote a single shared cache line (all four core_clock[] slots
+// share one line) ~once per emulated tick; on multi-core that line ping-pongs
+// between the two instances' cores continuously (write own slot + read peers'
+// slots = false + true sharing) and shows up as a large linked framerate drop.
+// Keep the clock local and flush only when the peer actually needs it.
+static uint32_t s_ipc_unpublished_ticks = 0;
+static const uint32_t kClockPublishTicks = 1024; // << kMaxLinkLeadTicks; tunable
+
+static void UpdateCableIPC(int ticks)
 {
-    if (((READ16LE(&g_ioMem[COMM_RCNT])) >> 14) == 3)
+    // CPU-rate lockstep. Accumulate our emulated clock locally and only flush
+    // it to shared memory when the peer needs our progress: in/entering a
+    // transfer, a pending detection, or once we have advanced a meaningful
+    // fraction of the two-frame pacing tolerance. Between those the shared
+    // cache line stays cold. Runs in every RCNT mode (before the JOY/GP
+    // early-outs) so pacing holds across mode probes too.
+    s_ipc_unpublished_ticks += (uint32_t)ticks;
+    const bool need_publish = transfer_direction
+        || linkmem->numtransfers != numtransfers
+        || s_ipc_unpublished_ticks >= kClockPublishTicks;
+    if (need_publish) {
+        linkmem->core_clock[linkid] += s_ipc_unpublished_ticks;
+        s_ipc_unpublished_ticks = 0;
+        if (transfer_direction) {
+            last_hot_own_clock = linkmem->core_clock[linkid];
+            hot_ever_transferred = true;
+        }
+        const uint32_t mine = linkmem->core_clock[linkid];
+        // Hot means "a transfer happened within the last kHotWindowTicks of
+        // our clock". Two wrap traps matter now that the lead throttle is a
+        // hard block instead of a lossy nap: (a) before any transfer,
+        // last_hot_own_clock is 0 and a small clock read as hot; (b) a
+        // signed window compare wraps negative once the clock difference
+        // passes 2^31 (~128 s of never-transferred idle), reading as hot
+        // against garbage rebase clocks and producing a phantom multi-
+        // minute block. Require a real transfer and compare unsigned.
+        const bool link_hot = linkmem->numgbas > 1
+            && hot_ever_transferred
+            && (uint32_t)(mine - last_hot_own_clock) < (uint32_t)kHotWindowTicks;
+        if (link_hot && !link_was_hot) {
+            // Cold -> hot: rebase the lead measurement (see hot_base_own).
+            hot_base_own = mine;
+            for (int i = 0; i < 4; i++)
+                hot_base_peer[i] = linkmem->core_clock[i];
+        }
+        link_was_hot = link_hot;
+        // Never throttle while local progress is needed to serve the link: an
+        // in-flight transfer (transfer_direction) or one pending detection
+        // (numtransfers changed) must be reached at full speed, or the peer's
+        // wait for our reply would be starved by our own pacing.
+        if (link_hot && !transfer_direction
+            && linkmem->numtransfers == numtransfers) {
+            const int32_t my_progress = (int32_t)(mine - hot_base_own);
+            const int f = linkmem->linkflags;
+            int32_t worst_lead = 0;
+            for (int i = 0; i < 4; i++) {
+                if (i == (int)linkid || !(f & (1 << i)))
+                    continue;
+                const int32_t lead = my_progress
+                    - (int32_t)(linkmem->core_clock[i] - hot_base_peer[i]);
+                if (lead > worst_lead)
+                    worst_lead = lead;
+            }
+            // Hard pacing: when we are more than the cap ahead of the
+            // slowest live peer, BLOCK here -- no emulation at all -- until
+            // the lead is back under the cap. A sleep-and-continue nap is
+            // the wrong primitive: every quantum still advances the CPU by
+            // one event horizon, so a held instance creeps (~64 ticks/ms),
+            // and against a paused peer (emulator menu, minimized window)
+            // the creep eventually walks the game past its quiet-vblank
+            // tolerance into a desync error. Blocking gives zero creep: a
+            // paused peer holds us frozen at the cap indefinitely (the
+            // synched pause), and it is also the linked turbo lock -- a
+            // fast-forwarding instance slams into the cap and is paced to
+            // its peer's rate, so linked speed cannot exceed the slower
+            // side and its audio pitch stays normal. In normal play the
+            // block only consumes the leader's idle slack (it runs again
+            // the instant the peer's clock catches up), so there is no
+            // boundary-park fps tax. Escapes: a transfer that needs us
+            // (numtransfers moved -- the doorbell ring wakes us for it
+            // immediately), link teardown, or all peers dead.
+            if (worst_lead > kMaxLinkLeadTicks) {
+                int dry = 0;
+                while (!LinkIsClosing()) {
+                    if (link_doorbell_self >= 0
+                        && link_doorbell[link_doorbell_self] != NULL) {
+                        if (WaitForSingleObject(
+                                link_doorbell[link_doorbell_self], 1)
+                            != WAIT_TIMEOUT)
+                            dry = 0;
+                        else
+                            ++dry;
+                    } else {
+#ifdef _WIN32
+                        Sleep(1);
+#else
+                        struct timespec ts;
+                        ts.tv_sec = 0;
+                        ts.tv_nsec = 1000 * 1000;
+                        nanosleep(&ts, NULL);
+#endif
+                        ++dry;
+                    }
+                    // A transfer arrived that needs our participation.
+                    if (linkmem->numtransfers != numtransfers)
+                        break;
+                    // Recompute the lead against fresh peer clocks.
+                    const int f2 = linkmem->linkflags;
+                    int32_t lead2 = 0;
+                    for (int i = 0; i < 4; i++) {
+                        if (i == (int)linkid || !(f2 & (1 << i)))
+                            continue;
+                        const int32_t l2 = my_progress
+                            - (int32_t)(linkmem->core_clock[i] - hot_base_peer[i]);
+                        if (l2 > lead2)
+                            lead2 = l2;
+                    }
+                    if (lead2 <= kMaxLinkLeadTicks)
+                        break;
+                    // Every ~2 s of dry blocking, make sure the peers we
+                    // are waiting on still exist.
+                    if (dry >= 2048) {
+                        dry = 0;
+                        bool any_alive = false;
+                        for (int i = 0; i < 4; i++) {
+                            if (i == (int)linkid || !(f2 & (1 << i)))
+                                continue;
+                            if (LinkPeerAlive(i))
+                                any_alive = true;
+                        }
+                        if (!any_alive)
+                            break;
+                    }
+                }
+            } else
+                ahead_throttle_budget_us = kAheadThrottleBudgetUs;
+        }
+    }
+
+    const uint16_t rcnt = READ16LE(&g_ioMem[COMM_RCNT]);
+    if ((rcnt >> 14) == 3) // JOY mode: pins belong to the JoyBus engine
         return;
+    if ((rcnt >> 14) == 2) { // GP mode: GPIO exchange, no transfers
+        GpIpcUpdate();
+        return;
+    }
 
     // slave startup depends on detecting change in numtransfers
     // and syncing clock with master (after first transfer)
-    // this will fail if > ~2 minutes have passed since last transfer due
-    // to integer overflow
-    if (!transfer_direction && numtransfers && linktime < 0) {
+    if (!transfer_direction && linktime < 0) {
+        // linktime overflows negative after ~128 s of emulated time with no
+        // transfer. This clamp used to be gated on numtransfers != 0, so the
+        // overflow went unhandled before a session's FIRST transfer --
+        // leaving the start gate below unsatisfiable for the next ~128 s. A
+        // game that opens the link minutes into the session (Pokémon at the
+        // Cable Club) found a dead cable half the time.
+        CableTrace("ipc[%d] idle-overflow reset (linktime<0)", linkid);
         linktime = 0;
-        // there is a very, very, small chance that this will abort
-        // a transfer that was just started
-        linkmem->numtransfers = numtransfers = 0;
+        if (numtransfers) {
+            // there is a very, very, small chance that this will abort
+            // a transfer that was just started
+            linkmem->numtransfers = numtransfers = 0;
+        }
+    }
+    // If our clock is impossibly far behind the master's published start
+    // time (asymmetric stall: one instance paused or backgrounded, or the
+    // overflow clamp above fired on one side only), waiting out the
+    // difference just serves dead air while the master blocks on our
+    // reply; resync and start immediately instead.
+    if (linkid && !transfer_direction && linkmem->numtransfers != numtransfers
+        && linkmem->lastlinktime - linktime > kMaxLinkClockLagTicks) {
+        CableTrace("ipc[%d] clock-lag resync linktime=%d lastlinktime=%d",
+            linkid, linktime, linkmem->lastlinktime);
+        linktime = linkmem->lastlinktime;
     }
     if (linkid && !transfer_direction && linktime >= linkmem->lastlinktime && linkmem->numtransfers != numtransfers) {
         numtransfers = linkmem->numtransfers;
         if (!numtransfers)
             return;
+        CableTrace("ipc[%d] slave detect #%u linktime=%d lastlinktime=%d trgbas=%d",
+            linkid, (unsigned)numtransfers, linktime, linkmem->lastlinktime,
+            linkmem->trgbas);
 
         // if this or any previous machine was dropped, no transfer
         // can take place
@@ -2888,23 +6159,28 @@ static void UpdateCableIPC(int)
             linktime = 0;
         else
             linktime -= linkmem->lastlinktime;
+        // Cap the leftover: residue above one transfer slot pre-satisfies
+        // every pacing gate below, so a run of pending transfers commits
+        // back-to-back with almost no emulated time between serial IRQs --
+        // the game's ISR (a few thousand cycles) then misses words, which
+        // corrupts block transfers and trips the game's checksum ("link
+        // error" mid-trade). The wx GUI's bursty frame pacing builds
+        // exactly this residue (observed steady-state ~2 frames); bounding
+        // it makes the slave spend the master's inter-transfer gap in its
+        // OWN emulated time, the way real hardware does. The socket slave
+        // already gets this for free by zeroing linktime at every send.
+        // (linkcmd holds this transfer's speed; tspeed is assigned from it
+        // a few lines below.)
+        if (linktime > trtimedata[0][linkmem->linkcmd[0] & 3])
+            linktime = trtimedata[0][linkmem->linkcmd[0] & 3];
 
-// there's really no point to this switch; 'M' is the only
-// possible command.
-#if 0
-		switch ((linkmem->linkcmd) >> 8)
-		{
-		case 'M':
-#endif
+        // 'M' (multiplayer start) is the only possible command here.
         tspeed = linkmem->linkcmd[0] & 3;
         transfer_direction = 1;
+        ahead_throttle_budget_us = kAheadThrottleBudgetUs;
         WRITE32LE(&g_ioMem[COMM_SIOMULTI0], 0xffffffff);
         WRITE32LE(&g_ioMem[COMM_SIOMULTI2], 0xffffffff);
-        UPDATE_REG(COMM_SIOCNT, READ16LE(&g_ioMem[COMM_SIOCNT]) & ~0x40 | 0x80);
-#if 0
-			break;
-		}
-#endif
+        UPDATE_REG(COMM_SIOCNT, (READ16LE(&g_ioMem[COMM_SIOCNT]) & ~0x40) | 0x80);
     }
 
     if (!transfer_direction)
@@ -2913,9 +6189,26 @@ static void UpdateCableIPC(int)
     if (transfer_direction <= linkmem->trgbas && linktime >= trtimedata[transfer_direction - 1][tspeed]) {
         // transfer #n -> wait for value n - 1
         if (transfer_direction > 1 && linkid != transfer_direction - 1) {
-            if (WaitForSingleObject(linksync[transfer_direction - 1], linktimeout) == WAIT_TIMEOUT) {
+            // Wait out peer stalls instead of dropping on the first missed
+            // linktimeout: a GUI instance can stop emulating indefinitely
+            // for completely healthy reasons (occluded window, drag,
+            // dialog, backgrounded app), and the old one-shot timeout
+            // rewrote the shared topology on the first miss --
+            // unrecoverable for the game even though the peer came right
+            // back. The wait keeps going for as long as the peer is still
+            // a session member (its linkflags bit is set) and its process
+            // exists; one that crashed with its flag up is caught by the
+            // per-slot liveness probe (see LinkPeerAlive), never by a
+            // wall-clock deadline.
+            if (!WaitForLinkToken(transfer_direction - 1,
+                    (uint8_t)(1 << (transfer_direction - 1)))) {
+                CableTrace("ipc[%d] slot-%d wait abandoned, dropping player %d",
+                    linkid, transfer_direction, transfer_direction - 1);
                 // assume slave has dropped off if timed out
                 if (!linkid) {
+                    // Dropping a slave rewrites the shared topology
+                    // (trgbas/linkflags/numgbas); serialize that RMW.
+                    LinkMemGuard guard;
                     linkmem->trgbas = (uint8_t)(transfer_direction - 1);
                     int f = linkmem->linkflags;
                     f &= ~(1 << (transfer_direction - 1));
@@ -2949,7 +6242,13 @@ static void UpdateCableIPC(int)
             UPDATE_REG(COMM_SIOCNT, READ16LE(&g_ioMem[COMM_SIOCNT]) & ~4);
             UPDATE_REG(COMM_RCNT, 10);
             linkmem->linkdata[linkid] = READ16LE(&g_ioMem[COMM_SIODATA8]);
-            ReleaseSemaphore(linksync[linkid], linkmem->numgbas - 1, NULL);
+            CableTrace("ipc[%d] slave latch data=%04x linktime=%d", linkid,
+                linkmem->linkdata[linkid], linktime);
+            // The waiters this transfer are the trgbas participants minus
+            // the sender; posting numgbas - 1 leaks tokens whenever a
+            // machine joined or dropped mid-session (numgbas > trgbas),
+            // pre-satisfying a rejoining slave's next wait.
+            ReleaseSemaphore(linksync[linkid], linkmem->trgbas - 1, NULL);
         }
         if (linkid == transfer_direction - 1) {
             // SO becomes low to begin next trasnfer
@@ -2957,38 +6256,64 @@ static void UpdateCableIPC(int)
             UPDATE_REG(COMM_RCNT, 0x22);
         }
 
-        // next cycle
-        transfer_direction = !transfer_direction;
+        // next cycle; this is a 1-based transfer counter here, not a
+        // SENDING/RECEIVING flag (see the > trgbas completion check below)
+        transfer_direction++;
     }
 
-    if (transfer_direction > linkmem->trgbas && linktime >= trtimeend[transfer_direction - 3][tspeed]) {
+    // trgbas can collapse to 1 after a drop, making transfer_direction 2
+    // here; clamp so the lookups below can't index trtimeend[-1].
+    int tt = transfer_direction - 3;
+    if (tt < 0)
+        tt = 0;
+    if (transfer_direction > linkmem->trgbas && linktime >= trtimeend[tt][tspeed]) {
         // wait for slaves to finish
         // this keeps unfinished slaves from screwing up last xfer
         // not strictly necessary; may just slow things down
         if (!linkid) {
-            for (int i = 2; i < transfer_direction; i++)
-                if (WaitForSingleObject(linksync[0], linktimeout) == WAIT_TIMEOUT) {
+            for (int i = 2; i < transfer_direction; i++) {
+                // Same stall-tolerant wait as the slot wait above: don't
+                // reset a healthy session over one transient stall. Any
+                // still-flagged slave keeps the wait alive.
+                if (!WaitForLinkToken(0,
+                        (uint8_t)(linkmem->linkflags & ~1u))) {
+                    CableTrace("ipc[%d] completion wait abandoned, resetting comm",
+                        linkid);
                     // impossible to determine which slave died
                     // so leave them alone for now
                     systemScreenMessage(_("Unknown slave timed out; resetting comm"));
                     linkmem->numtransfers = numtransfers = 0;
                     break;
                 }
+            }
         } else if (linkmem->trgbas > linkid)
             // signal master that this slave is finished
             ReleaseSemaphore(linksync[0], 1, NULL);
-        linktime -= trtimeend[transfer_direction - 3][tspeed];
+        linktime -= trtimeend[tt][tspeed];
         transfer_direction = 0;
         uint16_t value = READ16LE(&g_ioMem[COMM_SIOCNT]);
-        if (!linkid)
-            value |= 4; // SI becomes high on slaves after xfer
+        // SI returns high on SLAVES after the transfer (the previous
+        // device's SO idles high); the master's SI pin is hardwired low.
+        // This condition used to be inverted (!linkid), which set SI on the
+        // master after every transfer -- and Pokémon's per-frame master
+        // election (master ⇔ SD=1, SI=0, ID=0) then demoted the master, so
+        // no second transfer was ever started: the Cable Club sat on
+        // "Please wait." forever after exactly one exchange.
+        if (linkid)
+            value |= 4;
+        else
+            value &= ~4;
         UPDATE_REG(COMM_SIOCNT, (value & 0xff0f) | (linkid << 4));
         // SC/SI high after transfer
         UPDATE_REG(COMM_RCNT, linkid ? 15 : 11);
-        if (value & 0x4000) {
-            IF |= 0x80;
-            UPDATE_REG(0x202, IF);
-        }
+        CableTrace("ipc[%d] commit M0=%04x M1=%04x M2=%04x M3=%04x irq=%d",
+            linkid, READ16LE(&g_ioMem[COMM_SIOMULTI0]),
+            READ16LE(&g_ioMem[COMM_SIOMULTI1]),
+            READ16LE(&g_ioMem[COMM_SIOMULTI2]),
+            READ16LE(&g_ioMem[COMM_SIOMULTI3]), (value & 0x4000) ? 1 : 0);
+        LinkObserveCommit();
+        if (value & 0x4000)
+            CPURaiseSioIRQ();
     }
 }
 
@@ -3001,7 +6326,7 @@ static void StartRFU(uint16_t value)
         rfu_enabled = (siomode == NORMAL32);
 
     if (((READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x5080) == 0x1000) && ((value & 0x5080) == 0x5080)) { //RFU Reset, may also occur before cable link started
-        log("RFU Reset2 : %04X  %04X  %d\n", READ16LE(&g_ioMem[COMM_RCNT]), READ16LE(&g_ioMem[COMM_SIOCNT]), GetTickCount());
+        //log("RFU Reset2 : %04X  %04X  %d\n", READ16LE(&g_ioMem[COMM_RCNT]), READ16LE(&g_ioMem[COMM_SIOCNT]), GetTickCount());
         linkmem->rfu_listfront[vbaid] = 0;
         linkmem->rfu_listback[vbaid] = 0;
     }
@@ -3014,8 +6339,7 @@ static void StartRFU(uint16_t value)
 			value |= 4; //bit.2=1 (otherside is Not Ready)*/
             if (READ16LE(&g_ioMem[COMM_SIOCNT]) & 0x4000) //IRQ Enable
             {
-                IF |= 0x80; //Serial Communication
-                UPDATE_REG(0x202, IF); //Interrupt Request Flags / IRQ Acknowledge
+                CPURaiseSioIRQ(); //Serial Communication
             }
             value &= 0xff7f; //Start bit.7 reset //may cause the game to retry sending again
             //value |= 0x0008; //SO bit.3 set automatically upon transfer completion
@@ -3032,7 +6356,13 @@ static void StartRFU(uint16_t value)
     switch (GetSIOMode(value, READ16LE(&g_ioMem[COMM_RCNT]))) {
     case NORMAL8:
         rfu_polarity = 0;
-        UPDATE_REG(COMM_SIOCNT, value);
+        SioStandaloneSiocntWrite(value);
+        return;
+    case MULTIPLAYER:
+    case UART:
+        // The wireless adapter does not participate in Multi or UART
+        // mode: bare-console stand-alone semantics.
+        SioStandaloneSiocntWrite(value);
         return;
         break;
     case NORMAL32:
@@ -3058,6 +6388,9 @@ static void StartRFU(uint16_t value)
             else
                 rfu_transfer_end = 256;
             uint16_t siodata_h = READ16LE(&g_ioMem[COMM_SIODATA32_H]);
+            RfuTrace("ipc st=%d out=%08X cnt=%04X cmd=%02X pol=%d",
+                rfu_state, READ32LE(&g_ioMem[COMM_SIODATA32_L]), value,
+                rfu_cmd, rfu_polarity);
             switch (rfu_state) {
             case RFU_INIT:
                 if (READ32LE(&g_ioMem[COMM_SIODATA32_L]) == 0xb0bb8001) {
@@ -3097,7 +6430,7 @@ static void StartRFU(uint16_t value)
                             //previous important data need to be received successfully before sending another important data
                             rfu_lasttime = GetTickCount(); //just to mark the last time a data being sent
                             if (!speedhack) {
-                                while (linkmem->numgbas >= 2 && linkmem->rfu_q[vbaid] > 1 && vbaid != gbaid && linkmem->rfu_signal[vbaid] && linkmem->rfu_signal[gbaid] && (GetTickCount() - rfu_lasttime) < (DWORD)linktimeout) {
+                                while (linkmem->numgbas >= 2 && linkmem->rfu_q[vbaid] > 1 && vbaid != gbaid && linkmem->rfu_signal[vbaid] && linkmem->rfu_signal[gbaid] && (GetTickCount() - rfu_lasttime) < (uint32_t)linktimeout) {
                                     if (!rfu_ishost)
                                         SetEvent(linksync[gbaid]);
                                     else //unlock other gba, allow other gba to move (sending their data)  //is max value of vbaid=1 ?
@@ -3138,7 +6471,7 @@ static void StartRFU(uint16_t value)
                             rfu_lasttime = GetTickCount();
                             if (!speedhack) {
                                 //2 players connected
-                                while (linkmem->numgbas >= 2 && linkmem->rfu_q[vbaid] > 1 && vbaid != gbaid && linkmem->rfu_signal[vbaid] && linkmem->rfu_signal[gbaid] && (GetTickCount() - rfu_lasttime) < (DWORD)linktimeout) {
+                                while (linkmem->numgbas >= 2 && linkmem->rfu_q[vbaid] > 1 && vbaid != gbaid && linkmem->rfu_signal[vbaid] && linkmem->rfu_signal[gbaid] && (GetTickCount() - rfu_lasttime) < (uint32_t)linktimeout) {
                                     if (!rfu_ishost)
                                         SetEvent(linksync[gbaid]); //unlock other gba, allow other gba to move (sending their data)  //is max value of vbaid=1 ?
                                     else
@@ -3213,7 +6546,8 @@ static void StartRFU(uint16_t value)
                                     if (!ok) {
                                         rfu_curclient = rfu_numclients;
                                         linkmem->rfu_clientidx[(rfu_masterdata[0] - 0x61f1) >> 3] = rfu_numclients;
-                                        rfu_clientlist[rfu_numclients] = rfu_masterdata[0] | (rfu_numclients++ << 16);
+                                        rfu_clientlist[rfu_numclients] = rfu_masterdata[0] | (rfu_numclients << 16);
+                                        rfu_numclients++;
                                         gbaid = (rfu_masterdata[0] - 0x61f1) >> 3;
                                         linkmem->rfu_signal[gbaid] = 0xffffffff >> ((3 - (rfu_numclients - 1)) << 3);
                                     }
@@ -3256,6 +6590,7 @@ static void StartRFU(uint16_t value)
                             rfu_numclients = 0;
                             linkmem->rfu_is_host[vbaid] = 0; //to prevent both GBAs from acting as Host and thinking both of them have Client?
                             linkmem->rfu_q[vbaid] = 0; //to prevent leftover data from previous session received immediately in the new session
+                            [[fallthrough]];
                         case 0x1d: // no visible difference
                             linkmem->rfu_is_host[vbaid] = 0;
                             memset(rfu_masterdata, 0, sizeof(linkmem->rfu_broadcastdata[vbaid]));
@@ -3437,8 +6772,9 @@ static void StartRFU(uint16_t value)
                             linkmem->rfu_listfront[vbaid] = 0;
                             linkmem->rfu_listback[vbaid] = 0;
                             linkmem->rfu_q[vbaid] = 0; //to prevent leftover data from previous session received immediately in the new session
-                        //DATALIST.clear();
-                        //c_s.Unlock();
+                            //DATALIST.clear();
+                            //c_s.Unlock();
+                            [[fallthrough]];
                         case 0x1b: //host, might reset some data? may be used in the middle of host<->client communication w/o causing clients to dc?
                             //linkmem->rfu_request[vbaid] = 0; //to prevent both GBAs from acting as Client and thinking one of them is a Host?
                             linkmem->rfu_broadcastdata[vbaid][0] = 0; //0 may cause player unable to join in pokemon union room?
@@ -3489,6 +6825,7 @@ static void StartRFU(uint16_t value)
 
                         case 0x3d: // init/reset rfu data
                             rfu_initialized = false;
+                            [[fallthrough]];
                         case 0x10: // init/reset rfu data
                             if (vbaid != gbaid) { //(linkmem->numgbas >= 2)
                                 //linkmem->rfu_signal[gbaid] = 0;
@@ -3642,7 +6979,7 @@ static void StartRFU(uint16_t value)
                                 linktime = 1; //needed to synchronize both performance and for Digimon Racing's client to join successfully //numtransfers used to reset linktime to prevent it from reaching beyond max value of integer? //numtransfers doesn't seems to be used?
                             //linkmem->rfu_linktime[vbaid] = linktime; //save the ticks before reseted to zero
 
-                            if (rfu_cansend && rfu_qsend2 >= 0) {
+                            if (rfu_cansend) {
                                 /*memcpy(linkmem->rfu_data[vbaid],rfu_masterdata,4*rfu_qsend2);
 								linkmem->rfu_proto[vbaid] = 0; //UDP-like
 								if(rfu_ishost)
@@ -3720,12 +7057,13 @@ static void StartRFU(uint16_t value)
                             } else {
                                 //log("%08X : IgnoredSend[%02X] %d\n", GetTickCount(), rfu_cmd, rfu_qsend2);
                             }
-                        //numtransfers++; //not needed, just to keep track
-                        //if((numtransfers++)==0) linktime = 1; //may not be needed here?
-                        //linkmem->rfu_linktime[vbaid] = linktime; //may not be needed here? save the ticks before reseted to zero
-                        //linktime = 0; //may not be needed here? //need to zeroed when sending? //0 might cause slowdown in performance
-                        //TODO: there is still a chance for 0x25 to be used at the same time on both GBA (both GBAs acting as client but keep sending & receiving using 0x25 & 0x26 for infinity w/o updating the screen much)
-                        //Waiting here for previous data to be received might be too late! as new data already sent before finalization cmd
+                            //numtransfers++; //not needed, just to keep track
+                            //if((numtransfers++)==0) linktime = 1; //may not be needed here?
+                            //linkmem->rfu_linktime[vbaid] = linktime; //may not be needed here? save the ticks before reseted to zero
+                            //linktime = 0; //may not be needed here? //need to zeroed when sending? //0 might cause slowdown in performance
+                            //TODO: there is still a chance for 0x25 to be used at the same time on both GBA (both GBAs acting as client but keep sending & receiving using 0x25 & 0x26 for infinity w/o updating the screen much)
+                            //Waiting here for previous data to be received might be too late! as new data already sent before finalization cmd
+                            [[fallthrough]];
                         case 0x27: // wait for data ?
                         case 0x37: // wait for data ?
                             //numtransfers++; //not needed, just to keep track
@@ -3814,14 +7152,29 @@ static void StartRFU(uint16_t value)
                         else
                             rfu_buf = READ32LE(&g_ioMem[COMM_SIODATA32_L]);
                     }
-                } else { //unknown COMM word //in MarioGolfAdv (when a player/client exiting lobby), There is a possibility COMM = 0x7FFE8001, PrevVAL = 0x5087, PrevCOM = 0, is this part of initialization?
-                    log("%08X : UnkCOM %08X  %04X  %08X %08X\n", GetTickCount(), READ32LE(&g_ioMem[COMM_SIODATA32_L]), PrevVAL, PrevCOM, PrevDAT);
-                    /*rfu_cmd ^= 0x80;
-				 UPDATE_REG(COMM_SIODATA32_L, 0);
-				 UPDATE_REG(COMM_SIODATA32_H, 0x8000);*/
-                    rfu_state = RFU_INIT; //to prevent the next reinit words from getting in finalization processing (here), may cause MarioGolfAdv to show Linking error when this occurs instead of continuing with COMM cmd
-                    //UPDATE_REG(COMM_SIODATA32_H, READ16LE(&g_ioMem[COMM_SIODATA32_L])); //replying with reversed words may cause MarioGolfAdv to reinit RFU when COMM = 0x7FFE8001
-                    //UPDATE_REG(COMM_SIODATA32_L, a);
+                } else { //unknown COMM word
+                    // Same three-way handling as the socket path (see
+                    // StartRFUSocket): a mid-session login restart (LSBs =
+                    // "NI" key, e.g. 0x7FFF494E) drops to RFU_INIT with
+                    // clean polarity/command state; a stray login-tail word
+                    // with the 0x7FF prefix (MarioGolfAdv's 0x7FFE8001 on
+                    // lobby exit) stays in RFU_COMM; anything else resyncs
+                    // via a fresh login. This copy used to reset
+                    // unconditionally, which broke the MarioGolfAdv case
+                    // and carried stale polarity into re-logins.
+                    const uint32_t com = READ32LE(&g_ioMem[COMM_SIODATA32_L]);
+                    log("%08X : UnkCOM %08X  %04X  %08X %08X\n", GetTickCount(), com, PrevVAL, PrevCOM, PrevDAT);
+                    if ((com & 0xFFFF) == 0x494E) { // login restart ("NI")
+                        rfu_state = RFU_INIT;
+                        rfu_polarity = 0;
+                        rfu_cmd = 0;
+                        rfu_cmd2 = 0;
+                        rfu_lastcmd = 0;
+                        rfu_lastcmd2 = 0;
+                        rfu_waiting = false;
+                    } else if ((com >> 20) != 0x7ff) {
+                        rfu_state = RFU_INIT;
+                    }
                     rfu_buf = (READ16LE(&g_ioMem[COMM_SIODATA32_L]) << 16) | siodata_h;
                 }
                 break;
@@ -3835,7 +7188,11 @@ static void StartRFU(uint16_t value)
 
                 switch (rfu_cmd) {
                 case 0x16:
-                    linkmem->rfu_broadcastdata[vbaid][1 + rfu_counter++] = READ32LE(&g_ioMem[COMM_SIODATA32_L]);
+                    if (rfu_counter < kRfuBroadcastPayloadWords) {
+                        linkmem->rfu_broadcastdata[vbaid][1 + rfu_counter] =
+                            READ32LE(&g_ioMem[COMM_SIODATA32_L]);
+                    }
+                    rfu_counter++;
                     break;
 
                 case 0x17:
@@ -3940,8 +7297,9 @@ static void StartRFU(uint16_t value)
 
         if (rfu_polarity)
             value ^= 4; // sometimes it's the other way around
-    /*value &= 0xfffb;
+        /*value &= 0xfffb;
 		value |= (value & 1)<<2;*/
+        [[fallthrough]];
     default:
         UPDATE_REG(COMM_SIOCNT, value);
         return;
@@ -3963,7 +7321,7 @@ bool LinkRFUUpdate()
                         //c_s.Lock();
                         ok = linkmem->rfu_signal[vbaid] && linkmem->rfu_q[vbaid] > 1 && rfu_qsend > 1;
                         //c_s.Unlock();
-                        if (ok && (GetTickCount() - rfu_lasttime) < (DWORD)linktimeout) {
+                        if (ok && (GetTickCount() - rfu_lasttime) < (uint32_t)linktimeout) {
                             return false;
                         }
                         if (linkmem->rfu_q[vbaid] < 2 || rfu_qsend > 1) {
@@ -3976,7 +7334,7 @@ bool LinkRFUUpdate()
                         rfu_buf = 0x80000000;
                     } else {
 
-                        if (((rfu_cmd == 0x11 || rfu_cmd == 0x1a || rfu_cmd == 0x26) && (GetTickCount() - rfu_lasttime) < 16) || ((rfu_cmd == 0xa5 || rfu_cmd == 0xb5) && (GetTickCount() - rfu_lasttime) < 16) || ((rfu_cmd == 0xa7 || rfu_cmd == 0xb7) && (GetTickCount() - rfu_lasttime) < (DWORD)linktimeout)) {
+                        if (((rfu_cmd == 0x11 || rfu_cmd == 0x1a || rfu_cmd == 0x26) && (GetTickCount() - rfu_lasttime) < 16) || ((rfu_cmd == 0xa5 || rfu_cmd == 0xb5) && (GetTickCount() - rfu_lasttime) < 16) || ((rfu_cmd == 0xa7 || rfu_cmd == 0xb7) && (GetTickCount() - rfu_lasttime) < (uint32_t)linktimeout)) {
                             //c_s.Lock();
                             ok = (linkmem->rfu_listfront[vbaid] != linkmem->rfu_listback[vbaid]);
                             //c_s.Unlock();
@@ -4015,8 +7373,117 @@ bool LinkRFUUpdate()
     return true;
 }
 
+// Pacing of an adapter session over IPC. The adapter's emulation has no
+// clock of its own between the games: each runs free and waits for the
+// other's data by wall time, so while one stopped (paused, a window
+// dragged, a process starved of CPU) the other's game went on and its RFU
+// library gave the session up after a few hundred milliseconds, and two
+// games running unthrottled drifted apart by however much emulated time a
+// wait burned on either side, piling one's packets up in the other's queue.
+// So the games of a room run in step, as the cable's do (UpdateCableIPC):
+// one that is more than kRfuIpcLeadTicks of emulated time ahead of a member
+// holds until that member catches up, and a stopped member stops the rest.
+// Their progress is counted from where each one's clock stood when the
+// room took its members, which the host alone records (rfu_pace_base):
+// with one baseline for all, one game's lead is the other's lag, so two
+// cannot both hold for each other.
+static const int32_t kRfuIpcLeadTicks = 2 * (TICKS_PER_SECOND / 60);
+static uint32_t rfu_ipc_unpublished = 0;
+static uint8_t rfu_ipc_room = 0; // the members the host last recorded
+
+// The host's side: record the room's members and their clocks whenever
+// they change.
+static void RfuIpcHostRecord()
+{
+    if (!rfu_ishost) {
+        // Only a host writes the room; one that stopped hosting closes it.
+        if (rfu_ipc_room && linkmem->rfu_pace_mask == rfu_ipc_room)
+            linkmem->rfu_pace_mask = 0;
+        rfu_ipc_room = 0;
+        return;
+    }
+    uint8_t room = 0;
+    for (int i = 0; i < 4; i++)
+        if (i != vbaid && (linkmem->linkflags & (1 << i))
+            && (linkmem->rfu_is_host[vbaid] & (1 << i)))
+            room |= (uint8_t)(1 << i);
+    if (room)
+        room |= (uint8_t)(1 << vbaid);
+    // The shared room is checked as well: a new session (InitIPC) starts
+    // with none, whatever this process recorded in the last.
+    if (room == rfu_ipc_room && linkmem->rfu_pace_mask == room)
+        return;
+    rfu_ipc_room = room;
+    linkmem->rfu_pace_mask = 0; // while the bases change
+    for (int i = 0; i < 4; i++)
+        if (room & (1 << i))
+            linkmem->rfu_pace_base[i] = linkmem->core_clock[i];
+    linkmem->rfu_pace_mask = room;
+}
+
+// How far this game is ahead of the room's member furthest behind, in
+// ticks (0 when it is in no room, or no one is behind).
+static int32_t RfuIpcLead()
+{
+    const uint8_t room = linkmem->rfu_pace_mask;
+    if (!(room & (1 << vbaid)))
+        return 0;
+    const int32_t mine = (int32_t)(linkmem->core_clock[vbaid]
+        - linkmem->rfu_pace_base[vbaid]);
+    int32_t lead = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i == vbaid || !(room & (1 << i))
+            || !(linkmem->linkflags & (1 << i)))
+            continue;
+        const int32_t theirs = (int32_t)(linkmem->core_clock[i]
+            - linkmem->rfu_pace_base[i]);
+        if (mine - theirs > lead)
+            lead = mine - theirs;
+    }
+    return lead;
+}
+
+static void RfuIpcPace(int ticks)
+{
+    rfu_ipc_unpublished += (uint32_t)ticks;
+    if (rfu_ipc_unpublished < kClockPublishTicks && !transfer_direction)
+        return;
+    linkmem->core_clock[vbaid] += rfu_ipc_unpublished;
+    rfu_ipc_unpublished = 0;
+    RfuIpcHostRecord();
+    if (RfuIpcLead() <= kRfuIpcLeadTicks)
+        return;
+    int dry = 0;
+    while (!LinkIsClosing() && RfuIpcLead() > kRfuIpcLeadTicks) {
+        if (link_doorbell_self >= 0 && link_doorbell[link_doorbell_self] != NULL)
+            WaitForSingleObject(link_doorbell[link_doorbell_self], 1);
+        else {
+#ifdef _WIN32
+            Sleep(1);
+#else
+            struct timespec ts = { 0, 1000 * 1000 };
+            nanosleep(&ts, NULL);
+#endif
+        }
+        // The host may have left the room or closed the session while we
+        // wait: RfuIpcLead() reads the room afresh. Every ~2 s make sure
+        // the members we wait on still exist.
+        if (++dry >= 2048) {
+            dry = 0;
+            const uint8_t room = linkmem->rfu_pace_mask;
+            bool alive = false;
+            for (int i = 0; i < 4; i++)
+                if (i != vbaid && (room & (1 << i)) && LinkPeerAlive(i))
+                    alive = true;
+            if (!alive)
+                break;
+        }
+    }
+}
+
 static void UpdateRFUIPC(int ticks)
 {
+    RfuIpcPace(ticks);
     if (rfu_enabled) {
         rfu_transfer_end -= ticks;
 
@@ -4024,9 +7491,11 @@ static void UpdateRFUIPC(int ticks)
             if (transfer_direction && rfu_transfer_end <= 0) {
                 transfer_direction = 0;
                 uint16_t value = READ16LE(&g_ioMem[COMM_SIOCNT]);
+                RfuTrace("ipc st=%d  in=%08X cnt=%04X cmd=%02X pol=%d done",
+                    rfu_state, READ32LE(&g_ioMem[COMM_SIODATA32_L]), value,
+                    rfu_cmd, rfu_polarity);
                 if (value & 0x4000) {
-                    IF |= 0x80;
-                    UPDATE_REG(0x202, IF);
+                    CPURaiseSioIRQ();
                 }
 
                 //if (rfu_polarity) value ^= 4;
@@ -4042,145 +7511,289 @@ static void UpdateRFUIPC(int ticks)
     }
 }
 
+// The Game Boy link over IPC: each side's slot (linkcmd/linkdata[linkid]) is
+// its outbox, holding one frame until the other side takes it (and clears
+// the command). The frames are the socket link's (see kGBFrameRequest): the
+// command's high byte is the kind, its low byte the sequence number, and
+// linkdata the byte. Kind-less, a reply a timed-out exchange left behind
+// was taken for the next exchange's, and two games clocking at once each
+// took the other's byte.
+static uint8_t gb_ipc_seq = 0;
+
 void gbInitLinkIPC()
 {
     LinkIsWaiting = false;
     LinkFirstTime = true;
     linkmem->linkcmd[linkid] = 0;
     linkmem->linkdata[linkid] = 0xff;
+    gb_ipc_seq = 0;
+}
+
+// Put a frame in our outbox once the other side has taken the last one;
+// false if it has not by `deadline` (GetTickCount()).
+static bool GBIpcPut(uint8_t kind, uint8_t seq, uint8_t data, uint32_t deadline)
+{
+    while (linkmem->linkcmd[linkid]) {
+        if ((int32_t)(GetTickCount() - deadline) >= 0)
+            return false;
+        WaitForSingleObject(linksync[linkid], 1);
+        ResetEvent(linksync[linkid]);
+    }
+    linkmem->linkdata[linkid] = data;
+    linkmem->linkcmd[linkid] = (uint16_t)((kind << 8) | seq);
+    SetEvent(linksync[linkid]);
+    return true;
+}
+
+// Take the frame in the other side's outbox, if there is one.
+static bool GBIpcTake(uint8_t* kind, uint8_t* seq, uint8_t* data)
+{
+    const uint16_t cmd = linkmem->linkcmd[1 - linkid];
+    if (!cmd)
+        return false;
+    *kind = (uint8_t)(cmd >> 8);
+    *seq = (uint8_t)cmd;
+    *data = (uint8_t)linkmem->linkdata[1 - linkid];
+    linkmem->linkcmd[1 - linkid] = 0;
+    SetEvent(linksync[1 - linkid]);
+    return true;
 }
 
 uint8_t gbStartLinkIPC(uint8_t b) //used on internal clock
 {
-    uint8_t dat = 0xff; //master (w/ internal clock) will gets 0xff if slave is turned off (or not ready yet also?)
-    //if(linkid) return 0xff; //b; //Slave shouldn't be sending from here
-    //int gbSerialOn = (gbMemory[0xff02] & 0x80); //not needed?
-    gba_link_enabled = true; //(gbMemory[0xff02]!=0); //not needed?
+    uint8_t dat = 0xff; // what a clocked transfer shifts in with no listener
+    gba_link_enabled = true;
     rfu_enabled = false;
 
-    if (!gba_link_enabled)
-        return 0xff;
+    if (GetLinkMode() != LINK_GAMEBOY_IPC)
+        return dat;
 
-    //Single Computer
-    if (GetLinkMode() == LINK_GAMEBOY_IPC) {
-        uint32_t tm = GetTickCount();
-        do {
-            WaitForSingleObject(linksync[linkid], 1);
-            ResetEvent(linksync[linkid]);
-        } while (linkmem->linkcmd[linkid] && (GetTickCount() - tm) < (uint32_t)linktimeout);
-        linkmem->linkdata[linkid] = b;
-        linkmem->linkcmd[linkid] = 1;
-        SetEvent(linksync[linkid]);
-
-        LinkIsWaiting = false;
-        tm = GetTickCount();
-        do {
+    const uint32_t deadline = GetTickCount() + (uint32_t)linktimeout;
+    const uint8_t seq = ++gb_ipc_seq;
+    LinkIsWaiting = false;
+    if (GBIpcPut(kGBFrameRequest, seq, b, deadline)) {
+        // Busy answers owed to the other side's requests (it clocked too),
+        // sent as our outbox frees up.
+        int busy_owed = -1;
+        for (;;) {
+            if (busy_owed >= 0 && !linkmem->linkcmd[linkid]) {
+                GBIpcPut(kGBFrameBusy, (uint8_t)busy_owed, 0xff, deadline);
+                busy_owed = -1;
+            }
+            uint8_t kind, fseq, fdata;
+            if (GBIpcTake(&kind, &fseq, &fdata)) {
+                if (kind == kGBFrameReply && fseq == seq) {
+                    dat = fdata;
+                    gb_exchange_answered = true;
+                    break;
+                }
+                if (kind == kGBFrameBusy && fseq == seq)
+                    break; // it was clocking too: nothing for either
+                if (kind == kGBFrameRequest)
+                    busy_owed = fseq;
+                continue; // anything else is too late for its exchange
+            }
+            if ((int32_t)(GetTickCount() - deadline) >= 0)
+                break;
             WaitForSingleObject(linksync[1 - linkid], 1);
             ResetEvent(linksync[1 - linkid]);
-        } while (!linkmem->linkcmd[1 - linkid] && (GetTickCount() - tm) < (uint32_t)linktimeout);
-        if (linkmem->linkcmd[1 - linkid]) {
-            dat = (uint8_t)linkmem->linkdata[1 - linkid];
-            linkmem->linkcmd[1 - linkid] = 0;
-        } //else LinkIsWaiting = true;
-        SetEvent(linksync[1 - linkid]);
-
-        LinkFirstTime = true;
-        if (dat != 0xff /*||b==0x00||dat==0x00*/)
-            LinkFirstTime = false;
-
-        return dat;
+        }
     }
+
+    LinkFirstTime = dat == 0xff;
     return dat;
 }
 
 uint16_t gbLinkUpdateIPC(uint8_t b, int gbSerialOn) //used on external clock
 {
-    uint8_t dat = b; //0xff; //slave (w/ external clocks) won't be getting 0xff if master turned off
-    BOOL recvd = false;
+    uint8_t dat = b;
+    bool recvd = false;
 
-    gba_link_enabled = true; //(gbMemory[0xff02]!=0);
+    gba_link_enabled = true;
     rfu_enabled = false;
 
-    if (gbSerialOn) {
-        if (gba_link_enabled) {
-            //Single Computer
-            if (GetLinkMode() == LINK_GAMEBOY_IPC) {
-                uint32_t tm; // = GetTickCount();
-                //do {
-                WaitForSingleObject(linksync[1 - linkid], linktimeout);
-                ResetEvent(linksync[1 - linkid]);
-                //} while (!linkmem->linkcmd[1-linkid] && (GetTickCount()-tm)<(uint32_t)linktimeout);
-                if (linkmem->linkcmd[1 - linkid]) {
-                    dat = (uint8_t)linkmem->linkdata[1 - linkid];
-                    linkmem->linkcmd[1 - linkid] = 0;
-                    recvd = true;
-                    LinkIsWaiting = false;
-                } else
-                    LinkIsWaiting = true;
-                SetEvent(linksync[1 - linkid]);
-
-                if (!LinkIsWaiting) {
-                    tm = GetTickCount();
-                    do {
-                        WaitForSingleObject(linksync[linkid], 1);
-                        ResetEvent(linksync[linkid]);
-                    } while (linkmem->linkcmd[1 - linkid] && (GetTickCount() - tm) < (uint32_t)linktimeout);
-                    if (!linkmem->linkcmd[linkid]) {
-                        linkmem->linkdata[linkid] = b;
-                        linkmem->linkcmd[linkid] = 1;
-                    }
-                    SetEvent(linksync[linkid]);
-                }
-            }
+    if (gbSerialOn && GetLinkMode() == LINK_GAMEBOY_IPC) {
+        // Poll: take the other side's request if it has clocked one, and
+        // otherwise let this console run on, as a real one does while it
+        // waits for the other's clock. Waiting here for it, at every serial
+        // tick with a transfer armed, froze this console's time while the
+        // other's ran on, and Pokémon Crystal's Cable Club check-in left the
+        // listener waiting for a byte it had been overrun on. Replies and
+        // busy answers that come now are too late for our own exchanges.
+        uint8_t kind, seq, fdata;
+        while (!recvd && GBIpcTake(&kind, &seq, &fdata)) {
+            if (kind != kGBFrameRequest)
+                continue;
+            dat = fdata;
+            recvd = true;
+            GBIpcPut(kGBFrameReply, seq, b,
+                GetTickCount() + (uint32_t)linktimeout);
         }
-
-        if (dat == 0xff /*||dat==0x00||b==0x00*/) //dat==0xff||dat==0x00
+        LinkIsWaiting = !recvd;
+        if (dat == 0xff)
             LinkFirstTime = true;
     }
-    return ((dat << 8) | (recvd & (uint8_t)0xff));
+    return ((dat << 8) | (recvd ? 1 : 0));
 }
 
 static void CloseIPC()
 {
-    int f = linkmem->linkflags;
-    f &= ~(1 << linkid);
-    if (f & 0xf) {
+    // Nothing to do when InitIPC never succeeded -- its error paths clean
+    // up after themselves, and the last-one-out logic below must not run
+    // with no session attached: it would unlink a live session's objects
+    // out from under its members.
+    if (linkmem == NULL)
+        return;
+
+#if (defined __WIN32__ || defined _WIN32)
+    // The whole teardown, so a starting instance sees the session either
+    // whole or gone (see LinkInitLock).
+    LinkInitLock init_lock(LinkInitLockName());
+#endif
+
+    [[maybe_unused]] int f = 0;
+    {
+        // Clearing our slot and recomputing the peer count is a
+        // read-modify-write on the shared topology; serialize it.
+        LinkMemGuard guard;
+        f = linkmem->linkflags;
+        f &= ~(1 << linkid);
         linkmem->linkflags = (uint8_t)f;
-        int n = linkmem->numgbas;
-        for (int i = 0; i < n; i--)
-            if (f <= (1 << (i + 1)) - 1) {
-                linkmem->numgbas = (uint8_t)(i + 1);
-                break;
-            }
+        // Stop driving GP pins for the peers that remain.
+        linkmem->gp_rcnt[linkid] = 0;
+        // numgbas is (highest still-connected slot) + 1. The old loop
+        // wrote "for (i = 0; i < n; i--)", which decrements i in a "< n"
+        // test -- it never scanned and left numgbas stale, corrupting the
+        // topology seen by the peers that remained.
+        int highest = 0;
+        for (int i = 0; i < 4; i++)
+            if (f & (1 << i))
+                highest = i + 1;
+        linkmem->numgbas = (uint8_t)highest;
     }
+
+    // Retire our liveness token only after the flag above is cleared, so
+    // no probe can see "flag set, process gone" during a clean close.
+    LinkAliveRelease();
 
     for (int i = 0; i < 4; i++) {
         if (linksync[i] != NULL) {
 #if (defined __WIN32__ || defined _WIN32)
             ReleaseSemaphore(linksync[i], 1, NULL);
             CloseHandle(linksync[i]);
+#elif defined(VBAM_LINK_FILE_SHM)
+            // Owned by the shared mapping, which LinkFileShmClose()
+            // unmaps below, so there is nothing to close or unlink. Don't
+            // post either: the count is visible to every peer still in the
+            // session, and a stray token there reads as a completed
+            // transfer. Peers notice us leaving via linkflags, and every
+            // wait on these is bounded by linktimeout anyway.
+#elif defined(VBAM_LINK_NO_IPC)
+            // Never opened (InitIPC() refuses to start a session).
 #else
+            // Wake a peer blocked on this semaphore now rather than after
+            // its full linktimeout (mirrors the Win32 branch); the master's
+            // pre-start drain reclaims the stray token.
+            link_sem_post(linksync[i]);
             sem_close(linksync[i]);
-            if (!(f & 0xf)) {
-                linkevent[sizeof(linkevent) - 2] = (char)i + '1';
-                sem_unlink(linkevent);
-            }
 #endif
+            linksync[i] = NULL;
+        }
+        // The doorbells were never closed here, which kept their objects
+        // alive (Windows) and leaked a descriptor and, until the next
+        // session in the namespace, the name (POSIX) on every close.
+        if (link_doorbell[i] != NULL) {
+#if (defined __WIN32__ || defined _WIN32)
+            CloseHandle(link_doorbell[i]);
+#elif !defined(VBAM_LINK_FILE_SHM) && !defined(VBAM_LINK_NO_IPC)
+            sem_close(link_doorbell[i]);
+#endif
+            link_doorbell[i] = NULL;
         }
     }
+    link_doorbell_self = -1;
+
+    // Tear down the structural lock; name unlinking is the last-one-out
+    // block's job below.
+#if (defined __WIN32__ || defined _WIN32)
+    if (linkmem_lock != NULL) {
+        CloseHandle(linkmem_lock);
+        linkmem_lock = NULL;
+    }
+#elif defined(VBAM_LINK_FILE_SHM) || defined(VBAM_LINK_NO_IPC)
+    // Part of the shared mapping (or never opened); just forget it.
+    linkmem_lock = LINK_SEM_FAILED;
+#else
+    if (linkmem_lock != LINK_SEM_FAILED) {
+        sem_close(linkmem_lock);
+        linkmem_lock = LINK_SEM_FAILED;
+    }
+#endif
+
 #if (defined __WIN32__ || defined _WIN32)
     CloseHandle(mmf);
     UnmapViewOfFile(linkmem);
-
-// FIXME: move to caller
-// (but there are no callers, so why bother?)
-//regSetDwordValue("LAN", lanlink.active);
+    mmf = NULL;
+    linkmem = NULL;
+#elif defined(VBAM_LINK_FILE_SHM)
+    // Unmaps the segment and, if we turn out to be the last participant,
+    // removes the backing file. That check is a lock probe rather than the
+    // linkflags test used above, so a session whose other members crashed
+    // without clearing their flags still gets cleaned up.
+    linkmem = NULL;
+    LinkFileShmClose();
+#elif defined(VBAM_LINK_NO_IPC)
+    linkmem = NULL;
 #else
-    if (!(f & 0xf))
-        shm_unlink("/" LOCAL_LINK_NAME);
     munmap(linkmem, sizeof(LINKDATA));
-    close(mmf);
-#endif
-}
+    linkmem = NULL;
+    if (mmf >= 0)
+        close(mmf);
+    mmf = -1;
 
+    // Last-one-out cleanup keys off the flock liveness probe rather than
+    // linkflags: a crashed peer leaves its flag bit set (yet nobody is
+    // alive, so the objects must go), while a live peer whose bit was
+    // cleared by a drop must not have its session unlinked from under it.
+    {
+        LinkInitLock init_lock(LinkLockFilePath(".init"));
+        bool last_out;
+        if (link_liveness_fd >= 0) {
+            // Drop our shared lock first; flock lock upgrades are not
+            // atomic, so probe with a fresh descriptor instead.
+            close(link_liveness_fd);
+            link_liveness_fd = -1;
+            last_out = false;
+            int probe = open(LinkLockFilePath(".flock").c_str(), O_RDWR | O_CLOEXEC);
+            if (probe >= 0) {
+                last_out = (flock(probe, LOCK_EX | LOCK_NB) == 0);
+                close(probe);
+            }
+        } else {
+            last_out = !(f & 0xf); // degraded fallback (no lock file)
+        }
+        if (last_out) {
+            shm_unlink(LinkShmName().c_str());
+            for (int i = 0; i < 4; i++) {
+                sem_unlink(LinkSemName(i).c_str());
+                sem_unlink(LinkDoorbellName(i).c_str());
+            }
+            sem_unlink(LinkLockSemName().c_str());
+            // And the lock files, which only the holder of ".init" may
+            // delete (see LinkLockFileAcquire); ".init" itself goes last.
+            if (init_lock.held()) {
+                unlink(LinkLockFilePath(".flock").c_str());
+                for (int i = 0; i < 4; i++)
+                    unlink(LinkAliveFilePath(i).c_str());
+                init_lock.Unlink();
+            }
+        }
+    }
 #endif
+
+    // Don't leak an in-progress transfer into a later InitLink().
+    transfer_direction = 0;
+    numtransfers = 0;
+    linktime = 0;
+    GpResetState();
+}

@@ -11,3 +11,934 @@ target_sources(vbam-core-fake
     PRIVATE
     fake_core.cpp
 )
+
+# save_state_tests: hardening regression tests for the save state
+# deserializers. Each case hands a hand-crafted blob to a *ReadGame()
+# function, which is what loading a malicious .sgm does, and asserts the
+# values that reach the emulator globals are in range. No ROMs needed, so
+# unlike the accuracy suites these always run.
+if(NOT COMPILE_ONLY)
+    add_executable(save_state_tests
+        save_state_test_env.cpp
+        gb_cheats_save_state_test.cpp
+        gb_bank_save_state_test.cpp
+        gba_flash_save_state_test.cpp
+        gba_eeprom_save_state_test.cpp
+        gba_sound_save_state_test.cpp
+    )
+    target_link_libraries(save_state_tests PRIVATE
+        vbam-core
+        vbam-core-fake
+        GTest::gtest_main
+    )
+    target_compile_definitions(save_state_tests PRIVATE
+        VBAM_TEST_TMP_DIR="${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    if(APPLE)
+        if(NOT LIBICONV_LIB)
+            find_library(LIBICONV_LIB NAMES libiconv iconv)
+        endif()
+        target_link_libraries(save_state_tests PRIVATE
+            "-framework CoreFoundation" ${LIBICONV_LIB})
+    endif()
+
+    if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+        vbam_gtest_discover_tests(save_state_tests)
+    endif()
+endif()
+
+# link_upnp_tests: the link's UPnP module without a router -- address
+# classification, the loopback/option checks, the stub without ENABLE_UPNP.
+# Nothing in it reaches the network.
+if(ENABLE_LINK AND NOT COMPILE_ONLY)
+    add_executable(link_upnp_tests link_upnp_test.cpp)
+    target_link_libraries(link_upnp_tests PRIVATE
+        vbam-core
+        vbam-core-fake
+        GTest::gtest_main
+    )
+    if(APPLE)
+        if(NOT LIBICONV_LIB)
+            find_library(LIBICONV_LIB NAMES libiconv iconv)
+        endif()
+        target_link_libraries(link_upnp_tests PRIVATE
+            "-framework CoreFoundation" ${LIBICONV_LIB})
+    endif()
+
+    if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+        vbam_gtest_discover_tests(link_upnp_tests)
+    endif()
+endif()
+
+# suite_runner: headless driver for mGBA's suite.gba accuracy tests.
+add_executable(suite_runner suite_runner.cpp)
+target_link_libraries(suite_runner PRIVATE vbam-core)
+
+# pc_semantics_test: ARM7TDMI PC-write semantics (bit-1 retention on
+# ARM-state PC writes, BX state select, Thumb PC writes) plus the
+# Emerald box-name ACE equivalence check. Needs no ROM; always registered.
+add_executable(pc_semantics_test pc_semantics_test.cpp)
+target_link_libraries(pc_semantics_test PRIVATE vbam-core)
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    # MinGW: through the wrapper vbam_gtest_discover_tests() uses, which puts
+    # the toolchain's bin directory first on PATH. Otherwise the runtime DLLs
+    # (libwinpthread-1.dll) come from whatever is first on PATH -- another
+    # architecture's on CI -- and the loader's error dialog holds the test
+    # until it times out.
+    set(_pc_semantics_test pc_semantics_test)
+    if(MINGW AND MINGW_TEST_WRAPPER)
+        set(_pc_semantics_test "${MINGW_TEST_WRAPPER}" $<TARGET_FILE:pc_semantics_test>)
+    endif()
+    add_test(NAME pc_semantics COMMAND ${_pc_semantics_test})
+    set_tests_properties(pc_semantics PROPERTIES TIMEOUT 60)
+endif()
+
+# video_capture_test: DMA3 video-capture mode (start timing 3). Builds its
+# own ROM in memory; always registered.
+add_executable(video_capture_test video_capture_test.cpp)
+target_link_libraries(video_capture_test PRIVATE vbam-core)
+if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
+    set(_video_capture_test video_capture_test)
+    if(MINGW AND MINGW_TEST_WRAPPER)
+        set(_video_capture_test "${MINGW_TEST_WRAPPER}" $<TARGET_FILE:video_capture_test>)
+    endif()
+    add_test(NAME gba.dma.video_capture COMMAND ${_video_capture_test})
+    set_tests_properties(gba.dma.video_capture PROPERTIES TIMEOUT 60)
+endif()
+if(APPLE)
+    # Link iconv by its resolved path (the SDK .tbd) rather than a bare
+    # `-liconv`. Non-Apple toolchains (e.g. a Nix/Homebrew Clang) do not
+    # implicitly search the macOS SDK's usr/lib for `-l` flags.
+    if(NOT LIBICONV_LIB)
+        find_library(LIBICONV_LIB NAMES libiconv iconv)
+    endif()
+    target_link_libraries(suite_runner PRIVATE
+        "-framework CoreFoundation" ${LIBICONV_LIB})
+endif()
+
+# frame_dump: headless frame dumper (GBA and Game Boy), for chasing rendering
+# artifacts. Runs a ROM with no GUI and writes the visible frames as raw RGBA
+# and/or PNGs, so the pixels a renderer would be handed can be diffed against
+# a screen capture or bisected by frame. Like the suite runners it needs a
+# ROM, so it is built but not registered with ctest.
+add_executable(frame_dump frame_dump.cpp)
+target_link_libraries(frame_dump PRIVATE vbam-core vbam-components-filters-agb)
+if(APPLE)
+    if(NOT LIBICONV_LIB)
+        find_library(LIBICONV_LIB NAMES libiconv iconv)
+    endif()
+    target_link_libraries(frame_dump PRIVATE
+        "-framework CoreFoundation" ${LIBICONV_LIB})
+endif()
+
+# gb_suite_runner: headless driver for Blargg's Game Boy / Game Boy Color
+# test ROMs. Captures pass/fail via the GB serial port (SB/SC).
+add_executable(gb_suite_runner gb_suite_runner.cpp)
+target_link_libraries(gb_suite_runner PRIVATE vbam-core)
+
+# stb_image.h's tRNS handler writes img_n bytes into a tc[3], which the guard
+# two lines above it -- `if (!(s->img_n & 1)) return`, leaving img_n 1 or 3 --
+# makes safe, and which is more than GCC tracks. gb_suite_runner.cpp already
+# turns the warning off around the include, and that silences the compile; with
+# LTO the check runs a second time at link, over a constprop clone of
+# stbi__parse_png_file that the pragma's region no longer covers, so the flag
+# has to be on the link as well.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_options(gb_suite_runner PRIVATE -Wno-stringop-overflow)
+endif()
+if(APPLE)
+    if(NOT LIBICONV_LIB)
+        find_library(LIBICONV_LIB NAMES libiconv iconv)
+    endif()
+    target_link_libraries(gb_suite_runner PRIVATE
+        "-framework CoreFoundation" ${LIBICONV_LIB})
+endif()
+
+# link_ipc_test / link_socket_runner: two-process harnesses for the local
+# IPC link (shared memory + named semaphores + flock liveness) and the LAN
+# TCP link. They drive both endpoints at the gbaLink API level, so no ROMs
+# are needed; each scenario is its own ctest entry. All three run on
+# Windows too, where the second process is the test run again rather than
+# a fork() (link_test_support.h; emerald_link_runner carries its own
+# Windows spawn since it defines its own system-callback stubs).
+if(ENABLE_LINK AND (UNIX OR WIN32) AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+    # emerald_link_runner is a two-process debugging harness that drives a
+    # real commercial ROM (Pokémon Emerald) through a link session with
+    # scripted input and PNG frame dumps. The target always builds here;
+    # ctest registration is gated on the VBAM_TEST_EMERALD_* cache vars
+    # further down since the ROM cannot be bundled; without it the tests
+    # replay recordings of the sessions. The battery save, the input scripts
+    # and the recordings are vendored (emerald-fixtures.md).
+    find_package(Threads REQUIRED) # the latency proxy's thread
+    set(_link_runners link_ipc_test link_socket_runner link_rfu_runner
+        emerald_link_runner)
+    foreach(_link_runner ${_link_runners})
+        add_executable(${_link_runner} ${_link_runner}.cpp)
+        target_link_libraries(${_link_runner} PRIVATE vbam-core Threads::Threads)
+        if(APPLE)
+            if(NOT LIBICONV_LIB)
+                find_library(LIBICONV_LIB NAMES libiconv iconv)
+            endif()
+            target_link_libraries(${_link_runner} PRIVATE
+                "-framework CoreFoundation" ${LIBICONV_LIB})
+        endif()
+    endforeach()
+
+    # MinGW: through the wrapper vbam_gtest_discover_tests() uses, which puts
+    # the toolchain's bin directory first on PATH. Otherwise the runtime DLLs
+    # (libwinpthread-1.dll) come from whatever is first on PATH -- another
+    # architecture's on CI -- and the loader's error dialog holds the test
+    # until it times out. The child the test starts inherits the PATH.
+    set(_link_ipc_test link_ipc_test)
+    if(MINGW AND MINGW_TEST_WRAPPER)
+        set(_link_ipc_test "${MINGW_TEST_WRAPPER}" $<TARGET_FILE:link_ipc_test>)
+    endif()
+    foreach(_t role_assignment stale_recovery gb_exchange gb_third_instance
+            idle_overflow)
+        add_test(NAME link.ipc.${_t} COMMAND ${_link_ipc_test} --test ${_t})
+        set_tests_properties(link.ipc.${_t} PROPERTIES
+            LABELS "link" TIMEOUT 120)
+    endforeach()
+    # The 2-player GBA cable exchange is the most timing-coupled scenario;
+    # it gets its own name so the deterministic tests above stay the gate
+    # if it ever needs to be excluded on a loaded CI runner.
+    add_test(NAME link.ipc.cable COMMAND ${_link_ipc_test} --test gba_cable_2p)
+    set_tests_properties(link.ipc.cable PROPERTIES
+        LABELS "link" TIMEOUT 120)
+    # General-Purpose (RCNT GPIO) pin exchange over the IPC cable.
+    add_test(NAME link.ipc.gp COMMAND ${_link_ipc_test} --test gp_exchange)
+    set_tests_properties(link.ipc.gp PROPERTIES
+        LABELS "link" TIMEOUT 120)
+
+    # link_socket_runner's bind_conflict test opens a plain winsock
+    # listener of its own, ahead of anything the SFML layer starts; name
+    # ws2_32 rather than counting on it arriving through the static
+    # SFML network library. MinGW adds it toolchain-wide already.
+    if(WIN32 AND NOT MINGW)
+        target_link_libraries(link_socket_runner PRIVATE ws2_32)
+    endif()
+
+    set(_link_socket_test link_socket_runner)
+    if(MINGW AND MINGW_TEST_WRAPPER)
+        set(_link_socket_test "${MINGW_TEST_WRAPPER}" $<TARGET_FILE:link_socket_runner>)
+    endif()
+    foreach(_t handshake handshake_retry cable slave_commit pause
+            idle_overflow gb gb_late gb_collide disconnect
+            disconnect_goodbye reconnect bind_conflict gp)
+        add_test(NAME link.socket.${_t}
+            COMMAND ${_link_socket_test} --test ${_t})
+        set_tests_properties(link.socket.${_t} PROPERTIES
+            LABELS "link" TIMEOUT 120)
+    endforeach()
+    # The same over an Internet path: 100 ms each way (a 200 ms round trip,
+    # across an ocean), through link_latency_proxy.h's fixed-delay proxy;
+    # over a typical one (VBAM_LINK_TEST_NET_INTERNET: a slower upload,
+    # jitter, a retransmission's stall every few seconds, a 4 Mbit/s line,
+    # messages split across reads and merged into one); and over a rough
+    # one (VBAM_LINK_TEST_NET_ROUGH: worse on every count).
+    set(VBAM_LINK_TEST_NET_INTERNET
+        "up=60,down=30,jitter=25,stall=300/3000,rate=4000,frag,merge")
+    set(VBAM_LINK_TEST_NET_ROUGH
+        "up=150,down=60,jitter=60,stall=1000/2000,rate=2000,frag,seed=9")
+    foreach(_t handshake handshake_retry cable slave_commit pause
+            idle_overflow gb disconnect disconnect_goodbye reconnect gp)
+        add_test(NAME link.socket.latency.${_t}
+            COMMAND ${_link_socket_test} --test ${_t} --latency-ms 100)
+        add_test(NAME link.socket.internet.${_t}
+            COMMAND ${_link_socket_test} --test ${_t}
+                --net ${VBAM_LINK_TEST_NET_INTERNET})
+        add_test(NAME link.socket.rough.${_t}
+            COMMAND ${_link_socket_test} --test ${_t}
+                --net ${VBAM_LINK_TEST_NET_ROUGH})
+        set_tests_properties(link.socket.latency.${_t}
+            link.socket.internet.${_t} link.socket.rough.${_t} PROPERTIES
+            LABELS "link" TIMEOUT 120)
+    endforeach()
+    # A path that breaks mid-session -- reset, gone silent (a peer that
+    # vanished), or forgotten by a router while both sides were quiet --
+    # must end the session on both sides without the link holding the
+    # emulation, and the link must close promptly.
+    set(_link_breaks "cut=1500" "blackhole=1500" "idle=800")
+    foreach(_b ${_link_breaks})
+        string(REGEX REPLACE "=.*" "" _bn "${_b}")
+        foreach(_t cable gb)
+            add_test(NAME link.socket.path_break.${_t}.${_bn}
+                COMMAND ${_link_socket_test} --test path_break_${_t}
+                    --net delay=20,${_b})
+            set_tests_properties(link.socket.path_break.${_t}.${_bn} PROPERTIES
+                LABELS "link" TIMEOUT 120)
+        endforeach()
+    endforeach()
+
+    # The Wireless Adapter without a ROM (link_rfu_runner): a parent and a
+    # child that speak the adapter's protocol as a game's RFU library does
+    # meet in a room and swap numbered packets every frame, and every
+    # packet must cross once and in order, over IPC and sockets, over an
+    # Internet's latency, and over one side stopping for 1.5 s.
+    set(_link_rfu_test link_rfu_runner)
+    if(MINGW AND MINGW_TEST_WRAPPER)
+        set(_link_rfu_test "${MINGW_TEST_WRAPPER}" $<TARGET_FILE:link_rfu_runner>)
+    endif()
+    if(WIN32 AND NOT MINGW)
+        target_link_libraries(link_rfu_runner PRIVATE ws2_32)
+    endif()
+    foreach(_m ipc socket)
+        add_test(NAME link.rfu.${_m}
+            COMMAND ${_link_rfu_test} --mode ${_m})
+        add_test(NAME link.rfu.${_m}.pause
+            COMMAND ${_link_rfu_test} --mode ${_m} --pause-ms 1500)
+        set_tests_properties(link.rfu.${_m} link.rfu.${_m}.pause PROPERTIES
+            LABELS "link" TIMEOUT 180)
+    endforeach()
+    add_test(NAME link.rfu.socket.latency
+        COMMAND ${_link_rfu_test} --mode socket --latency-ms 100)
+    add_test(NAME link.rfu.socket.latency.pause
+        COMMAND ${_link_rfu_test} --mode socket --latency-ms 100
+            --pause-ms 1500)
+    add_test(NAME link.rfu.socket.internet
+        COMMAND ${_link_rfu_test} --mode socket
+            --net ${VBAM_LINK_TEST_NET_INTERNET})
+    add_test(NAME link.rfu.socket.internet.pause
+        COMMAND ${_link_rfu_test} --mode socket
+            --net ${VBAM_LINK_TEST_NET_INTERNET} --pause-ms 1500)
+    # The rough path's stalls slow the session to a few frames a second.
+    add_test(NAME link.rfu.socket.rough
+        COMMAND ${_link_rfu_test} --mode socket
+            --net ${VBAM_LINK_TEST_NET_ROUGH} --rounds 60)
+    # Every message split across reads and nothing else: the client took a
+    # frame's first bytes for none and ran its exchange without the data.
+    add_test(NAME link.rfu.socket.split
+        COMMAND ${_link_rfu_test} --mode socket --net frag=0)
+    set_tests_properties(link.rfu.socket.latency link.rfu.socket.latency.pause
+        link.rfu.socket.internet link.rfu.socket.internet.pause
+        link.rfu.socket.rough link.rfu.socket.split
+        PROPERTIES LABELS "link" TIMEOUT 180)
+    foreach(_b ${_link_breaks})
+        string(REGEX REPLACE "=.*" "" _bn "${_b}")
+        add_test(NAME link.rfu.socket.path_break.${_bn}
+            COMMAND ${_link_rfu_test} --mode socket --rounds 100000
+                --net delay=20,${_b})
+        set_tests_properties(link.rfu.socket.path_break.${_bn} PROPERTIES
+            LABELS "link" TIMEOUT 120)
+    endforeach()
+    message(VERBOSE "vbam-core test: link.* two-process tests enabled")
+endif()
+
+# The test runners must inherit the global LTO setting rather than force it
+# off: they link vbam-core, whose archive holds LLVM bitcode when LTO is on.
+# Linking a bitcode archive into a non-LTO executable makes the clang driver
+# skip the LTO plugin, so GNU ld (bfd) rejects it with "file format not
+# recognized". Keeping them consistent with the library avoids the mismatch
+# (and with lld/gold the plugin would run at link time anyway, so forcing IPO
+# off here saved nothing).
+
+# -----------------------------------------------------------------------------
+# Test ROM integration
+#
+# The runners need third-party ROM blobs. mGBA's suite.gba (with its
+# suite.sav SRAM baseline) is vendored in this directory and copied into
+# the build tree, so gba.suite runs everywhere by default, and so are the
+# mooneye-test-suite acceptance ROMs (mooneye/), for gb.mooneye. Blargg's
+# gb-test-roms are not bundled for licensing reasons; there are two
+# ways to enable gb.blargg:
+#
+# 1. Auto-fetch from upstream:
+#
+#       cmake -DVBAM_FETCH_TEST_ROMS=ON ...
+#
+#    clones Blargg's gb-test-roms (`github.com/retrio/gb-test-roms`)
+#    into the build tree at configure time and points the per-suite
+#    path variables at them automatically.
+#
+# 2. Point at a pre-installed local copy:
+#
+#       VBAM_TEST_GB_ROMS     — directory containing Blargg's
+#                               gb-test-roms (https://github.com/retrio/
+#                               gb-test-roms). Run with gb_suite_runner.
+#
+#       VBAM_TEST_GB_MTS_ROMS — extracted mts-*/acceptance directory of
+#                               gekkio's mooneye-test-suite, instead of
+#                               the vendored mooneye/acceptance. Run
+#                               with gb_suite_runner.
+#
+#       VBAM_TEST_GBA_ROM     — full path to a different mGBA suite.gba
+#                               than the vendored one. Run with
+#                               suite_runner.
+#
+#       VBAM_TEST_GBA_BIOS    — optional GBA BIOS for suite_runner. If
+#                               unset, `--hle` is used instead.
+#
+#       VBAM_TEST_GB_CGB_BIOS — optional CGB boot ROM for gb_suite_runner.
+#       VBAM_TEST_GB_DMG_BIOS — optional DMG boot ROM for gb_suite_runner.
+#
+# Each test is registered only if its required ROM(s) exist. If they
+# don't, the test is logged as skipped at configure time and CTest
+# reports nothing for it.
+#
+# Rebuilding the vendored suite.gba from upstream (mgba-emu/suite) with a
+# build-local devkitPro toolchain is opt-in: -DUPDATE_SUITE_ROM=ON clones
+# the source, provisions the toolchain and compiles a fresh suite.gba into
+# the build tree, then copies it — and a suite.sav regenerated from it —
+# back over the vendored pair for a follow-up commit. The vendored binary
+# stays the default because cycle-sensitive sub-tests (hblankBit,
+# dmaPrefetch::Break) are tuned to its exact compiler output; a fresh
+# devkitARM build drifts expected vs measured by 1-2 cycles per polling
+# iteration.
+# -----------------------------------------------------------------------------
+
+option(VBAM_FETCH_TEST_ROMS
+       "Download GB accuracy test ROMs from their upstream repos at configure time and point the test infrastructure at them"
+       OFF)
+
+option(UPDATE_SUITE_ROM
+       "Rebuild mGBA's suite.gba from upstream (mgba-emu/suite) with a build-local devkitPro toolchain instead of using the vendored copy, and copy the fresh ROM and its regenerated .sav over the vendored pair"
+       OFF)
+
+if(UPDATE_SUITE_ROM)
+    include(GbaSuiteRom)
+    vbam_update_mgba_suite()
+endif()
+
+# The vendored suite.gba/suite.sav pair: always the source of the ROM the
+# runner is pointed at, unless UPDATE_SUITE_ROM rebuilt it (then the
+# regenerated pair in the build tree is what got copied over the vendored
+# one). Copy both into the build tree so the runner never writes next to
+# the source tree's checkout.
+set(_vbam_vendored_gba "${CMAKE_CURRENT_SOURCE_DIR}/suite.gba")
+set(_vbam_vendored_sav "${CMAKE_CURRENT_SOURCE_DIR}/suite.sav")
+if(EXISTS "${_vbam_vendored_gba}")
+    # Copy unconditionally: UPDATE_SUITE_ROM may have replaced the vendored
+    # pair with a freshly built one, and the runner should always see the
+    # current source-tree contents.
+    configure_file("${_vbam_vendored_gba}"
+                   "${CMAKE_CURRENT_BINARY_DIR}/suite.gba" COPYONLY)
+    if(EXISTS "${_vbam_vendored_sav}")
+        configure_file("${_vbam_vendored_sav}"
+                       "${CMAKE_CURRENT_BINARY_DIR}/suite.sav" COPYONLY)
+    endif()
+    if(NOT DEFINED VBAM_TEST_GBA_ROM)
+        set(VBAM_TEST_GBA_ROM "${CMAKE_CURRENT_BINARY_DIR}/suite.gba"
+            CACHE FILEPATH "mGBA suite.gba for the suite_runner test" FORCE)
+    endif()
+
+    # UPDATE_SUITE_ROM: once suite_runner is linked, run it over the fresh
+    # ROM and copy the regenerated SRAM over the vendored suite.sav (see
+    # cmake/UpdateSuiteSav.cmake; the fresh suite.gba was copied over the
+    # vendored one at configure time by cmake/GbaSuiteRom.cmake).
+    if(UPDATE_SUITE_ROM AND VBAM_SUITE_UPDATE_FRESH_ROM)
+        add_custom_command(TARGET suite_runner POST_BUILD
+            COMMAND "${CMAKE_COMMAND}"
+                -D "RUNNER=$<TARGET_FILE:suite_runner>"
+                -D "FRESH_ROM=${VBAM_SUITE_UPDATE_FRESH_ROM}"
+                -D "BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+                -D "VENDORED_DIR=${VBAM_SUITE_UPDATE_VENDORED_DIR}"
+                -P "${CMAKE_SOURCE_DIR}/cmake/UpdateSuiteSav.cmake"
+            COMMENT "UPDATE_SUITE_ROM: regenerating suite.sav"
+            VERBATIM)
+    endif()
+endif()
+
+if(VBAM_FETCH_TEST_ROMS)
+    set(_vbam_roms_dir "${CMAKE_BINARY_DIR}/_test_roms")
+    file(MAKE_DIRECTORY "${_vbam_roms_dir}")
+
+    # Blargg's gb-test-roms (retrio mirror — official Blargg site is dead).
+    # We use FetchContent to clone the repo so a single git index update
+    # picks up new test additions; the populated source dir holds the
+    # ROMs directly (no build needed).
+    include(FetchContent)
+    FetchContent_Declare(
+        vbam_blargg_gb_test_roms
+        GIT_REPOSITORY https://github.com/retrio/gb-test-roms.git
+        GIT_TAG        master
+        SOURCE_DIR     "${_vbam_roms_dir}/gb-test-roms"
+    )
+    FetchContent_MakeAvailable(vbam_blargg_gb_test_roms)
+    if(NOT DEFINED VBAM_TEST_GB_ROMS)
+        set(VBAM_TEST_GB_ROMS "${_vbam_roms_dir}/gb-test-roms" CACHE PATH
+            "Auto-fetched Blargg gb-test-roms")
+    endif()
+endif()
+
+# Resolve a path from CMake cache → env var → empty.
+function(_vbam_resolve_test_path var_name env_name doc)
+    if(NOT DEFINED ${var_name})
+        set(_v "$ENV{${env_name}}")
+        if(NOT "${_v}" STREQUAL "")
+            set(${var_name} "${_v}" CACHE PATH "${doc}")
+        endif()
+    endif()
+endfunction()
+
+_vbam_resolve_test_path(VBAM_TEST_GB_ROMS    VBAM_TEST_GB_ROMS
+    "Directory holding Blargg gb-test-roms for the gb_suite_runner test")
+_vbam_resolve_test_path(VBAM_TEST_GBA_ROM    VBAM_TEST_GBA_ROM
+    "Path to mGBA suite.gba for the suite_runner test")
+_vbam_resolve_test_path(VBAM_TEST_GBA_BIOS   VBAM_TEST_GBA_BIOS
+    "Optional GBA BIOS for suite_runner (otherwise HLE)")
+_vbam_resolve_test_path(VBAM_TEST_GB_CGB_BIOS VBAM_TEST_GB_CGB_BIOS
+    "Optional CGB boot ROM (2304 bytes) for gb_suite_runner")
+_vbam_resolve_test_path(VBAM_TEST_GB_DMG_BIOS VBAM_TEST_GB_DMG_BIOS
+    "Optional DMG boot ROM (256 bytes) for gb_suite_runner")
+
+# Pass-count baselines for CI. The runners exit 0 if the actual PASS
+# count is >= the floor below, else exit 2 (regression). These floors
+# are the empirically-stable PASS counts in the current tree; bump
+# them in lockstep with any improvement so a regression actually fails
+# CI. They can be overridden with -DVBAM_TEST_GBA_MIN_PASS=… etc.
+if(NOT DEFINED VBAM_TEST_GBA_MIN_PASS)
+    # 6760 of 7017 after the timer prescaler-phase / IRQ-latency-split /
+    # GamePak-prefetch work (see the test-suite-accuracy commits).
+    # Remaining known-failing groups: timer count-up value freezes and
+    # part of the sums (~219), Timing C-loop/CpuSet (32), misc-edge
+    # DMA-prefetch + H-blank flips (8), one period-1 Timer IRQ boundary.
+    set(VBAM_TEST_GBA_MIN_PASS 6760 CACHE STRING
+        "Floor PASS count for the GBA accuracy suite")
+endif()
+if(NOT DEFINED VBAM_TEST_GB_MIN_PASS)
+    # 58 of 58. oam_bug 7-timing_effect's single-ROM print buffer is
+    # unbounded and self-corrupts under correct OAM-bug emulation; the
+    # runner repairs that ROM defect at load time (see
+    # patch_blargg_text_out_overflow in gb_suite_runner.cpp), letting
+    # the ROM's own CRC check verify the emulation and report Passed.
+    set(VBAM_TEST_GB_MIN_PASS 58 CACHE STRING
+        "Floor PASS count for the Blargg gb-test-roms suite")
+endif()
+if(NOT DEFINED VBAM_TEST_GB_MTS_MIN_PASS)
+    # 75 of 75 mooneye-test-suite acceptance ROMs (mts-20240926-1737)
+    # as of 2026-08-22: interrupt dispatch, boot state (DIV phase, IO
+    # values, the DMG boot-ding channel state), IO read masks, the
+    # TIMA reload window, timed OAM DMA with per-access instruction
+    # cycles, SCX/sprite mode-3 penalties, LCD-on glitch line, STAT
+    # line persistence across LCD off/on, the vblank-entry OAM STAT
+    # pulse and the boot-aligned serial clock.
+    set(VBAM_TEST_GB_MTS_MIN_PASS 75 CACHE STRING
+        "Floor PASS count for the mooneye-test-suite acceptance ROMs")
+endif()
+
+# When cross-compiling (e.g. ARM64 on an x64 CI host) the runners still
+# build — which validates linking — but the host can't launch them, so
+# ctest would report BAD_COMMAND / "Process not started". Skip registering
+# the tests in that case.
+if(CMAKE_CROSSCOMPILING)
+    message(STATUS
+        "vbam-core test: cross-compiling — accuracy suites will not be registered")
+    return()
+endif()
+
+# GBA accuracy suite (mGBA suite.gba). The vendored pair is copied into the
+# build tree at configure time, so this exists by default; a user-supplied
+# VBAM_TEST_GBA_ROM overrides it.
+if(VBAM_TEST_GBA_ROM AND EXISTS "${VBAM_TEST_GBA_ROM}")
+    set(_gba_args "--min-pass" "${VBAM_TEST_GBA_MIN_PASS}")
+    if(VBAM_TEST_GBA_BIOS AND EXISTS "${VBAM_TEST_GBA_BIOS}")
+        list(APPEND _gba_args "--bios" "${VBAM_TEST_GBA_BIOS}")
+    else()
+        list(APPEND _gba_args "--hle")
+    endif()
+    list(APPEND _gba_args "${VBAM_TEST_GBA_ROM}")
+    add_test(NAME gba.suite
+             COMMAND suite_runner ${_gba_args})
+    # 1800s (30 min) accommodates Ubuntu/clang/debug CI runners with
+    # sanitizers enabled — the suite's ~8M memory accesses make it
+    # significantly slower under ASAN/UBSAN. Mac/clang/debug runs in
+    # under 5s, so this is purely a CI safety margin.
+    set_tests_properties(gba.suite PROPERTIES
+        LABELS "gba;accuracy"
+        TIMEOUT 1800)
+    message(STATUS "vbam-core test: gba.suite enabled "
+        "(rom=${VBAM_TEST_GBA_ROM} floor=${VBAM_TEST_GBA_MIN_PASS})")
+else()
+    message(VERBOSE
+        "vbam-core test: gba.suite SKIPPED — set VBAM_TEST_GBA_ROM to enable")
+endif()
+
+# GB / GBC / SGB suite (Blargg's gb-test-roms)
+if(VBAM_TEST_GB_ROMS AND IS_DIRECTORY "${VBAM_TEST_GB_ROMS}")
+    set(_gb_args "--min-pass" "${VBAM_TEST_GB_MIN_PASS}")
+    if(VBAM_TEST_GB_CGB_BIOS AND EXISTS "${VBAM_TEST_GB_CGB_BIOS}")
+        list(APPEND _gb_args "--cgb-bios" "${VBAM_TEST_GB_CGB_BIOS}")
+    endif()
+    if(VBAM_TEST_GB_DMG_BIOS AND EXISTS "${VBAM_TEST_GB_DMG_BIOS}")
+        list(APPEND _gb_args "--dmg-bios" "${VBAM_TEST_GB_DMG_BIOS}")
+    endif()
+    list(APPEND _gb_args "${VBAM_TEST_GB_ROMS}")
+    add_test(NAME gb.blargg
+             COMMAND gb_suite_runner ${_gb_args})
+    set_tests_properties(gb.blargg PROPERTIES
+        LABELS "gb;accuracy"
+        TIMEOUT 1200)
+    message(STATUS "vbam-core test: gb.blargg enabled "
+        "(roms=${VBAM_TEST_GB_ROMS} floor=${VBAM_TEST_GB_MIN_PASS})")
+else()
+    message(VERBOSE
+        "vbam-core test: gb.blargg SKIPPED — set VBAM_TEST_GB_ROMS to enable")
+endif()
+
+# GB accuracy suite (gekkio's mooneye-test-suite acceptance ROMs). The
+# acceptance set is vendored in mooneye/acceptance (MIT, see
+# mooneye/README.md), so this runs by default; VBAM_TEST_GB_MTS_ROMS
+# points it at another extracted mts-*/acceptance directory instead. The
+# runner's mooneye detection keys off the "mooneye" / "mts-" path
+# component and the Fibonacci serial-byte protocol.
+if(NOT VBAM_TEST_GB_MTS_ROMS
+        AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/mooneye/acceptance")
+    set(VBAM_TEST_GB_MTS_ROMS "${CMAKE_CURRENT_SOURCE_DIR}/mooneye/acceptance")
+endif()
+if(VBAM_TEST_GB_MTS_ROMS AND IS_DIRECTORY "${VBAM_TEST_GB_MTS_ROMS}")
+    add_test(NAME gb.mooneye
+             COMMAND gb_suite_runner
+                     "--min-pass" "${VBAM_TEST_GB_MTS_MIN_PASS}"
+                     "${VBAM_TEST_GB_MTS_ROMS}")
+    set_tests_properties(gb.mooneye PROPERTIES
+        LABELS "gb;accuracy"
+        TIMEOUT 1200)
+    message(STATUS "vbam-core test: gb.mooneye enabled "
+        "(roms=${VBAM_TEST_GB_MTS_ROMS} floor=${VBAM_TEST_GB_MTS_MIN_PASS})")
+
+    # The same ROMs with a Game Boy link up, over IPC and over TCP on
+    # 127.0.0.1, to a second gb_suite_runner process running an echo
+    # program on external clock: a connected link must not change how a
+    # single console behaves (same floor), and every serial byte must make
+    # the round trip to the peer and back intact.
+    if(ENABLE_LINK AND (UNIX OR WIN32) AND NOT ANDROID)
+        foreach(_mode ipc socket)
+            add_test(NAME gb.mooneye.link.${_mode}
+                     COMMAND gb_suite_runner
+                             "--min-pass" "${VBAM_TEST_GB_MTS_MIN_PASS}"
+                             "--link" "${_mode}"
+                             "${VBAM_TEST_GB_MTS_ROMS}")
+            set_tests_properties(gb.mooneye.link.${_mode} PROPERTIES
+                LABELS "gb;accuracy;link"
+                TIMEOUT 600)
+        endforeach()
+    endif()
+else()
+    message(VERBOSE
+        "vbam-core test: gb.mooneye SKIPPED — set VBAM_TEST_GB_MTS_ROMS to enable")
+endif()
+
+# Pokémon Emerald two-process link sessions over IPC and sockets: a trade
+# in the Trade Center and a single battle in the Colosseum
+# (link.emerald.{trade,battle}.{ipc,socket}). Played for real they need the
+# commercial ROM, which cannot be bundled: set VBAM_TEST_EMERALD_ROM. Without
+# it the same tests replay recordings of those sessions
+# (emerald_{trade,battle}_p{0,1}.linktrace.gz): each side makes the game's
+# register writes at the recorded times, and every transfer must deliver
+# what it delivered in the game. link.emerald.{trade,battle}.socket.latency
+# replays them over a link 50 ms each way, keeping 20 transfers of each
+# session (a transfer costs a round trip; a whole trade would take half an
+# hour), with or without the ROM. With the ROM the scenarios also run over
+# the Wireless Adapter (link.emerald.{trade,battle}.rfu.{ipc,socket} and
+# .rfu.socket.latency, 50 ms each way); they have no recordings, as the
+# adapter's emulation is not deterministic: without the ROM the adapter's
+# link is tested by link_rfu_runner (link.rfu.*) instead.
+# The battery save and the input scripts are vendored next to this file
+# (see emerald-fixtures.md); both players boot from the same save, which
+# the runner loads read-only. The cache vars override the vendored
+# defaults:
+#
+#   VBAM_TEST_EMERALD_ROM      — path to the Emerald ROM (required)
+#   VBAM_TEST_EMERALD_SAV0/1   — per-player battery saves
+#                                (default: emerald.sav)
+#   VBAM_TEST_EMERALD_SCRIPTS  — directory containing the
+#                                emerald_{trade,battle}_p{0,1}.script and
+#                                emerald_rfu_{trade,battle}_p{0,1}.script
+#                                scenarios and the scripts they include
+#                                (default: this directory)
+set(_emerald_sav0 "${VBAM_TEST_EMERALD_SAV0}")
+if(NOT _emerald_sav0)
+    set(_emerald_sav0 "${CMAKE_CURRENT_SOURCE_DIR}/emerald.sav")
+endif()
+set(_emerald_sav1 "${VBAM_TEST_EMERALD_SAV1}")
+if(NOT _emerald_sav1)
+    set(_emerald_sav1 "${CMAKE_CURRENT_SOURCE_DIR}/emerald.sav")
+endif()
+set(_emerald_scripts "${VBAM_TEST_EMERALD_SCRIPTS}")
+if(NOT _emerald_scripts)
+    set(_emerald_scripts "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+if(ENABLE_LINK AND (UNIX OR WIN32) AND NOT ANDROID
+        AND NOT CMAKE_CROSSCOMPILING
+        AND VBAM_TEST_EMERALD_ROM AND EXISTS "${VBAM_TEST_EMERALD_ROM}"
+        AND EXISTS "${_emerald_sav0}" AND EXISTS "${_emerald_sav1}"
+        AND EXISTS "${_emerald_scripts}/emerald_club.script")
+    foreach(_scenario trade battle)
+        foreach(_mode ipc socket)
+            # Per-test dump directory: the runner names its frames by
+            # player and frame number only.
+            set(_dump "${CMAKE_CURRENT_BINARY_DIR}/emerald-${_scenario}-${_mode}")
+            file(MAKE_DIRECTORY "${_dump}")
+            add_test(NAME link.emerald.${_scenario}.${_mode}
+                     COMMAND emerald_link_runner --mode ${_mode}
+                         --rom "${VBAM_TEST_EMERALD_ROM}"
+                         --sav0 "${_emerald_sav0}"
+                         --sav1 "${_emerald_sav1}"
+                         --script0 "${_emerald_scripts}/emerald_${_scenario}_p0.script"
+                         --script1 "${_emerald_scripts}/emerald_${_scenario}_p1.script"
+                         --dump "${_dump}"
+                         --speed 0 --timeout 2000)
+            set_tests_properties(link.emerald.${_scenario}.${_mode} PROPERTIES
+                LABELS "link;emerald" TIMEOUT 600)
+
+            # The same session over the Wireless Adapter: the desk runs
+            # the Direct Corner, player 0 leads the group and player 1
+            # joins it (emerald_rfu_*.script).
+            set(_dump "${CMAKE_CURRENT_BINARY_DIR}/emerald-${_scenario}-rfu-${_mode}")
+            file(MAKE_DIRECTORY "${_dump}")
+            add_test(NAME link.emerald.${_scenario}.rfu.${_mode}
+                     COMMAND emerald_link_runner --mode ${_mode} --link rfu
+                         --rom "${VBAM_TEST_EMERALD_ROM}"
+                         --sav0 "${_emerald_sav0}"
+                         --sav1 "${_emerald_sav1}"
+                         --script0 "${_emerald_scripts}/emerald_rfu_${_scenario}_p0.script"
+                         --script1 "${_emerald_scripts}/emerald_rfu_${_scenario}_p1.script"
+                         --dump "${_dump}"
+                         --speed 0 --timeout 2000)
+            set_tests_properties(link.emerald.${_scenario}.rfu.${_mode} PROPERTIES
+                LABELS "link;emerald" TIMEOUT 600)
+        endforeach()
+        # And over an Internet link, 50 ms each way: the adapter's link
+        # has no recordings to replay, so these play the whole session
+        # (about three minutes each).
+        set(_dump "${CMAKE_CURRENT_BINARY_DIR}/emerald-${_scenario}-rfu-latency")
+        file(MAKE_DIRECTORY "${_dump}")
+        add_test(NAME link.emerald.${_scenario}.rfu.socket.latency
+                 COMMAND emerald_link_runner --mode socket --link rfu
+                     --rom "${VBAM_TEST_EMERALD_ROM}"
+                     --sav0 "${_emerald_sav0}"
+                     --sav1 "${_emerald_sav1}"
+                     --script0 "${_emerald_scripts}/emerald_rfu_${_scenario}_p0.script"
+                     --script1 "${_emerald_scripts}/emerald_rfu_${_scenario}_p1.script"
+                     --dump "${_dump}" --latency-ms 50
+                     --speed 0 --timeout 2000)
+        # And over a typical Internet path (VBAM_LINK_TEST_NET_INTERNET):
+        # jitter, stalls, split and merged reads.
+        set(_dump "${CMAKE_CURRENT_BINARY_DIR}/emerald-${_scenario}-rfu-internet")
+        file(MAKE_DIRECTORY "${_dump}")
+        add_test(NAME link.emerald.${_scenario}.rfu.socket.internet
+                 COMMAND emerald_link_runner --mode socket --link rfu
+                     --rom "${VBAM_TEST_EMERALD_ROM}"
+                     --sav0 "${_emerald_sav0}"
+                     --sav1 "${_emerald_sav1}"
+                     --script0 "${_emerald_scripts}/emerald_rfu_${_scenario}_p0.script"
+                     --script1 "${_emerald_scripts}/emerald_rfu_${_scenario}_p1.script"
+                     --dump "${_dump}"
+                     --net ${VBAM_LINK_TEST_NET_INTERNET}
+                     --speed 0 --timeout 4000)
+        set_tests_properties(link.emerald.${_scenario}.rfu.socket.latency
+            link.emerald.${_scenario}.rfu.socket.internet
+            PROPERTIES LABELS "link;emerald" TIMEOUT 900)
+    endforeach()
+    # The battle 100 ms each way, a 200 ms round trip, where it used to
+    # fail.
+    set(_dump "${CMAKE_CURRENT_BINARY_DIR}/emerald-battle-rfu-latency100")
+    file(MAKE_DIRECTORY "${_dump}")
+    add_test(NAME link.emerald.battle.rfu.socket.latency100
+             COMMAND emerald_link_runner --mode socket --link rfu
+                 --rom "${VBAM_TEST_EMERALD_ROM}"
+                 --sav0 "${_emerald_sav0}"
+                 --sav1 "${_emerald_sav1}"
+                 --script0 "${_emerald_scripts}/emerald_rfu_battle_p0.script"
+                 --script1 "${_emerald_scripts}/emerald_rfu_battle_p1.script"
+                 --dump "${_dump}" --latency-ms 100
+                 --speed 0 --timeout 4000)
+    set_tests_properties(link.emerald.battle.rfu.socket.latency100
+        PROPERTIES LABELS "link;emerald" TIMEOUT 900)
+    message(STATUS "vbam-core test: link.emerald.* enabled")
+elseif(TARGET emerald_link_runner)
+    foreach(_scenario trade battle)
+        foreach(_mode ipc socket)
+            add_test(NAME link.emerald.${_scenario}.${_mode}
+                     COMMAND emerald_link_runner --mode ${_mode}
+                         --replay "${CMAKE_CURRENT_SOURCE_DIR}/emerald_${_scenario}"
+                         --speed 0 --timeout 2000)
+            set_tests_properties(link.emerald.${_scenario}.${_mode} PROPERTIES
+                LABELS "link;emerald" TIMEOUT 300)
+        endforeach()
+    endforeach()
+    message(VERBOSE "vbam-core test: link.emerald.* replay recordings; set "
+        "VBAM_TEST_EMERALD_ROM to play them")
+endif()
+if(TARGET emerald_link_runner)
+    foreach(_scenario trade battle)
+        add_test(NAME link.emerald.${_scenario}.socket.latency
+                 COMMAND emerald_link_runner --mode socket
+                     --replay "${CMAKE_CURRENT_SOURCE_DIR}/emerald_${_scenario}"
+                     --session-transfers 20 --latency-ms 50
+                     --speed 0 --timeout 2000)
+        # And over a typical Internet path (VBAM_LINK_TEST_NET_INTERNET).
+        add_test(NAME link.emerald.${_scenario}.socket.internet
+                 COMMAND emerald_link_runner --mode socket
+                     --replay "${CMAKE_CURRENT_SOURCE_DIR}/emerald_${_scenario}"
+                     --session-transfers 20
+                     --net ${VBAM_LINK_TEST_NET_INTERNET}
+                     --speed 0 --timeout 2000)
+        set_tests_properties(link.emerald.${_scenario}.socket.latency
+            link.emerald.${_scenario}.socket.internet
+            PROPERTIES LABELS "link;emerald" TIMEOUT 300)
+    endforeach()
+endif()
+# Advance Wars two-process link session: a Multi-Pak link battle, over IPC
+# and sockets (link.advancewars.versus.{ipc,socket}), run by
+# emerald_link_runner as the Emerald sessions are. Both players boot their
+# own fixture save (advancewars_p0.sav, TEST; advancewars_p1.sav, PEER),
+# exchange names in the lobby, and each moves a unit and ends its turn;
+# each side checks the partner's name and move as they arrived over the
+# link, and that both reach day 2 (advancewars-fixtures.md). Played for
+# real it needs the commercial ROM: set VBAM_TEST_ADVANCE_WARS_ROM to a US
+# Advance Wars (AWRE). Without it the same tests replay the recording of
+# that session (advancewars_versus_p{0,1}.linktrace.gz).
+# link.advancewars.versus.socket.latency replays it over a link 50 ms each
+# way, keeping the first 400 transfers (the lobby and the names) of its
+# ~4100: each costs a round trip. The game has no Wireless Adapter
+# support, and its Single-Pak (download) play needs a BIOS-booted second
+# GBA with no cartridge, which the runner does not emulate.
+#
+#   VBAM_TEST_ADVANCE_WARS_ROM     — path to the Advance Wars ROM
+#   VBAM_TEST_ADVANCE_WARS_SCRIPTS — directory with the scripts and saves
+#                                    (default: this directory)
+set(_advancewars_dir "${VBAM_TEST_ADVANCE_WARS_SCRIPTS}")
+if(NOT _advancewars_dir)
+    set(_advancewars_dir "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+if(TARGET emerald_link_runner
+        AND VBAM_TEST_ADVANCE_WARS_ROM AND EXISTS "${VBAM_TEST_ADVANCE_WARS_ROM}"
+        AND EXISTS "${_advancewars_dir}/advancewars_link.script")
+    foreach(_mode ipc socket)
+        set(_dump "${CMAKE_CURRENT_BINARY_DIR}/advancewars-versus-${_mode}")
+        file(MAKE_DIRECTORY "${_dump}")
+        add_test(NAME link.advancewars.versus.${_mode}
+                 COMMAND emerald_link_runner --mode ${_mode}
+                     --rom "${VBAM_TEST_ADVANCE_WARS_ROM}" --no-rtc
+                     --sav0 "${_advancewars_dir}/advancewars_p0.sav"
+                     --sav1 "${_advancewars_dir}/advancewars_p1.sav"
+                     --script0 "${_advancewars_dir}/advancewars_versus_p0.script"
+                     --script1 "${_advancewars_dir}/advancewars_versus_p1.script"
+                     --dump "${_dump}"
+                     --speed 0 --timeout 2000)
+        set_tests_properties(link.advancewars.versus.${_mode} PROPERTIES
+            LABELS "link;advancewars" TIMEOUT 600)
+    endforeach()
+    message(STATUS "vbam-core test: link.advancewars.* enabled")
+elseif(TARGET emerald_link_runner)
+    foreach(_mode ipc socket)
+        add_test(NAME link.advancewars.versus.${_mode}
+                 COMMAND emerald_link_runner --mode ${_mode}
+                     --replay "${CMAKE_CURRENT_SOURCE_DIR}/advancewars_versus"
+                     --speed 0 --timeout 2000)
+        set_tests_properties(link.advancewars.versus.${_mode} PROPERTIES
+            LABELS "link;advancewars" TIMEOUT 300)
+    endforeach()
+endif()
+if(TARGET emerald_link_runner)
+    add_test(NAME link.advancewars.versus.socket.latency
+             COMMAND emerald_link_runner --mode socket
+                 --replay "${CMAKE_CURRENT_SOURCE_DIR}/advancewars_versus"
+                 --session-transfers 400 --latency-ms 50
+                 --speed 0 --timeout 2000)
+    add_test(NAME link.advancewars.versus.socket.internet
+             COMMAND emerald_link_runner --mode socket
+                 --replay "${CMAKE_CURRENT_SOURCE_DIR}/advancewars_versus"
+                 --session-transfers 400
+                 --net ${VBAM_LINK_TEST_NET_INTERNET}
+                 --speed 0 --timeout 2000)
+    set_tests_properties(link.advancewars.versus.socket.latency
+        link.advancewars.versus.socket.internet
+        PROPERTIES LABELS "link;advancewars" TIMEOUT 300)
+endif()
+# Pokémon Crystal two-process Game Boy link sessions over the Game Boy
+# link (link.crystal.{trade,battle}.{ipc,socket}), with gb_link_runner, the
+# Game Boy counterpart of emerald_link_runner. Played for real they need the
+# commercial ROM, which cannot be bundled: set VBAM_TEST_CRYSTAL_ROM to a US
+# Pokémon Crystal 1.1. Without it the same tests replay vendored recordings
+# of the sessions (crystal_{trade,battle}_p{0,1}.linktrace.gz) through the
+# link, no ROM involved; link.crystal.{trade,battle}.socket.latency replays
+# them over a socket link 50 ms each way. The saves, scripts and recordings
+# are described in crystal-fixtures.md.
+#
+#   VBAM_TEST_CRYSTAL_ROM      — path to the Crystal ROM (required)
+#   VBAM_TEST_CRYSTAL_SAV0/1   — per-player battery saves (default:
+#                                crystal_cyndaquil.sav, crystal_totodile.sav)
+#   VBAM_TEST_CRYSTAL_SCRIPTS  — directory containing the
+#                                crystal_{trade,battle}_p{0,1}.script
+#                                (default: this directory)
+if(ENABLE_LINK AND (UNIX OR WIN32) AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(gb_link_runner gb_link_runner.cpp)
+    target_link_libraries(gb_link_runner PRIVATE vbam-core Threads::Threads)
+    if(APPLE)
+        if(NOT LIBICONV_LIB)
+            find_library(LIBICONV_LIB NAMES libiconv iconv)
+        endif()
+        target_link_libraries(gb_link_runner PRIVATE
+            "-framework CoreFoundation" ${LIBICONV_LIB})
+    endif()
+
+    set(_crystal_sav0 "${VBAM_TEST_CRYSTAL_SAV0}")
+    if(NOT _crystal_sav0)
+        set(_crystal_sav0 "${CMAKE_CURRENT_SOURCE_DIR}/crystal_cyndaquil.sav")
+    endif()
+    set(_crystal_sav1 "${VBAM_TEST_CRYSTAL_SAV1}")
+    if(NOT _crystal_sav1)
+        set(_crystal_sav1 "${CMAKE_CURRENT_SOURCE_DIR}/crystal_totodile.sav")
+    endif()
+    set(_crystal_scripts "${VBAM_TEST_CRYSTAL_SCRIPTS}")
+    if(NOT _crystal_scripts)
+        set(_crystal_scripts "${CMAKE_CURRENT_SOURCE_DIR}")
+    endif()
+
+    if(VBAM_TEST_CRYSTAL_ROM AND EXISTS "${VBAM_TEST_CRYSTAL_ROM}"
+            AND EXISTS "${_crystal_sav0}" AND EXISTS "${_crystal_sav1}"
+            AND EXISTS "${_crystal_scripts}/crystal_club.script")
+        foreach(_scenario trade battle)
+            foreach(_mode ipc socket)
+                set(_dump "${CMAKE_CURRENT_BINARY_DIR}/crystal-${_scenario}-${_mode}")
+                file(MAKE_DIRECTORY "${_dump}")
+                # Paced at 3x real time (the runner's default): the Game
+                # Boy link has no clock of its own to keep the two games in
+                # step, the wall clock does it, as for two GUI instances.
+                add_test(NAME link.crystal.${_scenario}.${_mode}
+                         COMMAND gb_link_runner --mode ${_mode}
+                             --rom "${VBAM_TEST_CRYSTAL_ROM}"
+                             --sav0 "${_crystal_sav0}"
+                             --sav1 "${_crystal_sav1}"
+                             --script0 "${_crystal_scripts}/crystal_${_scenario}_p0.script"
+                             --script1 "${_crystal_scripts}/crystal_${_scenario}_p1.script"
+                             --dump "${_dump}"
+                             --speed 3 --timeout 2000)
+                set_tests_properties(link.crystal.${_scenario}.${_mode} PROPERTIES
+                    LABELS "link;crystal" TIMEOUT 600)
+            endforeach()
+        endforeach()
+        message(STATUS "vbam-core test: link.crystal.* enabled")
+    else()
+        foreach(_scenario trade battle)
+            foreach(_mode ipc socket)
+                add_test(NAME link.crystal.${_scenario}.${_mode}
+                         COMMAND gb_link_runner --mode ${_mode}
+                             --replay "${CMAKE_CURRENT_SOURCE_DIR}/crystal_${_scenario}"
+                             --speed 0 --timeout 2000)
+                set_tests_properties(link.crystal.${_scenario}.${_mode} PROPERTIES
+                    LABELS "link;crystal" TIMEOUT 300)
+            endforeach()
+        endforeach()
+        message(VERBOSE "vbam-core test: link.crystal.* replay recordings; set "
+            "VBAM_TEST_CRYSTAL_ROM to play them")
+    endif()
+    foreach(_scenario trade battle)
+        add_test(NAME link.crystal.${_scenario}.socket.latency
+                 COMMAND gb_link_runner --mode socket
+                     --replay "${CMAKE_CURRENT_SOURCE_DIR}/crystal_${_scenario}"
+                     --session-bytes 20 --latency-ms 50
+                     --speed 0 --timeout 2000)
+        add_test(NAME link.crystal.${_scenario}.socket.internet
+                 COMMAND gb_link_runner --mode socket
+                     --replay "${CMAKE_CURRENT_SOURCE_DIR}/crystal_${_scenario}"
+                     --session-bytes 20
+                     --net ${VBAM_LINK_TEST_NET_INTERNET}
+                     --speed 0 --timeout 2000)
+        set_tests_properties(link.crystal.${_scenario}.socket.latency
+            link.crystal.${_scenario}.socket.internet
+            PROPERTIES LABELS "link;crystal" TIMEOUT 300)
+    endforeach()
+endif()

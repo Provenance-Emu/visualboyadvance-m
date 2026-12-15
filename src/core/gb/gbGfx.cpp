@@ -1,6 +1,10 @@
+#ifdef VBAM_GB_TRACE
+#include <cstdlib>   // getenv/atoi for the tunable sample positions below
+#endif
+
 #include "core/gb/gbGfx.h"
 
-#include <memory.h>
+#include <cstring>
 
 #include "core/base/system.h"
 #include "core/gb/gbGlobals.h"
@@ -58,15 +62,6 @@ void gbRenderLine()
         bank1 = NULL;
     }
 
-    int tile_map = 0x1800;
-    if ((register_LCDC & 8) != 0)
-        tile_map = 0x1c00;
-
-    int tile_pattern = 0x0800;
-
-    if ((register_LCDC & 16) != 0)
-        tile_pattern = 0x0000;
-
     int x = 0;
     int y = register_LY;
 
@@ -74,8 +69,42 @@ void gbRenderLine()
         return;
 
     int SpritesTicks = gbSpritesTicks[x] * (gbSpeed ? 2 : 4);
-    int sx = gbSCXLine[(gbSpeed ? 0 : 4) + SpritesTicks];
-    int sy = gbSCYLine[(gbSpeed ? 11 : 5) + SpritesTicks];
+    // Sample positions within the fetch for SCX / SCY / LCDC.
+    //
+    // Constants in a normal build. They were calibrated against hardware
+    // behaviour and do not change at runtime, and a function-local static with
+    // a runtime initialiser carries a guard check on every call -- gbRenderLine
+    // runs for every visible scanline, several hundred thousand times a second.
+    //
+    // Build with VBAM_GB_TRACE to make them tunable again, for re-deriving them
+    // against a test ROM.
+#ifdef VBAM_GB_TRACE
+    static const int scxRd = getenv("VBAM_SCX_RD") ? atoi(getenv("VBAM_SCX_RD")) : 2;
+    static const int scyRd = getenv("VBAM_SCY_RD") ? atoi(getenv("VBAM_SCY_RD")) : 5;
+#else
+    constexpr int scxRd = 2;
+    constexpr int scyRd = 5;
+#endif
+    int sx = gbSCXLine[(gbSpeed ? 0 : scxRd) + SpritesTicks];
+    int sy = gbSCYLine[(gbSpeed ? 11 : scyRd) + SpritesTicks];
+
+    // Mid-scanline LCDC changes: sample the tile map / tile data select
+    // bits per fetch (gambatte bgtilemap/bgtiledata).
+#ifdef VBAM_GB_TRACE
+    static const int lcdcRd = getenv("VBAM_LCDC_RD") ? atoi(getenv("VBAM_LCDC_RD")) : 2;
+#else
+    constexpr int lcdcRd = 2;
+#endif
+    uint8_t lcdc_px = gbLcdcLine[(gbSpeed ? 0 : lcdcRd) + SpritesTicks];
+
+    int tile_map = 0x1800;
+    if ((lcdc_px & 8) != 0)
+        tile_map = 0x1c00;
+
+    int tile_pattern = 0x0800;
+
+    if ((lcdc_px & 16) != 0)
+        tile_pattern = 0x0000;
 
     sy += y;
 
@@ -99,13 +128,13 @@ void gbRenderLine()
 
     tile_map_address++;
 
-    if (!(register_LCDC & 0x10))
+    if (!(lcdc_px & 0x10))
         tile ^= 0x80;
 
     int tile_pattern_address = tile_pattern + tile * 16 + by * 2;
 
     if (register_LCDC & 0x80) {
-        if ((register_LCDC & 0x01 || gbCgbMode) && (coreOptions.layerSettings & 0x0100)) {
+        if ((register_LCDC & 0x01 || (gbCgbMode && !(gbMemory[0xff6c] & 1))) && (coreOptions.layerSettings & 0x0100)) {
             while (x < 160) {
 
                 uint8_t tile_a = 0;
@@ -158,7 +187,7 @@ void gbRenderLine()
                             c = (uint8_t)(c + 4 * palette);
                         }
                     }
-                    gbLineMix[x] = gbColorOption ? gbColorFilter[gbPalette[c] & 0x7FFF] : gbPalette[c] & 0x7FFF;
+                    gbLineMix[x] = gbPalette[c] & 0x7FFF;
                     x++;
                     if (x >= 160)
                         break;
@@ -169,9 +198,14 @@ void gbRenderLine()
 
                 SpritesTicks = gbSpritesTicks[x] * (gbSpeed ? 2 : 4);
 
-                sx = gbSCXLine[x + (gbSpeed ? 0 : 4) + SpritesTicks];
+                sx = gbSCXLine[x + (gbSpeed ? 0 : scxRd) + SpritesTicks];
 
-                sy = gbSCYLine[x + (gbSpeed ? 11 : 5) + SpritesTicks];
+                sy = gbSCYLine[x + (gbSpeed ? 11 : scyRd) + SpritesTicks];
+
+                lcdc_px = gbLcdcLine[x + (gbSpeed ? 0 : lcdcRd) + SpritesTicks];
+
+                tile_map = (lcdc_px & 8) ? 0x1c00 : 0x1800;
+                tile_pattern = (lcdc_px & 16) ? 0x0000 : 0x0800;
 
                 tx = ((sx + x) >> 3) & 0x1f;
 
@@ -194,7 +228,7 @@ void gbRenderLine()
 
                 tile = bank0[tile_map_line_y + tx];
 
-                if (!(register_LCDC & 0x10))
+                if (!(lcdc_px & 0x10))
                     tile ^= 0x80;
 
                 tile_pattern_address = tile_pattern + tile * 16 + by * 2;
@@ -202,11 +236,10 @@ void gbRenderLine()
         } else {
             // Use gbBgp[0] instead of 0 (?)
             // (this fixes white flashes on Last Bible II)
-            // Also added the gbColorOption (fixes Dracula Densetsu II color problems)
             for (int i = 0; i < 160; i++) {
-                uint16_t color = gbColorOption ? gbColorFilter[0x7FFF] : 0x7FFF;
+                uint16_t color = 0x7FFF;
                 if (!gbCgbMode)
-                    color = gbColorOption ? gbColorFilter[gbPalette[gbBgpLine[i + (gbSpeed ? 5 : 11) + gbSpritesTicks[i] * (gbSpeed ? 2 : 4)] & 3] & 0x7FFF] : gbPalette[gbBgpLine[i + (gbSpeed ? 5 : 11) + gbSpritesTicks[i] * (gbSpeed ? 2 : 4)] & 3] & 0x7FFF;
+                    color = gbPalette[gbBgpLine[i + (gbSpeed ? 5 : 11) + gbSpritesTicks[i] * (gbSpeed ? 2 : 4)] & 3] & 0x7FFF;
                 gbLineMix[i] = color;
                 gbLineBuffer[i] = 0;
             }
@@ -216,7 +249,7 @@ void gbRenderLine()
         // LCDC.0 also enables/disables the window in !gbCgbMode ?!?!
         // (tested on real hardware)
         // This fixes Last Bible II & Zankurou Musouken
-        if ((register_LCDC & 0x01 || gbCgbMode) && (register_LCDC & 0x20) && (coreOptions.layerSettings & 0x2000) && (gbWindowLine != -2)) {
+        if ((register_LCDC & 0x01 || (gbCgbMode && !(gbMemory[0xff6c] & 1))) && (register_LCDC & 0x20) && (coreOptions.layerSettings & 0x2000) && (gbWindowLine != -2)) {
             int i = 0;
             // Fix (accurate emulation) for most of the window display problems
             // (ie. Zen - Intergalactic Ninja, Urusei Yatsura...).
@@ -349,7 +382,7 @@ void gbRenderLine()
                                         c = (uint8_t)(c + 4 * palette);
                                     }
                                 }
-                                gbLineMix[x] = gbColorOption ? gbColorFilter[gbPalette[c] & 0x7FFF] : gbPalette[c] & 0x7FFF;
+                                gbLineMix[x] = gbPalette[c] & 0x7FFF;
                             }
                             x++;
                             if (x >= 160)
@@ -386,9 +419,9 @@ void gbRenderLine()
                 gbWindowLine = 0;
         }
     } else {
-        uint16_t color = gbColorOption ? gbColorFilter[0x7FFF] : 0x7FFF;
+        uint16_t color = 0x7FFF;
         if (!gbCgbMode)
-            color = gbColorOption ? gbColorFilter[gbPalette[0] & 0x7FFF] : gbPalette[0] & 0x7FFF;
+            color = gbPalette[0] & 0x7FFF;
         for (int i = 0; i < 160; i++) {
             gbLineMix[i] = color;
             gbLineBuffer[i] = 0;
@@ -475,13 +508,15 @@ void gbDrawSpriteTile(int tile, int x, int y, int t, int flags,
         else if (color >= 0x200 && color < 0x300) {
             int sprite = color & 0xff;
 
-            int spriteX = gbMemory[0xfe00 + 4 * sprite + 1] - 8;
+            int spriteX = gbOAMLatch[4 * sprite + 1] - 8;
 
             if (spriteX == x) {
                 if (sprite < spriteNumber)
                     continue;
             } else {
-                if (gbCgbMode) {
+                // OPRI bit 0 selects DMG-style X-coordinate priority —
+                // the CGB boot ROM sets it for DMG carts (compat mode).
+                if (gbCgbMode && !(gbMemory[0xff6c] & 1)) {
                     if (sprite < spriteNumber)
                         continue;
                 } else {
@@ -521,7 +556,7 @@ void gbDrawSpriteTile(int tile, int x, int y, int t, int flags,
             }
         }
 
-        gbLineMix[xxx] = gbColorOption ? gbColorFilter[gbPalette[c] & 0x7FFF] : gbPalette[c] & 0x7FFF;
+        gbLineMix[xxx] = gbPalette[c] & 0x7FFF;
     }
 }
 
@@ -533,8 +568,16 @@ void gbDrawSprites(bool draw)
 
     int size = (register_LCDC & 4);
 
-    if (!draw)
+    static unsigned long long gbSpritesWindowMask = 0;
+    static int gbSpritesTotalT = 0;
+    static int gbSpritesPrevTicks = 0;
+
+    if (!draw) {
         memset(gbSpritesTicks, 0, sizeof(gbSpritesTicks));
+        gbSpritesWindowMask = 0;
+        gbSpritesTotalT = 0;
+        gbSpritesPrevTicks = 0;
+    }
 
     if (!(register_LCDC & 0x80))
         return;
@@ -542,29 +585,58 @@ void gbDrawSprites(bool draw)
     if ((register_LCDC & 2) && (coreOptions.layerSettings & 0x1000)) {
         int yc = register_LY;
 
-        int address = 0xfe00;
+        int address = 0;  // index into gbOAMLatch
         for (int i = 0; i < 40; i++) {
-            y = gbMemory[address++];
-            x = gbMemory[address++];
-            int tile = gbMemory[address++];
+            y = gbOAMLatch[address++];
+            x = gbOAMLatch[address++];
+            int tile = gbOAMLatch[address++];
             if (size)
                 tile &= 254;
-            int flags = gbMemory[address++];
+            int flags = gbOAMLatch[address++];
 
-            if (x > 0 && y > 0 && x < 168 && y < 160) {
+            // The OAM scan selects sprites by Y only; X (even fully
+            // off-screen) still consumes one of the 10 per-line slots.
+            if (y > 0 && y < 160) {
                 // check if sprite intersects current line
                 int t = yc - y + 16;
                 if ((size && t >= 0 && t < 16) || (!size && t >= 0 && t < 8)) {
-                    if (draw)
-                        gbDrawSpriteTile(tile, x - 8, yc, t, flags, size, i);
-                    else {
-                        for (int j = x - 8; j < 300; j++)
-                            if (j >= 0) {
-                                if (gbSpeed)
-                                    gbSpritesTicks[j] += 5;
-                                else
-                                    gbSpritesTicks[j] += 2 + (count & 1);
-                            }
+                    if (draw) {
+                        if (x > 0 && x < 168)
+                            gbDrawSpriteTile(tile, x - 8, yc, t, flags, size, i);
+                    } else if (x < 168) {
+                        // Mode-3 penalty (mooneye ppu/
+                        // intr_2_mode0_timing_sprites): every fetched
+                        // sprite stalls the pipeline 6 T-cycles; the
+                        // first sprite in each BG tile window pays an
+                        // extra 5 - ((x + SCX) & 7) T (one less when
+                        // clipped at the left edge). Quantized to this
+                        // core's ticks via a running T total.
+                        int m = (x + register_SCX) & 7;
+                        int w = (x + register_SCX) >> 3;
+                        int penaltyT = 6;
+                        if (!(gbSpritesWindowMask & (1ULL << w))) {
+                            gbSpritesWindowMask |= (1ULL << w);
+                            int b = 5 - m;
+                            if (b > 0)
+                                penaltyT += b;
+                        }
+                        gbSpritesTotalT += penaltyT;
+                        int tickDiv = gbSpeed ? 2 : 4;
+                        // At most ten sprites per line, each costing 6 T plus
+                        // up to 5 T of fetch alignment, so the running total
+                        // cannot exceed 110 T -- about 28 ticks once divided.
+                        // The array element is a uint8_t and the value fits;
+                        // say so explicitly rather than narrowing implicitly.
+                        int add = gbSpritesTotalT / tickDiv - gbSpritesPrevTicks;
+                        gbSpritesPrevTicks += add;
+                        if (add > 0) {
+                            int start = x - 8;
+                            if (start < 0)
+                                start = 0;
+                            for (int j = start; j < 300; j++)
+                                gbSpritesTicks[j] =
+                                    (uint8_t)(gbSpritesTicks[j] + add);
+                        }
                     }
                     count++;
                 }

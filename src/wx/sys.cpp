@@ -2,24 +2,32 @@
 
 #include <wx/ffile.h>
 #include <wx/generic/prntdlgg.h>
+#if wxUSE_PRINTING_ARCHITECTURE
 #include <wx/print.h>
 #include <wx/printdlg.h>
-
-#ifdef ENABLE_SDL3
-#include <SDL3/SDL.h>
-#else
-#include <SDL.h>
 #endif
+#include <wx/socket.h>
+#include <wx/statusbr.h>
 
 #include "core/base/image_util.h"
+#include "core/base/sdl_motion.h"
 #include "core/gb/gbGlobals.h"
 #include "core/gba/gbaGlobals.h"
 #include "core/gba/gbaSound.h"
+#include "wx/android-compat.h"
 #include "wx/audio/audio.h"
 #include "wx/config/cmdtab.h"
 #include "wx/config/emulated-gamepad.h"
 #include "wx/config/option-proxy.h"
+
 #include "wx/wxvbam.h"
+
+#ifdef ENABLE_LUA
+#include "wx/lua/lua_engine.h"
+namespace vbam { namespace wx { namespace lua_internal {
+extern int g_frame_count;
+}}}
+#endif
 
 // These should probably be in vbamcore
 int systemVerbose;
@@ -105,6 +113,7 @@ void systemDrawScreen()
     mf->UpdateViewers();
     // FIXME: Sm60FPS crap and sondBufferLow crap
     GameArea* ga = mf->GetPanel();
+
 #ifndef NO_FFMPEG
 
     if (ga)
@@ -112,8 +121,42 @@ void systemDrawScreen()
 
 #endif
 
-    if (ga && ga->panel)
+#ifdef ENABLE_LUA
+    // FCEUX-style per-frame Lua hooks. The order is:
+    //   1) Drop last frame's gui.* overlay queue.
+    //   2) Resume the script's main coroutine — this is what makes
+    //      `emu.frameadvance()` actually yield one frame per call.
+    //   3) Run registerbefore() callbacks. Both the resumed body and
+    //      the registerbefore handlers can push gui.* ops; they end
+    //      up on the same queue.
+    //   4) Render the queued gui ops on top of the framebuffer
+    //      (further down, just before DrawArea).
+    //   5) After DrawArea blits, run registerafter() callbacks.
+    if (vbam::wx::LuaInstance().IsLoaded()) {
+        vbam::wx::LuaInstance().ClearGui();
+        vbam::wx::lua_internal::g_frame_count++;
+        vbam::wx::LuaInstance().ResumeScriptCoroutine();
+        vbam::wx::LuaInstance().DispatchBeforeFrame();
+
+        // Compose the gui.* overlay into g_pix so every backend
+        // (Quartz, GL, Metal, D3D, …) shows the same overlay.
+        const int width  = gbRom ? 160 : 240;
+        const int height = gbRom ? 144 : 160;
+        const int pitch  = (gbRom ? 161 : 241) * (systemColorDepth / 8);
+        vbam::wx::LuaInstance().RenderOverlay(
+            g_pix, width, height, pitch,
+            systemColorDepth, systemRedShift, systemGreenShift, systemBlueShift);
+    }
+#endif
+
+    if (ga && ga->panel) {
         ga->panel->DrawArea(&g_pix);
+    }
+
+#ifdef ENABLE_LUA
+    if (vbam::wx::LuaInstance().IsLoaded())
+        vbam::wx::LuaInstance().DispatchAfterFrame();
+#endif
 }
 
 // record a game "movie"
@@ -199,6 +242,10 @@ const MVFormatID VMVFormatVersions[] = {
 
 enum MVFormatID recording_format;
 wxFFile game_file;
+// Local file a recording in progress is being written to, when it is not the
+// destination the user picked (Android content:// URIs are staged and
+// transferred on stop). Empty when nothing needs transferring.
+wxString game_file_staged;
 bool game_recording, game_playback;
 uint32_t game_frame;
 uint32_t game_joypad;
@@ -213,7 +260,13 @@ void systemStartGameRecording(const wxString& fname, MVFormatID format)
     }
 
     systemStopGamePlayback();
-    wxString fn = fname;
+
+    // A movie is two files: the .vmv itself and a .vm0 save state named after
+    // it. Neither wxFFile nor the state writer can open an Android content://
+    // URI, and the URI has no name to derive the companion from, so record to a
+    // local staging file (whose name is guaranteed to end in .vmv) and transfer
+    // it to the picked document when recording stops.
+    wxString fn = VbamStageAndroidOutputFile(fname, wxT("vmv"));
 
     recording_format = format;
 
@@ -226,15 +279,19 @@ void systemStartGameRecording(const wxString& fname, MVFormatID format)
         version = 2;
 
     if (!game_file.Open(fn, wxT("wb")) || game_file.Write(&version, sizeof(version)) != sizeof(version)) {
+        VbamDiscardAndroidOutputFile(fn);
         wxLogError(_("Cannot open output file %s"), fname.c_str());
         return;
     }
 
+    game_file_staged = fn;
     fn[fn.size() - 1] = wxT('0');
 
     if (!panel->emusys->emuWriteState(UTF8(fn))) {
         wxLogError(_("Error writing game recording"));
         game_file.Close();
+        VbamDiscardAndroidOutputFile(game_file_staged);
+        game_file_staged.clear();
         return;
     }
 
@@ -254,6 +311,15 @@ void systemStopGameRecording()
 
     if (game_file.Write(&game_frame, sizeof(game_frame)) != sizeof(game_frame) || game_file.Write(&game_joypad, sizeof(game_joypad)) != sizeof(game_joypad) || !game_file.Close())
         wxLogError(_("Error writing game recording"));
+
+    // The file is closed, so a staged recording can be handed over now.
+    if (!game_file_staged.empty()) {
+        const wxString staged = game_file_staged;
+        game_file_staged.clear();
+
+        if (!VbamCommitAndroidOutputFile(staged))
+            wxLogError(_("Error writing game recording"));
+    }
 
     game_recording = false;
     MainFrame* mf = wxGetApp().frame;
@@ -279,7 +345,10 @@ void systemStartGamePlayback(const wxString& fname, MVFormatID format)
     }
 
     systemStopGamePlayback();
-    wxString fn = fname;
+
+    // Staged into the same directory recording uses, so the .vm0 save state
+    // written next to the .vmv back then is still beside it now.
+    wxString fn = VbamStageAndroidInputFile(fname, wxT("vmv"));
 
     recording_format = format;
 
@@ -335,6 +404,63 @@ void systemStopGamePlayback()
     mf->enable_menus();
 }
 
+// Hidden test hook: VBAM_AUTOINPUT="<frame>:<keys>,<frame>:<keys>,..."
+// holds <keys> for the default joypad from emulated frame <frame> until
+// the next entry's frame (empty <keys> releases everything). Keys are
+// '+'-separated tokens: A B ST SE U D L R TL TR. Frames are counted as
+// calls for the default pad, one per emulated frame. Used by automated
+// two-instance link tests to navigate game menus; inert unless the env
+// var is set.
+static uint32_t AutoInputMask(int joy)
+{
+    struct Step {
+        long frame;
+        uint32_t keys;
+    };
+    static std::vector<Step> script;
+    static long frame_count = 0;
+    static bool parsed = false;
+
+    if (!parsed) {
+        parsed = true;
+        if (const char* env = getenv("VBAM_AUTOINPUT")) {
+            for (const char* p = env; *p;) {
+                char* end = nullptr;
+                long f = strtol(p, &end, 10);
+                if (end == p || *end != ':')
+                    break;
+                p = end + 1;
+                uint32_t keys = 0;
+                while (*p && *p != ',') {
+                    if (!strncmp(p, "ST", 2)) { keys |= KEYM_START; p += 2; }
+                    else if (!strncmp(p, "SE", 2)) { keys |= KEYM_SELECT; p += 2; }
+                    else if (!strncmp(p, "TL", 2)) { keys |= KEYM_L; p += 2; }
+                    else if (!strncmp(p, "TR", 2)) { keys |= KEYM_R; p += 2; }
+                    else if (*p == 'A') { keys |= KEYM_A; p++; }
+                    else if (*p == 'B') { keys |= KEYM_B; p++; }
+                    else if (*p == 'U') { keys |= KEYM_UP; p++; }
+                    else if (*p == 'D') { keys |= KEYM_DOWN; p++; }
+                    else if (*p == 'L') { keys |= KEYM_LEFT; p++; }
+                    else if (*p == 'R') { keys |= KEYM_RIGHT; p++; }
+                    else p++;
+                }
+                script.push_back({ f, keys });
+                if (*p == ',')
+                    p++;
+            }
+        }
+    }
+    if (script.empty())
+        return 0;
+    if (joy == (int)(OPTION(kJoyDefault) - 1))
+        frame_count++;
+    uint32_t mask = 0;
+    for (const Step& s : script)
+        if (frame_count >= s.frame)
+            mask = s.keys;
+    return mask;
+}
+
 // updates the joystick data (done in background using wxJoyPoller)
 bool systemReadJoypads()
 {
@@ -348,6 +474,7 @@ uint32_t systemReadJoypad(int joy)
         joy = OPTION(kJoyDefault) - 1;
 
     uint32_t ret = wxGetApp().emulated_gamepad()->GetJoypad(joy);
+    ret |= AutoInputMask(joy);
 
     if (turbo)
         ret |= KEYM_SPEED;
@@ -391,6 +518,18 @@ uint32_t systemReadJoypad(int joy)
     // disallow opposite directionals simultaneously
     ret &= ~((ret & (KEYM_LEFT | KEYM_DOWN | KEYM_MOTION_DOWN | KEYM_MOTION_RIGHT)) >> 1);
     ret &= REALKEY_MASK;
+
+#ifdef ENABLE_LUA
+    // joypad.set() override. The script's mask is in FCEUX bit
+    // positions (A=0..L=9); KEYM_* bits in this frontend match those
+    // positions, so the OR-substitute below directly slots in the
+    // requested buttons (still subject to REALKEY_MASK gating above).
+    if (vbam::wx::LuaInstance().IsLoaded()) {
+        uint32_t lua_mask = 0;
+        if (vbam::wx::LuaInstance().GetJoypadOverride(joy, &lua_mask))
+            ret = lua_mask & REALKEY_MASK;
+    }
+#endif
 
     if (game_recording) {
         uint32_t rret = ret & ~(KEYM_SPEED | KEYM_CAPTURE);
@@ -668,6 +807,15 @@ void systemUpdateSolarSensor()
 
 void systemUpdateMotionSensor()
 {
+    // First poll the SDL gamepad motion sensor (if any). When the
+    // user's controller has a usable accelerometer/gyro, its readouts
+    // *replace* the keyboard/button tilt accumulation below — the
+    // legacy KEYM_MOTION_* path is still kept as the fallback when no
+    // sensor pad is attached.
+    auto& motion = vbam::core::SdlMotion::Instance();
+    motion.Poll();
+    const bool sensor_active = motion.IsActive();
+
     for (int i = 0; i < 4; i++) {
         const uint32_t joy_value = wxGetApp().emulated_gamepad()->GetJoypad(i);
 
@@ -676,6 +824,18 @@ void systemUpdateMotionSensor()
 
         if (!sensory[i])
             sensory[i] = 2047;
+
+        if (sensor_active) {
+            // Just slot the sensor-derived values in; skip the rest of
+            // the keyboard-tilt loop body for this pad slot. Z is fed
+            // from the gyro yaw rate (matching WarioWare Twisted's
+            // real cart) — the existing /10 divide in
+            // systemGetSensorZ keeps the on-cart range correct.
+            sensorx[i] = motion.TiltX();
+            sensory[i] = motion.TiltY();
+            sensorz[i] = motion.GyroZ() * 10;
+            continue;
+        }
 
         if (joy_value & KEYM_MOTION_LEFT) {
             sunBars--;
@@ -795,7 +955,13 @@ int systemGetSensorZ()
     return sensorz[OPTION(kJoyDefault) - 1] / 10;
 }
 
-class PrintDialog : public wxEvtHandler, public wxPrintout {
+// Shows (and saves) what the emulated GB Printer printed, and prints it on a
+// real printer where wx has a printing architecture (not wxRetro68).
+class PrintDialog : public wxEvtHandler
+#if wxUSE_PRINTING_ARCHITECTURE
+    , public wxPrintout
+#endif
+{
 public:
     PrintDialog(const uint16_t* data, int lines, bool cont);
     ~PrintDialog();
@@ -814,9 +980,10 @@ public:
 
 private:
     void DoSave(wxCommandEvent&);
-    void DoPrint(wxCommandEvent&);
     void ChangeMag(wxCommandEvent&);
     void ShowImg(wxPaintEvent&);
+#if wxUSE_PRINTING_ARCHITECTURE
+    void DoPrint(wxCommandEvent&);
     bool OnPrintPage(int pno);
     void OnPreparePrinting();
     bool HasPage(int pno) { return pno <= npw * nph; }
@@ -827,17 +994,20 @@ private:
         *pfrom = 1;
         *pto = 1;
     }
+#endif
 
     wxDialog* dlg;
     wxPanel* p;
     wxImage img;
     wxBitmap* bmp;
-    wxControlWithItems* mag;
+    wxChoice* mag;
 
+#if wxUSE_PRINTING_ARCHITECTURE
     static wxPrintData* printdata;
     static wxPageSetupDialogData* pagedata;
     wxRect margins;
     int npw, nph;
+#endif
 
     DECLARE_CLASS(PrintDialog)
 };
@@ -845,10 +1015,14 @@ private:
 IMPLEMENT_CLASS(PrintDialog, wxEvtHandler)
 
 PrintDialog::PrintDialog(const uint16_t* data, int lines, bool cont):
+#if wxUSE_PRINTING_ARCHITECTURE
     wxPrintout(wxGetApp().frame->GetPanel()->game_name() + wxT(" Printout")),
     img(160, lines),
     npw(1),
     nph(1)
+#else
+    img(160, lines)
+#endif
 {
     dlg = wxStaticCast(wxGetApp().frame->FindWindowByName("GBPrinter"), wxDialog);
     p = XRCCTRL(*dlg, "Preview", wxPanel);
@@ -888,11 +1062,16 @@ PrintDialog::PrintDialog(const uint16_t* data, int lines, bool cont):
         NULL, this);
     dlg->Connect(wxID_SAVE, wxEVT_COMMAND_BUTTON_CLICKED,
         wxCommandEventHandler(PrintDialog::DoSave), NULL, this);
+#if wxUSE_PRINTING_ARCHITECTURE
     dlg->Connect(wxID_PRINT, wxEVT_COMMAND_BUTTON_CLICKED,
         wxCommandEventHandler(PrintDialog::DoPrint), NULL, this);
+#else
+    if (wxWindow* print_button = dlg->FindWindow(wxID_PRINT))
+        print_button->Hide();
+#endif
     dlg->Connect(XRCID("Magnification"), wxEVT_COMMAND_CHOICE_SELECTED,
         wxCommandEventHandler(PrintDialog::ChangeMag), NULL, this);
-    mag = XRCCTRL(*dlg, "Magnification", wxControlWithItems);
+    mag = XRCCTRL(*dlg, "Magnification", wxChoice);
     mag->SetSelection(1);
     wxWindow* w = dlg->FindWindow(cont ? wxID_OK : wxID_SAVE);
 
@@ -973,6 +1152,7 @@ void PrintDialog::DoSave(wxCommandEvent&)
     }
 }
 
+#if wxUSE_PRINTING_ARCHITECTURE
 wxPrintData* PrintDialog::printdata = NULL;
 wxPageSetupDialogData* PrintDialog::pagedata = NULL;
 
@@ -1045,6 +1225,7 @@ void PrintDialog::DoPrint(wxCommandEvent&)
         *printdata = printer.GetPrintDialogData().GetPrintData();
     }
 }
+#endif  // wxUSE_PRINTING_ARCHITECTURE
 
 void systemGbPrint(uint8_t* data, int len, int pages, int feed, int pal, int cont)
 {
@@ -1178,19 +1359,42 @@ void systemGbPrint(uint8_t* data, int len, int pages, int feed, int pal, int con
     }
 }
 
+void systemClearStatusMessage()
+{
+    if (!wxGetApp().IsMainLoopRunning())
+        return;
+
+    MainFrame* f = wxGetApp().frame;
+    if (f && f->GetStatusBar() && !f->GetStatusBar()->GetStatusText(0).empty())
+        f->SetStatusText(wxEmptyString, 0);
+}
+
 void systemScreenMessage(const wxString& msg)
 {
+    // During teardown the main loop stops running before the frame and its
+    // children are destroyed. Accessing the panel or status bar at that point
+    // is unsafe - just skip the OSD entirely.
+    if (!wxGetApp().IsMainLoopRunning())
+        return;
+
     if (wxGetApp().frame && wxGetApp().frame->IsShown()) {
         wxPuts(UTF8(msg)); // show **something** on terminal
         MainFrame* f = wxGetApp().frame;
         GameArea* panel = f->GetPanel();
 
-        if (!panel->osdtext.empty())
-            f->PopStatusText();
+        if (panel && f->GetStatusBar()) {
+            // Set outright rather than pushed. The push/pop stack shares its
+            // state with wxFrame's menu-help mechanism, which writes this same
+            // field, and the two overwrote each other. Cleared by the idle
+            // handler once the message expires, and by MenuPopped() when a menu
+            // opens.
+            f->SetStatusText(msg, 0);
+        }
 
-        f->PushStatusText(msg);
-        panel->osdtext = msg;
-        panel->osdtime = systemGetClock();
+        if (panel) {
+            panel->osdtext = msg;
+            panel->osdtime = systemGetClock();
+        }
     }
 }
 
@@ -1345,6 +1549,7 @@ bool debugWaitPty()
 #endif
 
 #include <wx/socket.h>
+#include <wx/statusbr.h>
 
 static wxSocketServer* debug_server = NULL;
 wxSocketBase* debug_remote = NULL;
@@ -1397,17 +1602,27 @@ bool debugStartListen(int port)
     delete debug_remote;
     debug_remote = NULL;
     wxIPV4address addr;
-    addr.Service(port);
-    addr.AnyAddress(); // probably ought to have a flag to select any/localhost
+    // Service() must be called *after* AnyAddress(), because AnyAddress()
+    // can reset the port on some wx builds. Without this the server binds
+    // to port 0 and is effectively unreachable.
+    addr.AnyAddress();
+    if (!addr.Service(port)) {
+        wxLogError(_("Invalid GDB server port %d"), port);
+        return false;
+    }
     debug_server = new wxSocketServer(addr, wxSOCKET_REUSEADDR);
     remoteSendFnc = debugWriteSock;
     remoteRecvFnc = debugReadSock;
     remoteCleanUpFnc = debugCloseSock;
 
-    if (debug_server->IsOk())
+    if (debug_server && debug_server->IsOk())
         return true;
 
-    wxLogError(_("Error setting up server socket (%d)"), debug_server->LastError());
+    // Do not call debug_server->LastError() here: when IsOk() is false the
+    // internal impl pointer may be null and LastError() dereferences it.
+    wxLogError(_("Error setting up GDB server socket on port %d"), port);
+    delete debug_server;
+    debug_server = NULL;
     return false;
 }
 
@@ -1434,9 +1649,30 @@ void log(const char* defaultMsg, ...)
     vsnprintf(buf, 2048, defaultMsg, valist);
     wxString msg = wxString(buf, wxConvUTF8);
     va_end(valist);
+
+    // Collapse runs of identical consecutive messages. Without this, a caller
+    // that logs the same line every frame blows up the log buffer and the
+    // wxTextCtrl redraw cost until the UI locks.
+    static wxString last_msg;
+    static unsigned long duplicate_count = 0;
+
+    if (msg == last_msg) {
+        ++duplicate_count;
+        return;
+    }
+
+    if (duplicate_count > 0) {
+        wxGetApp().log.append(
+            wxString::Format(wxT("(previous line repeated %lu times)\n"),
+                             duplicate_count));
+        duplicate_count = 0;
+    }
+
+    last_msg = msg;
     wxGetApp().log.append(msg);
 
     if (wxGetApp().IsMainLoopRunning()) {
+        // Only update if the log dialog has already been created (don't lazy-load here)
         LogDialog* d = wxGetApp().frame->logdlg.get();
 
         if (d && d->IsShown()) {

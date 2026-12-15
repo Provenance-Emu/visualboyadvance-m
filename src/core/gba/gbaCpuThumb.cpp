@@ -11,12 +11,27 @@
 #include "core/gba/gbaInline.h"
 #include "core/gba/gbaGlobals.h"
 
+// 8-bit-bus backup regions (SRAM/flash, 0x0E-0x0F) see the CPU's
+// untranslated low address lines: a 32-bit LDM/STM with an unaligned
+// base fetches/stores the byte at the unaligned address (mGBA test suite
+// "SRAM load swi B/C 32 (unaligned)" -- the real-BIOS CpuSet copy
+// loops are bare LDM/STM). Word-bus regions mask A[1:0] internally,
+// and the SRAM byte-broadcast read is rotation-invariant, so
+// preserving the low bits for backup-region bases only is safe
+// against CPUReadMemory's LDR rotate tail.
+static inline uint32_t blockXferSramLowBits(uint32_t address, uint32_t base) {
+    if ((base >> 25) == 7)  // regions 0x0E / 0x0F
+        address |= base & 3;
+    return address;
+}
+
 #if defined(VBAM_ENABLE_DEBUGGER)
 #include "core/gba/gbaRemote.h"
 #endif  // defined(VBAM_ENABLE_DEBUGGER)
 
 #ifdef PROFILING
 #include "prof/prof.h"
+
 #endif
 
 #ifdef _MSC_VER
@@ -31,7 +46,7 @@
 
 static int clockTicks;
 
-static INSN_REGPARM void thumbUnknownInsn(uint32_t opcode)
+static INSN_REGPARM void thumbUnknownInsn([[maybe_unused]] uint32_t opcode)
 {
 #ifdef GBA_LOGGING
     if (systemVerbose & VERBOSE_UNDEFINED)
@@ -746,8 +761,16 @@ static INSN_REGPARM void thumbBreakpoint(uint32_t opcode)
 #ifndef ROR_RD_RS
 #define ROR_RD_RS                                                         \
     {                                                                     \
-        C_FLAG = (reg[dest].I >> (value - 1)) & 1 ? true : false;         \
-        value = ((reg[dest].I << (32 - value)) | (reg[dest].I >> value)); \
+        /* Real ARM ROR-by-Rs uses only the low 5 bits of Rs for the     \
+           rotation amount. Mask before the (32 - rot) and rot-shift     \
+           expressions so neither becomes UB on 32-bit types. The only   \
+           Thumb caller (thumb41_3) pre-masks `value` to 0..31 and       \
+           handles the value==0 case separately, so this is defensive    \
+           parity with the ARM-side ROR_BY_REG fix in gbaCpuArm.cpp      \
+           rather than a behavior change. */                             \
+        unsigned int rot = value & 0x1F;                                  \
+        C_FLAG = (reg[dest].I >> (rot - 1)) & 1 ? true : false;           \
+        value = ((reg[dest].I << (32 - rot)) | (reg[dest].I >> rot));     \
     }
 #endif
 #ifndef NEG_RD_RS
@@ -1148,7 +1171,8 @@ static INSN_REGPARM void thumb43_1(uint32_t opcode)
         clockTicks += 2;
     else
         clockTicks += 3;
-    busPrefetchCount = (busPrefetchCount << clockTicks) | (0xFF >> (8 - clockTicks));
+    if (busPrefetchEnable)
+        busPrefetchCount = (busPrefetchCount << clockTicks) | (0xFF >> (8 - clockTicks));
     clockTicks += codeTicksAccess16(armNextPC) + 1;
     Z_FLAG = reg[dest].I ? false : true;
     N_FLAG = reg[dest].I & 0x80000000 ? true : false;
@@ -1289,6 +1313,7 @@ static INSN_REGPARM void thumb47(uint32_t opcode)
 {
     int base = (opcode >> 3) & 15;
     busPrefetchCount = 0;
+    busPrefetchFrac = 0;
     UPDATE_OLDREG;
     reg[15].I = reg[base].I;
     if (reg[base].I & 1) {
@@ -1300,7 +1325,7 @@ static INSN_REGPARM void thumb47(uint32_t opcode)
         clockTicks = codeTicksAccessSeq16(armNextPC) * 2 + codeTicksAccess16(armNextPC) + 3;
     } else {
         armState = true;
-        reg[15].I &= 0xFFFFFFFC;
+        reg[15].I &= 0xFFFFFFFE;
         armNextPC = reg[15].I;
         reg[15].I += 4;
         ARM_PREFETCH;
@@ -1319,7 +1344,11 @@ static INSN_REGPARM void thumb48(uint32_t opcode)
     uint32_t address = (reg[15].I & 0xFFFFFFFC) + ((opcode & 0xFF) << 2);
     reg[regist].I = CPUReadMemoryQuick(address);
     busPrefetchCount = 0;
-    clockTicks = 3 + dataTicksAccess32(address) + codeTicksAccess16(armNextPC);
+    busPrefetchFrac = 0;
+    { int _dt = dataTicksAccess32(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // STR Rd, [Rs, Rn]
@@ -1329,7 +1358,7 @@ static INSN_REGPARM void thumb50(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     CPUWriteMemory(address, reg[opcode & 7].I);
-    clockTicks = dataTicksAccess32(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess32(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // STRH Rd, [Rs, Rn]
@@ -1339,7 +1368,7 @@ static INSN_REGPARM void thumb52(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     CPUWriteHalfWord(address, reg[opcode & 7].W.W0);
-    clockTicks = dataTicksAccess16(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess16(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // STRB Rd, [Rs, Rn]
@@ -1349,7 +1378,7 @@ static INSN_REGPARM void thumb54(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     CPUWriteByte(address, reg[opcode & 7].B.B0);
-    clockTicks = dataTicksAccess16(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess16(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // LDSB Rd, [Rs, Rn]
@@ -1359,7 +1388,10 @@ static INSN_REGPARM void thumb56(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     reg[opcode & 7].I = (int8_t)CPUReadByte(address);
-    clockTicks = 3 + dataTicksAccess16(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess16(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // LDR Rd, [Rs, Rn]
@@ -1369,7 +1401,10 @@ static INSN_REGPARM void thumb58(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     reg[opcode & 7].I = CPUReadMemory(address);
-    clockTicks = 3 + dataTicksAccess32(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess32(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // LDRH Rd, [Rs, Rn]
@@ -1379,7 +1414,10 @@ static INSN_REGPARM void thumb5A(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     reg[opcode & 7].I = CPUReadHalfWord(address);
-    clockTicks = 3 + dataTicksAccess32(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess32(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // LDRB Rd, [Rs, Rn]
@@ -1389,7 +1427,10 @@ static INSN_REGPARM void thumb5C(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
     reg[opcode & 7].I = CPUReadByte(address);
-    clockTicks = 3 + dataTicksAccess16(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess16(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // LDSH Rd, [Rs, Rn]
@@ -1398,8 +1439,11 @@ static INSN_REGPARM void thumb5E(uint32_t opcode)
     if (busPrefetchCount == 0)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + reg[(opcode >> 6) & 7].I;
-    reg[opcode & 7].I = (uint32_t)CPUReadHalfWordSigned(address);
-    clockTicks = 3 + dataTicksAccess16(address) + codeTicksAccess16(armNextPC);
+    reg[opcode & 7].I = CPUReadHalfWordSigned(address);
+    { int _dt = dataTicksAccess16(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // STR Rd, [Rs, #Imm]
@@ -1409,7 +1453,7 @@ static INSN_REGPARM void thumb60(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + (((opcode >> 6) & 31) << 2);
     CPUWriteMemory(address, reg[opcode & 7].I);
-    clockTicks = dataTicksAccess32(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess32(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // LDR Rd, [Rs, #Imm]
@@ -1419,7 +1463,10 @@ static INSN_REGPARM void thumb68(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + (((opcode >> 6) & 31) << 2);
     reg[opcode & 7].I = CPUReadMemory(address);
-    clockTicks = 3 + dataTicksAccess32(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess32(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // STRB Rd, [Rs, #Imm]
@@ -1429,7 +1476,7 @@ static INSN_REGPARM void thumb70(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + (((opcode >> 6) & 31));
     CPUWriteByte(address, reg[opcode & 7].B.B0);
-    clockTicks = dataTicksAccess16(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess16(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // LDRB Rd, [Rs, #Imm]
@@ -1439,7 +1486,10 @@ static INSN_REGPARM void thumb78(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + (((opcode >> 6) & 31));
     reg[opcode & 7].I = CPUReadByte(address);
-    clockTicks = 3 + dataTicksAccess16(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess16(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // STRH Rd, [Rs, #Imm]
@@ -1449,7 +1499,7 @@ static INSN_REGPARM void thumb80(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + (((opcode >> 6) & 31) << 1);
     CPUWriteHalfWord(address, reg[opcode & 7].W.W0);
-    clockTicks = dataTicksAccess16(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess16(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // LDRH Rd, [Rs, #Imm]
@@ -1459,7 +1509,10 @@ static INSN_REGPARM void thumb88(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[(opcode >> 3) & 7].I + (((opcode >> 6) & 31) << 1);
     reg[opcode & 7].I = CPUReadHalfWord(address);
-    clockTicks = 3 + dataTicksAccess16(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess16(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // STR R0~R7, [SP, #Imm]
@@ -1470,7 +1523,7 @@ static INSN_REGPARM void thumb90(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[13].I + ((opcode & 255) << 2);
     CPUWriteMemory(address, reg[regist].I);
-    clockTicks = dataTicksAccess32(address) + codeTicksAccess16(armNextPC) + 2;
+    { int _dt = dataTicksAccess32(address); clockTicks = _dt + codeTicksAccess16(armNextPC) + 2; }
 }
 
 // LDR R0~R7, [SP, #Imm]
@@ -1481,7 +1534,10 @@ static INSN_REGPARM void thumb98(uint32_t opcode)
         busPrefetch = busPrefetchEnable;
     uint32_t address = reg[13].I + ((opcode & 255) << 2);
     reg[regist].I = CPUReadMemoryQuick(address);
-    clockTicks = 3 + dataTicksAccess32(address) + codeTicksAccess16(armNextPC);
+    { int _dt = dataTicksAccess32(address); int _dr = (address >> 24) & 15;
+      clockTicks = busPrefetchRomFloor(3 + _dt + codeTicksAccess16(armNextPC),
+                                       3 + _dt, 1, _dr < 0x02 || _dr >= 0x08);
+      if (_dr >= 0x08) clockTicks += busPrefetchRomStall(); }
 }
 
 // PC/stack-related ///////////////////////////////////////////////////////
@@ -1509,33 +1565,40 @@ static INSN_REGPARM void thumbB0(uint32_t opcode)
     if (opcode & 0x80)
         offset = -offset;
     reg[13].I += offset;
-    clockTicks = 1 + codeTicksAccess16(armNextPC);
+    // Plain ALU operation: the following code fetch stays sequential.
+    clockTicks = 1 + codeTicksAccessSeq16(armNextPC);
 }
 
 // Push and pop ///////////////////////////////////////////////////////////
 
-#define PUSH_REG(val, r)                                     \
-    if (opcode & (val)) {                                    \
-        CPUWriteMemory(address, reg[(r)].I);                 \
-        if (!count) {                                        \
-            clockTicks += 1 + dataTicksAccess32(address);    \
-        } else {                                             \
-            clockTicks += 1 + dataTicksAccessSeq32(address); \
-        }                                                    \
-        count++;                                             \
-        address += 4;                                        \
+#define PUSH_REG(val, r)                                                   \
+    if (opcode & (val)) {                                                  \
+        uint32_t _pushAddr = address;                                      \
+        CPUWriteMemory(_pushAddr, reg[(r)].I);                             \
+        if (!count) {                                                      \
+            clockTicks += 1 + dataTicksAccess32(_pushAddr);                \
+        } else if ((_pushAddr >> 24) != ((_pushAddr - 4) >> 24)) {         \
+            clockTicks += 1 + dataTicksAccess32(_pushAddr);                \
+        } else {                                                           \
+            clockTicks += 1 + dataTicksAccessSeq32(_pushAddr);             \
+        }                                                                  \
+        count++;                                                           \
+        address += 4;                                                      \
     }
 
-#define POP_REG(val, r)                                      \
-    if (opcode & (val)) {                                    \
-        reg[(r)].I = CPUReadMemory(address);                 \
-        if (!count) {                                        \
-            clockTicks += 1 + dataTicksAccess32(address);    \
-        } else {                                             \
-            clockTicks += 1 + dataTicksAccessSeq32(address); \
-        }                                                    \
-        count++;                                             \
-        address += 4;                                        \
+#define POP_REG(val, r)                                                    \
+    if (opcode & (val)) {                                                  \
+        uint32_t _popAddr = address;                                       \
+        reg[(r)].I = CPUReadMemory(_popAddr);                              \
+        if (!count) {                                                      \
+            clockTicks += 1 + dataTicksAccess32(_popAddr);                 \
+        } else if ((_popAddr >> 24) != ((_popAddr - 4) >> 24)) {           \
+            clockTicks += 1 + dataTicksAccess32(_popAddr);                 \
+        } else {                                                           \
+            clockTicks += 1 + dataTicksAccessSeq32(_popAddr);              \
+        }                                                                  \
+        count++;                                                           \
+        address += 4;                                                      \
     }
 
 // PUSH {Rlist}
@@ -1615,46 +1678,60 @@ static INSN_REGPARM void thumbBD(uint32_t opcode)
     POP_REG(32, 5);
     POP_REG(64, 6);
     POP_REG(128, 7);
-    reg[15].I = (CPUReadMemory(address) & 0xFFFFFFFE);
-    if (!count) {
-        clockTicks += 1 + dataTicksAccess32(address);
-    } else {
-        clockTicks += 1 + dataTicksAccessSeq32(address);
+    {
+        uint32_t _popPCAddr = address;
+        reg[15].I = (CPUReadMemory(_popPCAddr) & 0xFFFFFFFE);
+        if (!count) {
+            clockTicks += 1 + dataTicksAccess32(_popPCAddr);
+        } else if ((_popPCAddr >> 24) != ((_popPCAddr - 4) >> 24)) {
+            clockTicks += 1 + dataTicksAccess32(_popPCAddr);
+        } else {
+            clockTicks += 1 + dataTicksAccessSeq32(_popPCAddr);
+        }
+        count++;
     }
-    count++;
     armNextPC = reg[15].I;
     reg[15].I += 2;
     reg[13].I = temp;
     THUMB_PREFETCH;
     busPrefetchCount = 0;
+    busPrefetchFrac = 0;
     clockTicks += 3 + (codeTicksAccess16(armNextPC) * 2);
 }
 
 // Load/store multiple ////////////////////////////////////////////////////
 
-#define THUMB_STM_REG(val, r, b)                             \
-    if (opcode & (val)) {                                    \
-        CPUWriteMemory(address, reg[(r)].I);                 \
-        reg[(b)].I = temp;                                   \
-        if (!count) {                                        \
-            clockTicks += 1 + dataTicksAccess32(address);    \
-        } else {                                             \
-            clockTicks += 1 + dataTicksAccessSeq32(address); \
-        }                                                    \
-        count++;                                             \
-        address += 4;                                        \
+#define THUMB_STM_REG(val, r, b)                                           \
+    if (opcode & (val)) {                                                  \
+        uint32_t _stmAddr = address;                                       \
+        CPUWriteMemory(_stmAddr, reg[(r)].I);                              \
+        reg[(b)].I = temp;                                                 \
+        if (!count) {                                                      \
+            clockTicks += 1 + dataTicksAccess32(_stmAddr);                 \
+        } else if ((_stmAddr >> 24) != ((_stmAddr - 4) >> 24)) {           \
+            clockTicks += 1 + dataTicksAccess32(_stmAddr);                 \
+        } else {                                                           \
+            clockTicks += 1 + dataTicksAccessSeq32(_stmAddr);              \
+        }                                                                  \
+        count++;                                                           \
+        address += 4;                                                      \
     }
 
-#define THUMB_LDM_REG(val, r)                                \
-    if (opcode & (val)) {                                    \
-        reg[(r)].I = CPUReadMemory(address);                 \
-        if (!count) {                                        \
-            clockTicks += 1 + dataTicksAccess32(address);    \
-        } else {                                             \
-            clockTicks += 1 + dataTicksAccessSeq32(address); \
-        }                                                    \
-        count++;                                             \
-        address += 4;                                        \
+#define THUMB_LDM_REG(val, r)                                              \
+    if (opcode & (val)) {                                                  \
+        uint32_t _ldmAddr = address;                                       \
+        reg[(r)].I = CPUReadMemory(_ldmAddr);                              \
+        if (!count) {                                                      \
+            clockTicks += 1 + dataTicksAccess32(_ldmAddr);                 \
+        } else if ((_ldmAddr >> 24) != ((_ldmAddr - 4) >> 24)) {           \
+            /* crossing memory region: access becomes non-sequential */    \
+            clockTicks += busPrefetchAbortStall(_ldmAddr, clockTicks);     \
+            clockTicks += 1 + dataTicksAccess32(_ldmAddr);                 \
+        } else {                                                           \
+            clockTicks += 1 + dataTicksAccessSeq32(_ldmAddr);              \
+        }                                                                  \
+        count++;                                                           \
+        address += 4;                                                      \
     }
 
 // STM R0~7!, {Rlist}
@@ -1663,7 +1740,7 @@ static INSN_REGPARM void thumbC0(uint32_t opcode)
     uint8_t regist = (opcode >> 8) & 7;
     if (busPrefetchCount == 0)
         busPrefetch = busPrefetchEnable;
-    uint32_t address = reg[regist].I & 0xFFFFFFFC;
+    uint32_t address = blockXferSramLowBits(reg[regist].I & 0xFFFFFFFC, reg[regist].I);
     uint32_t temp = reg[regist].I + 4 * cpuBitsSet[opcode & 0xff];
     int count = 0;
     // store
@@ -1684,7 +1761,7 @@ static INSN_REGPARM void thumbC8(uint32_t opcode)
     uint8_t regist = (opcode >> 8) & 7;
     if (busPrefetchCount == 0)
         busPrefetch = busPrefetchEnable;
-    uint32_t address = reg[regist].I & 0xFFFFFFFC;
+    uint32_t address = blockXferSramLowBits(reg[regist].I & 0xFFFFFFFC, reg[regist].I);
     uint32_t temp = reg[regist].I + 4 * cpuBitsSet[opcode & 0xFF];
     int count = 0;
     // load
@@ -1714,6 +1791,7 @@ static INSN_REGPARM void thumbC8(uint32_t opcode)
         clockTicks += codeTicksAccessSeq16(armNextPC)                   \
             + codeTicksAccess16(armNextPC) + 2;                         \
         busPrefetchCount = 0;                                           \
+        busPrefetchFrac = 0;                                            \
     }
 
 // BEQ offset
@@ -1809,6 +1887,7 @@ static INSN_REGPARM void thumbDF(uint32_t opcode)
     //clockTicks = codeTicksAccessSeq16(address)*2 + codeTicksAccess16(address)+3;
     clockTicks = 3;
     busPrefetchCount = 0;
+    busPrefetchFrac = 0;
     CPUSoftwareInterrupt(opcode & 0xFF);
 }
 
@@ -1824,9 +1903,10 @@ static INSN_REGPARM void thumbE0(uint32_t opcode)
     THUMB_PREFETCH;
     clockTicks = codeTicksAccessSeq16(armNextPC) * 2 + codeTicksAccess16(armNextPC) + 3;
     busPrefetchCount = 0;
+    busPrefetchFrac = 0;
 }
 
-static INSN_REGPARM void thumbE8(uint32_t opcode)
+static INSN_REGPARM void thumbE8([[maybe_unused]] uint32_t opcode)
 {
 #ifdef GBA_LOGGING
     // TODO: This is (erroneously) used by some Wii U VC ROMs. We should have a configuration
@@ -1864,6 +1944,7 @@ static INSN_REGPARM void thumbF8(uint32_t opcode)
     THUMB_PREFETCH;
     clockTicks = codeTicksAccessSeq16(armNextPC) * 2 + codeTicksAccess16(armNextPC) + 3;
     busPrefetchCount = 0;
+    busPrefetchFrac = 0;
 }
 
 // Instruction table //////////////////////////////////////////////////////
@@ -2023,6 +2104,8 @@ int thumbExecute()
         cpuPrefetch[0] = cpuPrefetch[1];
 
         busPrefetch = false;
+        busPrefetchHalfwords = busPrefetchAccum;
+        busPrefetchAccum = 0;
         if (busPrefetchCount & 0xFFFFFF00)
             busPrefetchCount = 0x100 | (busPrefetchCount & 0xFF);
         clockTicks = 0;
@@ -2093,7 +2176,12 @@ int thumbExecute()
             return 0;
         if (clockTicks == 0)
             clockTicks = codeTicksAccessSeq16(oldArmNextPC) + 1;
+        // Fold any PPU VRAM bus-contention stall accrued by this instruction's
+        // VRAM accesses into its cycle count.
+        { extern int vramContentionCycles;
+          if (vramContentionCycles) { clockTicks += vramContentionCycles; vramContentionCycles = 0; } }
         cpuTotalTicks += clockTicks;
+        cpuAbsCycle   += clockTicks;
 
     } while (cpuTotalTicks < cpuNextEvent && !armState && !holdState && !SWITicks && !debugger);
     return 1;

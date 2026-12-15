@@ -97,6 +97,8 @@ Option::Option(OptionID id, int32_t* option, int32_t min, int32_t max)
 
     // Validate the initial value.
     SetInt(*option);
+
+    numeric_default_ = *option;
 }
 
 Option::Option(OptionID id, uint32_t* option, uint32_t min, uint32_t max)
@@ -113,6 +115,8 @@ Option::Option(OptionID id, uint32_t* option, uint32_t min, uint32_t max)
 
     // Validate the initial value.
     SetUnsigned(*option);
+
+    numeric_default_ = *option;
 }
 
 Option::Option(OptionID id, wxString* option)
@@ -301,8 +305,7 @@ wxString Option::GetEnumString() const {
             VBAM_CHECK(false);
             return wxEmptyString;
     }
-    VBAM_NOTREACHED();
-    return wxEmptyString;
+    VBAM_NOTREACHED_RETURN(wxEmptyString);
 }
 
 std::array<uint16_t, 8> Option::GetGbPalette() const {
@@ -482,8 +485,7 @@ bool Option::SetEnumString(const wxString& value) {
             VBAM_CHECK(false);
             return false;
     }
-    VBAM_NOTREACHED();
-    return false;
+    VBAM_NOTREACHED_RETURN(false);
 }
 
 bool Option::SetGbPalette(const std::array<uint16_t, 8>& value) {
@@ -550,6 +552,27 @@ int32_t Option::GetIntMax() const {
     return nonstd::get<int32_t>(max_);
 }
 
+int32_t Option::GetIntDefault() const {
+    VBAM_CHECK(is_int());
+    return static_cast<int32_t>(numeric_default_);
+}
+
+uint32_t Option::GetUnsignedDefault() const {
+    VBAM_CHECK(is_unsigned());
+    return static_cast<uint32_t>(numeric_default_);
+}
+
+bool Option::ResetToDefault() {
+    switch (type_) {
+        case Option::Type::kInt:
+            return SetInt(static_cast<int32_t>(numeric_default_));
+        case Option::Type::kUnsigned:
+            return SetUnsigned(static_cast<uint32_t>(numeric_default_));
+        default:
+            return false;
+    }
+}
+
 uint32_t Option::GetUnsignedMin() const {
     VBAM_CHECK(is_unsigned());
     return nonstd::get<uint32_t>(min_);
@@ -569,7 +592,9 @@ size_t Option::GetEnumMax() const {
 void Option::NextFilter() {
     VBAM_CHECK(is_filter());
     const int old_value = static_cast<int>(GetFilter());
-    const int new_value = (old_value + 1) % kNbFilters;
+    // Skip kPlugin during cycling - cycle through kNone to kXbrz9x only
+    const int max_filter = static_cast<int>(Filter::kPlugin);
+    const int new_value = (old_value + 1) % max_filter;
     SetFilter(static_cast<Filter>(new_value));
 }
 

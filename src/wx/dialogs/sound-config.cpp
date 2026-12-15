@@ -1,10 +1,14 @@
 #include "wx/dialogs/sound-config.h"
 
 #include <wx/arrstr.h>
+#include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/choice.h>
 #include <wx/clntdata.h>
 #include <wx/event.h>
+#include <wx/log.h>
+#include <wx/notebook.h>
+#include <wx/panel.h>
 #include <wx/radiobut.h>
 #include <wx/slider.h>
 
@@ -19,6 +23,7 @@
 #include "wx/config/option.h"
 #include "wx/dialogs/base-dialog.h"
 #include "wx/widgets/option-validator.h"
+#include "wx/widgets/slider-value-label.h"
 
 namespace dialogs {
 
@@ -116,7 +121,8 @@ private:
             }
         }
 
-        choice->SetSelection(0);
+        // There may be no devices at all (classic Mac OS has none to list).
+        choice->SetSelection(choice->GetCount() == 0 ? wxNOT_FOUND : 0);
         return true;
     }
 
@@ -135,42 +141,91 @@ private:
 
 }  // namespace
 
-// Helper function to update slider tooltip with its current value
-static void UpdateSliderTooltip(wxSlider* slider, wxCommandEvent& event) {
-    if (slider) {
-        slider->SetToolTip(wxString::Format("%d", slider->GetValue()));
-    }
-    event.Skip();
-}
-
-// Helper function to update slider tooltip on mouse enter
-static void UpdateSliderTooltipOnHover(wxSlider* slider, wxMouseEvent& event) {
-    if (slider) {
-        slider->SetToolTip(wxString::Format("%d", slider->GetValue()));
-    }
-    event.Skip();
-}
-
 // static
 SoundConfig* SoundConfig::NewInstance(wxWindow* parent) {
     VBAM_CHECK(parent);
     return new SoundConfig(parent);
 }
 
-SoundConfig::SoundConfig(wxWindow* parent) : BaseDialog(parent, "SoundConfig") {
-    // Volume slider configuration.
+SoundConfig::SoundConfig(wxWindow* parent)
+    : BaseDialog(parent, "SoundConfig"), tab_loaded_(kTabCount, false) {
+    notebook_ = GetValidatedChild<wxNotebook>("SoundConfigNotebook");
+    this->Bind(wxEVT_SHOW, &SoundConfig::OnShow, this);
+
+    auto restore_volume = [this]() {
+        if (volume_snapshot_taken_) {
+            OPTION(kSoundVolume) = volume_on_show_;
+        }
+    };
+    Bind(wxEVT_BUTTON, [restore_volume](wxCommandEvent& ev) {
+        restore_volume();
+        ev.Skip();
+    }, wxID_CANCEL);
+    Bind(wxEVT_CLOSE_WINDOW, [restore_volume](wxCloseEvent& ev) {
+        restore_volume();
+        ev.Skip();
+    });
+}
+
+bool SoundConfig::LoadLazyTab(int index) {
+    if (index < 0 || index >= kTabCount || tab_loaded_[index]) {
+        return false;
+    }
+    if (index != static_cast<int>(notebook_->GetPageCount())) {
+        for (int i = 0; i < index; ++i) {
+            if (!tab_loaded_[i]) {
+                LoadLazyTab(i);
+            }
+        }
+    }
+
+    struct TabSpec {
+        const wxChar* xrc_name;
+        const wxChar* tab_label;
+        void (SoundConfig::*init)();
+    };
+    static const TabSpec kSpecs[kTabCount] = {
+        {wxT("SoundConfigBasicPanel"),    wxT("Basic"),    &SoundConfig::InitBasicTab},
+        {wxT("SoundConfigAdvancedPanel"), wxT("Advanced"), &SoundConfig::InitAdvancedTab},
+        {wxT("SoundConfigGameBoyPanel"),  wxT("Game Boy"), &SoundConfig::InitGameBoyTab},
+        {wxT("SoundConfigGameBoyAdvancePanel"), wxT("Game Boy Advance"),
+         &SoundConfig::InitGameBoyAdvanceTab},
+    };
+
+    const TabSpec& spec = kSpecs[index];
+    wxPanel* panel = wxXmlResource::Get()->LoadPanel(notebook_, spec.xrc_name);
+    if (!panel) {
+        wxLogError(_("Failed to load SoundConfig tab '%s'"), spec.xrc_name);
+        return false;
+    }
+    notebook_->AddPage(panel, wxGetTranslation(spec.tab_label));
+    tab_loaded_[index] = true;
+    (this->*spec.init)();
+    Fit();
+    return true;
+}
+
+void SoundConfig::InitBasicTab() {
     wxSlider* volume_slider = GetValidatedChild<wxSlider>("Volume");
     volume_slider->SetValidator(widgets::OptionIntValidator(config::OptionID::kSoundVolume));
-    volume_slider->SetToolTip(wxString::Format("%d", volume_slider->GetValue()));
-    volume_slider->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, volume_slider, std::placeholders::_1));
-    volume_slider->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, volume_slider, std::placeholders::_1));
-    GetValidatedChild("Volume100")
-        ->Bind(wxEVT_BUTTON, std::bind(&wxSlider::SetValue, volume_slider, 100));
+    widgets::AttachSliderValueLabel(volume_slider, wxEmptyString, [] {
+        config::Option::ByID(config::OptionID::kSoundVolume)->ResetToDefault();
+    });
 
-    // Sound quality.
+    // Apply the volume once the drag settles rather than on OK, so it can be
+    // set by ear. wxEVT_SCROLL_CHANGED is the end-of-drag event; using
+    // wxEVT_SLIDER instead would write on every intermediate thumb position.
+    // GameArea's audio_volume_observer_ pushes the option to the backend.
+    volume_slider->Bind(wxEVT_SCROLL_CHANGED, [volume_slider](wxScrollEvent& event) {
+        if (wxValidator* const validator = volume_slider->GetValidator()) {
+            validator->TransferFromWindow();
+        }
+        event.Skip();
+    });
     GetValidatedChild("Rate")->SetValidator(SoundRateValidator());
+}
 
-    // Audio API selection.
+void SoundConfig::InitAdvancedTab() {
     wxWindow* audio_api_button = GetValidatedChild("OpenAL");
 #if defined(VBAM_ENABLE_OPENAL)
     audio_api_button->SetValidator(AudioApiValidator(config::AudioApi::kOpenAL));
@@ -227,7 +282,34 @@ SoundConfig::SoundConfig(wxWindow* parent) : BaseDialog(parent, "SoundConfig") {
     audio_api_button->Hide();
 #endif
 
-    // Upmix configuration.
+    audio_api_button = GetValidatedChild("AAudio");
+#if defined(VBAM_ENABLE_AAUDIO)
+    audio_api_button->SetValidator(AudioApiValidator(config::AudioApi::kAAudio));
+    audio_api_button->Bind(wxEVT_RADIOBUTTON,
+                           std::bind(&SoundConfig::OnAudioApiChanged, this, std::placeholders::_1,
+                                     config::AudioApi::kAAudio));
+#else
+    audio_api_button->Hide();
+#endif
+
+    audio_api_button = GetValidatedChild("SoundManager");
+#if defined(__WXRETRO68__)
+    audio_api_button->SetValidator(AudioApiValidator(config::AudioApi::kSoundManager));
+    audio_api_button->Bind(wxEVT_RADIOBUTTON,
+                           std::bind(&SoundConfig::OnAudioApiChanged, this, std::placeholders::_1,
+                                     config::AudioApi::kSoundManager));
+#else
+    audio_api_button->Hide();
+#endif
+
+    // The null driver outputs no audio (it only paces emulation). Always
+    // available, on every platform.
+    audio_api_button = GetValidatedChild("Null");
+    audio_api_button->SetValidator(AudioApiValidator(config::AudioApi::kNull));
+    audio_api_button->Bind(wxEVT_RADIOBUTTON,
+                           std::bind(&SoundConfig::OnAudioApiChanged, this, std::placeholders::_1,
+                                     config::AudioApi::kNull));
+
     upmix_checkbox_ = GetValidatedChild<wxCheckBox>("Upmix");
 #if defined(VBAM_ENABLE_XAUDIO2) || defined(VBAM_ENABLE_FAUDIO)
     upmix_checkbox_->SetValidator(widgets::OptionBoolValidator(config::OptionID::kSoundUpmix));
@@ -235,7 +317,6 @@ SoundConfig::SoundConfig(wxWindow* parent) : BaseDialog(parent, "SoundConfig") {
     upmix_checkbox_->Hide();
 #endif
 
-    // DSound HW acceleration.
     hw_accel_checkbox_ = GetValidatedChild<wxCheckBox>("HWAccel");
 #if defined(__WXMSW__)
     hw_accel_checkbox_->SetValidator(
@@ -244,47 +325,50 @@ SoundConfig::SoundConfig(wxWindow* parent) : BaseDialog(parent, "SoundConfig") {
     hw_accel_checkbox_->Hide();
 #endif
 
-    // Buffers configuration.
     buffers_info_label_ = GetValidatedChild<wxControl>("BuffersInfo");
     buffers_slider_ = GetValidatedChild<wxSlider>("Buffers");
     buffers_slider_->SetValidator(widgets::OptionIntValidator(config::OptionID::kSoundBuffers));
-    buffers_slider_->SetToolTip(wxString::Format("%d", buffers_slider_->GetValue()));
-    buffers_slider_->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, buffers_slider_, std::placeholders::_1));
-    buffers_slider_->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, buffers_slider_, std::placeholders::_1));
+    widgets::AttachSliderDefaultButton(buffers_slider_, [] {
+        config::Option::ByID(config::OptionID::kSoundBuffers)->ResetToDefault();
+    });
     buffers_slider_->Bind(wxEVT_SLIDER, &SoundConfig::OnBuffersChanged, this);
 
-    // Game Boy configuration.
+    audio_device_selector_ = GetValidatedChild<wxChoice>("Device");
+    audio_device_selector_->SetValidator(AudioDeviceValidator());
+}
+
+void SoundConfig::InitGameBoyTab() {
     wxSlider* gb_echo_slider = GetValidatedChild<wxSlider>("GBEcho");
     gb_echo_slider->SetValidator(widgets::OptionIntValidator(config::OptionID::kSoundGBEcho));
-    gb_echo_slider->SetToolTip(wxString::Format("%d", gb_echo_slider->GetValue()));
-    gb_echo_slider->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, gb_echo_slider, std::placeholders::_1));
-    gb_echo_slider->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, gb_echo_slider, std::placeholders::_1));
+    widgets::AttachSliderValueLabel(gb_echo_slider, wxEmptyString, [] {
+        config::Option::ByID(config::OptionID::kSoundGBEcho)->ResetToDefault();
+    });
 
     wxSlider* gb_stereo_slider = GetValidatedChild<wxSlider>("GBStereo");
     gb_stereo_slider->SetValidator(widgets::OptionIntValidator(config::OptionID::kSoundGBStereo));
-    gb_stereo_slider->SetToolTip(wxString::Format("%d", gb_stereo_slider->GetValue()));
-    gb_stereo_slider->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, gb_stereo_slider, std::placeholders::_1));
-    gb_stereo_slider->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, gb_stereo_slider, std::placeholders::_1));
+    widgets::AttachSliderValueLabel(gb_stereo_slider, wxEmptyString, [] {
+        config::Option::ByID(config::OptionID::kSoundGBStereo)->ResetToDefault();
+    });
+}
 
-    // Game Boy Advance configuration.
+void SoundConfig::InitGameBoyAdvanceTab() {
     wxSlider* gba_filtering_slider = GetValidatedChild<wxSlider>("GBASoundFiltering");
     gba_filtering_slider->SetValidator(widgets::OptionIntValidator(config::OptionID::kSoundGBAFiltering));
-    gba_filtering_slider->SetToolTip(wxString::Format("%d", gba_filtering_slider->GetValue()));
-    gba_filtering_slider->Bind(wxEVT_SLIDER, std::bind(UpdateSliderTooltip, gba_filtering_slider, std::placeholders::_1));
-    gba_filtering_slider->Bind(wxEVT_ENTER_WINDOW, std::bind(UpdateSliderTooltipOnHover, gba_filtering_slider, std::placeholders::_1));
-
-    // Audio Device configuration.
-    audio_device_selector_ = GetValidatedChild<wxChoice>("Device");
-    audio_device_selector_->SetValidator(AudioDeviceValidator());
-
-    this->Bind(wxEVT_SHOW, &SoundConfig::OnShow, this);
-
-    // Finally, fit everything nicely.
-    Fit();
+    widgets::AttachSliderValueLabel(gba_filtering_slider, wxEmptyString, [] {
+        config::Option::ByID(config::OptionID::kSoundGBAFiltering)->ResetToDefault();
+    });
 }
 
 void SoundConfig::OnShow(wxShowEvent& event) {
     wxCommandEvent dummy_event;
+
+    // Retake every time: the dialog instance is cached and reused.
+    if (event.IsShown()) {
+        volume_on_show_ = OPTION(kSoundVolume);
+        volume_snapshot_taken_ = true;
+    } else {
+        volume_snapshot_taken_ = false;
+    }
 
     // Referesh the buffers information.
     OnBuffersChanged(dummy_event);
@@ -321,9 +405,17 @@ void SoundConfig::OnAudioApiChanged(wxCommandEvent& event, config::AudioApi audi
         }
     }
 
-    if (!audio_device_found) {
+    if (!audio_device_found && audio_device_selector_->GetCount() > 0) {
         audio_device_selector_->SetSelection(0);
     }
+
+#ifdef ONLY_DEFAULT_AUDIO_DEVICE
+    if (audio_api == config::AudioApi::kSDL) {
+        audio_device_selector_->Enable(false);
+    } else {
+        audio_device_selector_->Enable(true);
+    }
+#endif
 
 #if defined(VBAM_ENABLE_XAUDIO2) && defined(VBAM_ENABLE_FAUDIO)
     upmix_checkbox_->Enable(audio_api == config::AudioApi::kXAudio2 ||

@@ -1,4 +1,7 @@
 #include "wx/audio/internal/openal.h"
+#include "wx/audio/internal/dividing-period.h"
+#include "wx/audio/internal/macos-io-cycle.h"
+#include "wx/audio/internal/stall-detector.h"
 
 // === LOGALL writes very detailed informations to vba-trace.log ===
 // #define LOGALL
@@ -14,12 +17,19 @@
 // on Creative for making a typedef to void in the first place)
 // #define ALC_NO_PROTOTYPES 1
 
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-pragmas"
+#endif
 #include <al.h>
 #include <alc.h>
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 
 // since the ALC typedefs are broken on Mac:
 
-#ifdef __WXMAC__
+#if defined(__WXMAC__) && !defined(VCPKG)
 typedef ALCcontext*(ALC_APIENTRY* LPALCCREATECONTEXT)(ALCdevice* device, const ALCint* attrlist);
 typedef ALCboolean(ALC_APIENTRY* LPALCMAKECONTEXTCURRENT)(ALCcontext* context);
 typedef void(ALC_APIENTRY* LPALCDESTROYCONTEXT)(ALCcontext* context);
@@ -29,6 +39,8 @@ typedef ALCboolean(ALC_APIENTRY* LPALCISEXTENSIONPRESENT)(ALCdevice* device,
                                                           const ALCchar* extname);
 typedef const ALCchar*(ALC_APIENTRY* LPALCGETSTRING)(ALCdevice* device, ALCenum param);
 #endif
+
+#include <vector>
 
 #include <wx/arrstr.h>
 #include <wx/log.h>
@@ -83,6 +95,8 @@ private:
     ALuint* buffer;
     ALuint tempBuffer;
     ALuint source;
+    std::vector<uint8_t> silence_;  // a buffer of it, for topping a drained queue up
+    StallDetector stall_;
     int freq;
     int soundBufferLen;
 
@@ -172,7 +186,7 @@ bool OpenAL::init(long sampleRate) {
     winlog("OpenAL::init\n");
     VBAM_CHECK(initialized == false);
 
-    const wxString& audio_device = OPTION(kSoundAudioDevice);
+    const wxString audio_device = OPTION(kSoundAudioDevice);
     if (!audio_device.empty()) {
         device = alcOpenDevice(audio_device.utf8_str());
         if (device == NULL) {
@@ -191,6 +205,33 @@ bool OpenAL::init(long sampleRate) {
 
     context = alcCreateContext(device, NULL);
     VBAM_CHECK(context != NULL);
+
+    // Mix in periods that divide the buffers (DividingPeriod), so they come back evenly
+    // spaced: one write() is 1/60 s at sampleRate, played at the throttle's pitch. The
+    // period is the refresh rate the context is made with, which OpenAL Soft takes as
+    // its update size; the mixing rate has to be known first, so the context is made
+    // again with it. Apple's OpenAL mixes on CoreAudio's cycle instead (below).
+    {
+        const uint32_t buffer_frames = static_cast<uint32_t>(sampleRate / 60);
+        const uint32_t rate =
+            static_cast<uint32_t>(sampleRate * (coreOptions.throttle ? coreOptions.throttle : 100) / 100);
+        ALCint mix = 0;
+        alcGetIntegerv(device, ALC_FREQUENCY, 1, &mix);
+        const uint32_t period =
+            mix > 0 ? DividingPeriod(buffer_frames, rate, static_cast<uint32_t>(mix)) : 0;
+        if (period && mix % static_cast<ALCint>(period) == 0) {
+            const ALCint attrs[] = {ALC_FREQUENCY, mix, ALC_REFRESH,
+                                    mix / static_cast<ALCint>(period), 0};
+            alcDestroyContext(context);
+            context = alcCreateContext(device, attrs);
+            if (!context)
+                context = alcCreateContext(device, NULL);
+            VBAM_CHECK(context != NULL);
+        }
+#if defined(__APPLE__)
+        SetMacosIoCycle(MacosOutputDevice(OPTION(kSoundAudioDevice)), buffer_frames, rate);
+#endif
+    }
     ALCboolean retVal = alcMakeContextCurrent(context);
     VBAM_CHECK(ALC_TRUE == retVal);
     alGenBuffers(OPTION(kSoundBuffers), buffer);
@@ -214,6 +255,12 @@ void OpenAL::setThrottle(unsigned short throttle_) {
 
     alSourcef(source, AL_PITCH, throttle_ / 100.0);
     ASSERT_SUCCESS;
+
+    // The context's mixing period stays as made (init); CoreAudio's cycle can follow.
+#if defined(__APPLE__)
+    SetMacosIoCycle(MacosOutputDevice(OPTION(kSoundAudioDevice)),
+                    static_cast<uint32_t>(freq / 60), static_cast<uint32_t>(freq * throttle_ / 100));
+#endif
 }
 
 void OpenAL::resume() {
@@ -289,6 +336,7 @@ void OpenAL::write(uint16_t* finalWave, int length) {
 
     winlog("OpenAL::write\n");
     debugState();
+    const bool stalled = stall_.Stalled();
     ALint sourceState = 0;
     ALint nBuffersProcessed = 0;
 
@@ -320,15 +368,39 @@ void OpenAL::write(uint16_t* finalWave, int length) {
                     log("OpenAL: Buffers were not refilled fast enough (i=%i)\n", i++);
                 }
             }
+
+            // The queue paces the emulator. When the emulator has not run for a while and the
+            // queue played on -- a live window resize, the fullscreen animation, anything that
+            // holds the event loop -- it is empty when the emulator comes back, and refilling it
+            // from the game runs the game at full speed until it is full again: a burst of
+            // fast-forward. The gap is in the sound already, so fill it with silence instead.
+            // All but the one this frame refills go back with silence. Only after a stall,
+            // though (StallDetector): a frame or two that ran late is made up by catching up,
+            // as it always was.
+            if (stalled && !coreOptions.speedup && coreOptions.throttle && !gba_joybus_active) {
+                silence_.assign(soundBufferLen, 0);
+                for (; nBuffersProcessed > 1; nBuffersProcessed--) {
+                    ALuint drained = 0;
+                    alSourceUnqueueBuffers(source, 1, &drained);
+                    ASSERT_SUCCESS;
+                    alBufferData(drained, AL_FORMAT_STEREO16, silence_.data(), soundBufferLen, freq);
+                    ASSERT_SUCCESS;
+                    alSourceQueueBuffers(source, 1, &drained);
+                    ASSERT_SUCCESS;
+                }
+            }
         }
 
         if (!coreOptions.speedup && coreOptions.throttle && !gba_joybus_active) {
             // wait until at least one buffer has finished
             while (nBuffersProcessed == 0) {
                 winlog(" waiting...\n");
-                // wait for about half the time one buffer needs to finish
-                // unoptimized: ( sourceBufferLen * 1000 ) / ( freq * 2 * 2 ) * 1/2
-                wxMilliSleep(soundBufferLen / (freq >> 7));
+                // A millisecond at a time: the buffer comes back at the end of a mixing
+                // period that divides it (init), and sleeping half a buffer between looks
+                // added up to 8 ms more to when the emulator saw it, unevenly -- measured
+                // with Apple's OpenAL on a dividing cycle, frames 9 to 20 ms apart (5th to
+                // 95th percentile), and 15.9 to 17.5 polling.
+                wxMilliSleep(1);
                 alGetSourcei(source, AL_BUFFERS_PROCESSED, &nBuffersProcessed);
                 ASSERT_SUCCESS;
             }

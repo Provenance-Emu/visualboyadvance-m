@@ -19,6 +19,9 @@
 
 #define VBAM_OPTION_INTERNAL_INCLUDE
 #include "wx/config/internal/option-internal.h"
+
+#include "components/filters_agb/filters_agb.h"
+#include "components/filters_cgb/filters_cgb.h"
 #undef VBAM_OPTION_INTERNAL_INCLUDE
 
 struct CoreOptions coreOptions;
@@ -33,27 +36,21 @@ namespace {
 // error since kNbFilters is automatically updated.
 static const std::array<wxString, kNbFilters> kFilterStrings = {
     "none",
-    "2xsai",
     "super2xsai",
     "supereagle",
     "pixelate",
     "advmame",
-    "bilinear",
     "bilinearplus",
     "scanlines",
     "tvmode",
-    "hq2x",
-    "lq2x",
-    "simple2x",
-    "simple3x",
-    "hq3x",
-    "simple4x",
     "hq4x",
+    "lq2x",
+    "simple4x",
     "xbrz2x",
-    "xbrz3x",
-    "xbrz4x",
-    "xbrz5x",
     "xbrz6x",
+    "xbrz9x",
+    "scalefx3x",
+    "scalefx9x",
     "plugin",
 };
 
@@ -73,13 +70,26 @@ static const std::array<wxString, kNbRenderMethods> kRenderMethodStrings = {
     "simple",
     "opengl",
     "sdl_video",
+#if defined(VBAM_ENABLE_GLES)
+    "gles",
+#endif
+#if defined(__WXMSW__)
+#if defined(__WXMSW__) && !defined(NO_D3D12)
+    "direct3d12",
+#endif
 #if defined(__WXMSW__) && !defined(NO_D3D)
     "direct3d",
+#endif
+#elif defined(__WXRETRO68__)
+    "quickdraw",
 #elif defined(__WXMAC__)
     "quartz2d",
 #ifndef NO_METAL
     "metal",
 #endif
+#endif
+#ifndef NO_VULKAN
+    "vulkan",
 #endif
 };
 
@@ -112,6 +122,13 @@ static const std::array<wxString, kNbAudioApis> kAudioApiStrings = {
 #if defined(__WXMAC__)
     "coreaudio",
 #endif
+#if defined(VBAM_ENABLE_AAUDIO)
+    "aaudio",
+#endif
+#if defined(__WXRETRO68__)
+    "soundmanager",
+#endif
+    "null",
 };
 
 // These MUST follow the same order as the definitions of the enum above.
@@ -152,32 +169,107 @@ std::array<Option, kNbOptions>& Option::All() {
         /// Display
         bool bilinear = false;
         bool sdl_pixel_art = false;
-        Filter filter = Filter::kNone;
+        // First launch runs a runtime probe (GameArea::StepFilterProbe) that
+        // measures real frame rate once a ROM loads and picks the best filter,
+        // persisting it; this stored default is only the pre-probe placeholder.
+        Filter filter = Filter::kXbrz2x;
         wxString filter_plugin = wxEmptyString;
+        wxString plugin_dir = wxEmptyString;
         Interframe interframe = Interframe::kNone;
         bool keep_on_top = false;
         int32_t max_threads = 0;
 
 #if defined(__WXMAC__) && !defined(NO_METAL)
+        // Metal is the pre-resolution default. load_opts() downgrades this to
+        // OpenGL on Intel Macs without an HDR display (it needs NSScreen, which
+        // isn't up this early at static-init time); Apple Silicon keeps Metal.
         RenderMethod render_method = RenderMethod::kMetal;
+#elif defined(__WXMSW__) && !defined(WINDOWSXP) && !defined(NO_D3D12)
+        RenderMethod render_method = RenderMethod::kDirect3d12;
+#elif defined(__WXMSW__) && !defined(NO_D3D)
+        RenderMethod render_method = RenderMethod::kDirect3d;
 #else
-#if defined(NO_OGL)
-        //RenderMethod render_method = RenderMethod::kSimple;
-        RenderMethod render_method = RenderMethod::kSDL;
-#else
+        // Linux/BSD and other X11/Wayland platforms. Priority head is Vulkan
+        // (then SDL, OpenGL, Simple via the runtime fallback); pick the first
+        // that is compiled in for the static default.
+#if defined(VBAM_ENABLE_GLES) && defined(__ANDROID__)
+        // wxQt/Android: render in-tree via a GLES2 QOpenGLWidget
+        // (GLESDrawingPanel). Desktop OpenGL and SDL video don't work there, so
+        // GLES is the only accelerated choice; Simple is the fallback.
+        RenderMethod render_method = RenderMethod::kGLES;
+#elif defined(__WXRETRO68__)
+        // Classic Mac OS: straight to QuickDraw, Simple (through wx) the
+        // fallback.
+        RenderMethod render_method = RenderMethod::kQuickDraw;
+#elif defined(__ANDROID__)
+        // GLES compiled out: the software Simple renderer is all that is left.
+        RenderMethod render_method = RenderMethod::kSimple;
+#elif !defined(NO_VULKAN)
+        RenderMethod render_method = RenderMethod::kVulkan;
+#elif !defined(NO_OGL)
         RenderMethod render_method = RenderMethod::kOpenGL;
+#else
+        RenderMethod render_method = RenderMethod::kSDL;
 #endif
 #endif
 
         ColorCorrectionProfile color_correction_profile = ColorCorrectionProfile::kSRGB;
+        // When true (default), the profile auto-follows output: sRGB for SDR,
+        // Rec2020 for HDR. Cleared once the user picks a profile explicitly.
+        bool color_correction_auto = true;
+
+        // On by default: takes effect only where the display/renderer supports
+        // it (gated by DrawingPanelBase::SupportsHdr()); otherwise it stays on
+        // but inert and the display dialog shows a "no effect" warning.
+        bool hdr = true;
+        uint32_t hdr_reference_white = 220;
+        // Auto peak: the HDR encoder and the dialog peak slider both cap peak at
+        // the display's real peak (hdr::DisplayPeakNits), so defaulting to the
+        // slider max resolves to the exact display peak per screen. Safe on every
+        // platform whose peak probe is validated to be non-zero whenever HDR is
+        // actually live -- macOS (EDR headroom), Windows (DXGI MaxLuminance) and
+        // Wayland (compositor max luminance). X11 never presents HDR
+        // (HdrAvailable() is false, so the encode is inert and DisplayPeakNits
+        // returns 0), so this value stays unused there rather than driving a
+        // compositor's phantom 10000-nit range. Linux picks X11 vs Wayland at
+        // runtime, so this cannot be a compile-time split anyway.
+        uint32_t hdr_peak_brightness = 10000;
+        uint32_t hdr_highlight_knee = 50;
+        // Shadow contrast as a percentage gamma (100 == 1.0, neutral). Higher
+        // deepens blacks/dark shades below the highlight knee. Defaults to a
+        // moderately aggressive 1.7 for punchier blacks out of the box.
+        uint32_t hdr_shadow_contrast = 170;
+        // 10-bit "deep color" SDR for OpenGL on X11 (banding reduction). On by
+        // default; reset to off at startup when the X11 visual is unavailable.
+        bool deep_color = true;
 
         double video_scale = 3;
         bool retain_aspect = true;
+        bool dlss_nr = false;
+        uint32_t dlss_nr_stage = 1;  // dlssnr::Stage: pre-filter, post-filter, at display size
+        uint32_t dlss_nr_intensity = 150;
+        uint32_t dlss_nr_profile = 0;  // standard, natural, cinematic, neutral, vendor
+        uint32_t dlss_nr_max_height = 480;
+        bool dlss_nr_history = true;
+        bool dlss_nr_adaptive_frame_rate = true;
+        bool dlss_nr_compose_scaled = true;
+        int32_t dlss_nr_style_index = -1;  // negative keeps the profile's
+        double dlss_nr_local_tone = -1.0;  // negative keeps the profile's
+        double dlss_nr_local_structure = -1.0;  // negative keeps the profile's
+        double dlss_nr_skin_structure = -1.0;  // negative leaves it off
+        double dlss_nr_auto_mask = -1.0;  // negative leaves it off
+        double dlss_nr_detail_strength = 1.0;
+        double dlss_nr_colour_strength = 1.0;
+        double dlss_nr_detail_radius = 4.0;
+        uint32_t dlss_nr_frame_index = 0;
+        wxString dlss_nr_control_mask = wxEmptyString;
 
         /// GB
         wxString gb_bios = wxEmptyString;
         bool colorizer_hack = false;
         bool gb_lcd_filter = true;
+        // Index into GbcFilterVariant.
+        uint32_t gb_lcd_filter_variant = 0;
         wxString gbc_bios = wxEmptyString;
         bool print_auto_page = true;
         bool print_screen_cap = false;
@@ -187,10 +279,13 @@ std::array<Option, kNbOptions>& Option::All() {
 
         /// GBA
         bool gba_lcd_filter = true;
+        // Index into GbaFilterVariant.
+        uint32_t gba_lcd_filter_variant = 0;
 #ifndef NO_LINK
         bool link_auto = false;
         bool link_hacks = true;
         bool link_proto = false;
+        bool link_upnp = true;
 #endif
         wxString gba_rom_dir;
         uint32_t gba_darken = 37;
@@ -207,11 +302,18 @@ std::array<Option, kNbOptions>& Option::All() {
         bool gdb_break_on_load  = false;
         bool pause_when_inactive = false;
         uint32_t show_speed = 0;
-        bool show_speed_transparent = false;
         bool use_bios_file_gb = false;
         bool use_bios_file_gba = false;
         bool use_bios_file_gbc = false;
+#if defined(__WXMAC__)
+        // On by default on macOS: the compositor shows the newest frame at each
+        // refresh whatever this says, so vsync off cannot tear and only trades
+        // smooth motion -- a frame dropped or repeated whenever one arrives near
+        // a refresh -- for a frame or so of latency.
+        bool vsync = true;
+#else
         bool vsync = false;
+#endif
 
         /// General
         bool autoload_state = false;
@@ -240,21 +342,28 @@ std::array<Option, kNbOptions>& Option::All() {
         bool allow_joystick_background_input = true;
 
         /// Sound
-#if defined(__WXMAC__)
+#if defined(VBAM_ENABLE_AAUDIO)
+        AudioApi audio_api = AudioApi::kAAudio;
+#elif defined(__WXRETRO68__)
+        AudioApi audio_api = AudioApi::kSoundManager;
+#elif defined(__WXMAC__) && !defined(NO_COREAUDIO_DEFAULT)
         AudioApi audio_api = AudioApi::kCoreAudio;
-#elif defined(VBAM_ENABLE_FAUDIO)
+#elif defined(__WXMSW__) && !defined(NO_DIRECTAUDIO_DEFAULT)
+		AudioApi audio_api = AudioApi::kDirectSound;
+#elif defined(VBAM_ENABLE_FAUDIO) && !defined(NO_FAUDIO_DEFAULT)
         AudioApi audio_api = AudioApi::kFAudio;
-#elif defined(VBAM_ENABLE_XAUDIO2)
+#elif defined(VBAM_ENABLE_XAUDIO2) && !defined(NO_XAUDIO2_DEFAULT)
         AudioApi audio_api = AudioApi::kXAudio2;
-#elif defined(VBAM_ENABLE_OPENAL)
+#elif defined(VBAM_ENABLE_OPENAL) && !defined(NO_OPENAL_DEFAULT)
         AudioApi audio_api = AudioApi::kOpenAL;
 #else
         AudioApi audio_api = AudioApi::kSDL;
 #endif
         wxString audio_dev;
-        // 10 fixes stuttering on mac with openal, as opposed to 5
-        // also should be better for modern hardware in general
-        int32_t audio_buffers = 10;
+        // Buffer count is latency: each one is a frame of audio, so this is
+        // 50ms at 3. Keep it as low as the backend tolerates without crackling
+        // rather than padding it for headroom.
+        int32_t audio_buffers = 3;
         int32_t gba_sound_filtering = 50;
         bool gb_declicking = true;
         int32_t gb_echo = 20;
@@ -267,7 +376,7 @@ std::array<Option, kNbOptions>& Option::All() {
         int32_t volume = 100;
         uint32_t bitdepth = 3;
         wxString sdlrenderer = wxString("default");
-        int locale = wxLANGUAGE_DEFAULT;
+        int32_t locale = wxLANGUAGE_DEFAULT;
         bool exttrans = false;
     };
     static OwnedOptions g_owned_opts;
@@ -284,6 +393,25 @@ std::array<Option, kNbOptions>& Option::All() {
         Option(OptionID::kDispSDLPixelArt, &g_owned_opts.sdl_pixel_art),
         Option(OptionID::kDispFilter, &g_owned_opts.filter),
         Option(OptionID::kDispFilterPlugin, &g_owned_opts.filter_plugin),
+        Option(OptionID::kDispDlssNr, &g_owned_opts.dlss_nr),
+        Option(OptionID::kDispDlssNrStage, &g_owned_opts.dlss_nr_stage, 0, 2),
+        Option(OptionID::kDispDlssNrIntensity, &g_owned_opts.dlss_nr_intensity, 0, 400),
+        Option(OptionID::kDispDlssNrProfile, &g_owned_opts.dlss_nr_profile, 0, 4),
+        Option(OptionID::kDispDlssNrMaxHeight, &g_owned_opts.dlss_nr_max_height, 128, 2160),
+        Option(OptionID::kDispDlssNrHistory, &g_owned_opts.dlss_nr_history),
+        Option(OptionID::kDispDlssNrAdaptiveFrameRate, &g_owned_opts.dlss_nr_adaptive_frame_rate),
+        Option(OptionID::kDispDlssNrComposeScaled, &g_owned_opts.dlss_nr_compose_scaled),
+        Option(OptionID::kDispDlssNrStyleIndex, &g_owned_opts.dlss_nr_style_index, -1, 127),
+        Option(OptionID::kDispDlssNrLocalTone, &g_owned_opts.dlss_nr_local_tone, -1, 4),
+        Option(OptionID::kDispDlssNrLocalStructure, &g_owned_opts.dlss_nr_local_structure, -1, 4),
+        Option(OptionID::kDispDlssNrSkinStructure, &g_owned_opts.dlss_nr_skin_structure, -1, 4),
+        Option(OptionID::kDispDlssNrAutoMask, &g_owned_opts.dlss_nr_auto_mask, -1, 4),
+        Option(OptionID::kDispDlssNrDetailStrength, &g_owned_opts.dlss_nr_detail_strength, 0, 4),
+        Option(OptionID::kDispDlssNrColourStrength, &g_owned_opts.dlss_nr_colour_strength, 0, 4),
+        Option(OptionID::kDispDlssNrDetailRadius, &g_owned_opts.dlss_nr_detail_radius, 0.1, 32),
+        Option(OptionID::kDispDlssNrFrameIndex, &g_owned_opts.dlss_nr_frame_index, 0, 1000000),
+        Option(OptionID::kDispDlssNrControlMask, &g_owned_opts.dlss_nr_control_mask),
+        Option(OptionID::kDispPluginDir, &g_owned_opts.plugin_dir),
         Option(OptionID::kDispIFB, &g_owned_opts.interframe),
         Option(OptionID::kBitDepth, &g_owned_opts.bitdepth, 0, 3),
         Option(OptionID::kDispKeepOnTop, &g_owned_opts.keep_on_top),
@@ -293,12 +421,20 @@ std::array<Option, kNbOptions>& Option::All() {
         Option(OptionID::kDispStretch, &g_owned_opts.retain_aspect),
         Option(OptionID::kSDLRenderer, &g_owned_opts.sdlrenderer),
         Option(OptionID::kDispColorCorrectionProfile, &g_owned_opts.color_correction_profile),
+        Option(OptionID::kDispColorCorrectionAuto, &g_owned_opts.color_correction_auto),
+        Option(OptionID::kDispHDR, &g_owned_opts.hdr),
+        Option(OptionID::kDispHDRReferenceWhite, &g_owned_opts.hdr_reference_white, 80, 400),
+        Option(OptionID::kDispHDRPeakBrightness, &g_owned_opts.hdr_peak_brightness, 100, 10000),
+        Option(OptionID::kDispHDRHighlightKnee, &g_owned_opts.hdr_highlight_knee, 0, 100),
+        Option(OptionID::kDispHDRShadowContrast, &g_owned_opts.hdr_shadow_contrast, 100, 300),
+        Option(OptionID::kDispDeepColor, &g_owned_opts.deep_color),
 
         /// GB
         Option(OptionID::kGBBiosFile, &g_owned_opts.gb_bios),
-        Option(OptionID::kGBColorOption, &gbColorOption),
         Option(OptionID::kGBColorizerHack, &g_owned_opts.colorizer_hack),
         Option(OptionID::kGBLCDFilter, &g_owned_opts.gb_lcd_filter),
+        Option(OptionID::kGBLCDFilterVariant, &g_owned_opts.gb_lcd_filter_variant, 0,
+               kGbcFilterVariantCount - 1),
         Option(OptionID::kGBGBCBiosFile, &g_owned_opts.gbc_bios),
         Option(OptionID::kGBPalette0, systemGbPalette),
         Option(OptionID::kGBPalette1, systemGbPalette + 8),
@@ -312,6 +448,8 @@ std::array<Option, kNbOptions>& Option::All() {
         /// GBA
         Option(OptionID::kGBABiosFile, &gopts.gba_bios),
         Option(OptionID::kGBALCDFilter, &g_owned_opts.gba_lcd_filter),
+        Option(OptionID::kGBALCDFilterVariant, &g_owned_opts.gba_lcd_filter_variant, 0,
+               kGbaFilterVariantCount - 1),
 #ifndef NO_LINK
         Option(OptionID::kGBALinkAuto, &g_owned_opts.link_auto),
         Option(OptionID::kGBALinkFast, &g_owned_opts.link_hacks),
@@ -319,8 +457,8 @@ std::array<Option, kNbOptions>& Option::All() {
         Option(OptionID::kGBAServerIP, &gopts.server_ip),
         Option(OptionID::kGBALinkPort, &gopts.link_port, 0, 65535),
         Option(OptionID::kGBALinkProto, &g_owned_opts.link_proto),
-        Option(OptionID::kGBALinkTimeout, &gopts.link_timeout, 0, 9999999),
         Option(OptionID::kGBALinkType, &gopts.gba_link_type, 0, 5),
+        Option(OptionID::kGBALinkUPnP, &g_owned_opts.link_upnp),
 #endif
         Option(OptionID::kGBAROMDir, &g_owned_opts.gba_rom_dir),
         Option(OptionID::kGBADarken, &g_owned_opts.gba_darken, 0, 100),
@@ -370,12 +508,11 @@ std::array<Option, kNbOptions>& Option::All() {
         Option(OptionID::kPrefRTCEnabled, &coreOptions.rtcEnabled, 0, 1),
         Option(OptionID::kPrefSaveType, &coreOptions.cpuSaveType, 0, 5),
         Option(OptionID::kPrefShowSpeed, &g_owned_opts.show_speed, 0, 2),
-        Option(OptionID::kPrefShowSpeedTransparent, &g_owned_opts.show_speed_transparent),
         Option(OptionID::kPrefSkipBios, &coreOptions.skipBios),
         Option(OptionID::kPrefSkipSaveGameCheats, &coreOptions.skipSaveGameCheats, 0, 1),
         Option(OptionID::kPrefSkipSaveGameBattery, &coreOptions.skipSaveGameBattery, 0, 1),
-        Option(OptionID::kPrefThrottle, &coreOptions.throttle, 0, 1000),
-        Option(OptionID::kPrefSpeedupThrottle, &coreOptions.speedup_throttle, 0, 1000),
+        Option(OptionID::kPrefThrottle, &coreOptions.throttle, 0, kMaxThrottlePercent),
+        Option(OptionID::kPrefSpeedupThrottle, &coreOptions.speedup_throttle, 0, kMaxThrottlePercent),
         Option(OptionID::kPrefSpeedupFrameSkip, &coreOptions.speedup_frame_skip, 0, 60),
         Option(OptionID::kPrefSpeedupThrottleFrameSkip, &coreOptions.speedup_throttle_frame_skip),
         Option(OptionID::kPrefSpeedupMute, &coreOptions.speedup_mute),
@@ -396,6 +533,7 @@ std::array<Option, kNbOptions>& Option::All() {
         Option(OptionID::kUIAllowKeyboardBackgroundInput, &g_owned_opts.allow_keyboard_background_input),
         Option(OptionID::kUIAllowJoystickBackgroundInput, &g_owned_opts.allow_joystick_background_input),
         Option(OptionID::kUIHideMenuBar, &gopts.hide_menu_bar),
+        Option(OptionID::kUIShowOnScreenController, &gopts.show_onscreen_controller),
         Option(OptionID::kUISuspendScreenSaver, &gopts.suspend_screensaver),
 
         /// Sound
@@ -432,6 +570,43 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"Display/SDLPixelArt", "SDLPixelArt", _("Use the SDL pixel art filter with an SDL renderer")},
     OptionData{"Display/Filter", "", _("Full-screen filter to apply")},
     OptionData{"Display/FilterPlugin", "", _("Filter plugin library")},
+    OptionData{"Display/DlssNr", "",
+               _("Run the DLSS NR neural filter alongside the display filter")},
+    OptionData{"Display/DlssNrStage", "",
+               _("Whether DLSS NR runs before or after the display filter, or at display size")},
+    OptionData{"Display/DlssNrIntensity", "",
+               _("Blend of the DLSS NR picture against the source, in percent; above 100 extrapolates")},
+    OptionData{"Display/DlssNrProfile", "",
+               _("DLSS NR profile: 0 standard, 1 natural, 2 cinematic, 3 neutral, 4 vendor")},
+    OptionData{"Display/DlssNrMaxHeight", "",
+               _("Frames taller than this are scaled down before DLSS NR runs, and back up after")},
+    OptionData{"Display/DlssNrHistory", "",
+               _("Feed the previous DLSS NR output back into the model")},
+    OptionData{"Display/DlssNrAdaptiveFrameRate", "",
+               _("Run DLSS NR less often while the frame rate falls short of the throttle's")},
+    OptionData{"Display/DlssNrComposeScaled", "",
+               _("Lay DLSS NR's correction down at the scaled height rather than the frame's")},
+    OptionData{"Display/DlssNrStyleIndex", "",
+               _("DLSS NR style index; -1 keeps the profile's")},
+    OptionData{"Display/DlssNrLocalTone", "",
+               _("DLSS NR local tone; negative keeps the profile's")},
+    OptionData{"Display/DlssNrLocalStructure", "",
+               _("DLSS NR local structure; negative keeps the profile's")},
+    OptionData{"Display/DlssNrSkinStructure", "",
+               _("DLSS NR structure on skin through the automatic mask; negative is off")},
+    OptionData{"Display/DlssNrAutoMask", "",
+               _("DLSS NR structure through the automatic mask outside skin; negative is off")},
+    OptionData{"Display/DlssNrDetailStrength", "",
+               _("High-frequency weight of the DLSS NR change")},
+    OptionData{"Display/DlssNrColourStrength", "",
+               _("Low-frequency weight of the DLSS NR change")},
+    OptionData{"Display/DlssNrDetailRadius", "",
+               _("Radius of the DLSS NR split between detail and colour, in pixels")},
+    OptionData{"Display/DlssNrFrameIndex", "",
+               _("Seeds the DLSS NR model's noise channels")},
+    OptionData{"Display/DlssNrControlMask", "",
+               _("PNG control mask for DLSS NR: red scales the blend, green the tone, blue the structure")},
+    OptionData{"Display/PluginDir", "", _("Directory containing RPI filter plugins")},
     OptionData{"Display/IFB", "", _("Interframe blending function")},
     OptionData{"Display/BitDepth", "BitDepth", _("Bit depth")},
     OptionData{"Display/KeepOnTop", "KeepOnTop", _("Keep window on top")},
@@ -443,12 +618,28 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"Display/Stretch", "RetainAspect", _("Retain aspect ratio when resizing")},
     OptionData{"Display/SDLRenderer", "", _("SDL renderer")},
     OptionData{"Display/ColorCorrectionProfile", "", _("Color correction profile")},
+    OptionData{"Display/ColorCorrectionAuto", "",
+               _("Auto-select color correction profile (sRGB for SDR, Rec2020 for HDR)")},
+    OptionData{"Display/HDR", "", _("Output HDR on supported displays and renderers")},
+    OptionData{"Display/HDRReferenceWhite", "",
+               _("HDR diffuse (paper) white luminance, in nits")},
+    OptionData{"Display/HDRPeakBrightness", "",
+               _("HDR peak/highlight luminance, in nits")},
+    OptionData{"Display/HDRHighlightKnee", "",
+               _("Input level percentage above which HDR highlights ramp to peak")},
+    OptionData{"Display/HDRShadowContrast", "",
+               _("HDR shadow contrast as a percentage gamma (100 = neutral; "
+                 "higher deepens blacks)")},
+    OptionData{"Display/DeepColor", "",
+               _("Use a 10-bit deep color SDR visual for OpenGL (X11; reduces banding)")},
 
     /// GB
     OptionData{"GB/BiosFile", "", _("BIOS file to use for Game Boy, if enabled")},
-    OptionData{"GB/ColorOption", "GBColorOption", _("Game Boy color enhancement, if enabled")},
     OptionData{"GB/ColorizerHack", "ColorizerHack", _("Enable DX Colorization Hacks")},
     OptionData{"GB/LCDFilter", "GBLcdFilter", _("Apply LCD filter, if enabled")},
+    OptionData{"GB/LCDFilterVariant", "",
+               _("LCD panel the GBC color correction emulates "
+                 "(0 = GBC, 1 = NSO)")},
     OptionData{"GB/GBCBiosFile", "", _("BIOS file to use for Game Boy Color, if enabled")},
     OptionData{"GB/Palette0", "",
                _("The default palette, as 8 comma-separated 4-digit hex "
@@ -475,6 +666,9 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
         "GBALcdFilter",
         _("Apply LCD filter, if enabled"),
     },
+    OptionData{"GBA/LCDFilterVariant", "",
+               _("LCD panel the GBA color correction emulates (0 = GBA, "
+                 "1 = GBASP Backlit, 2 = Micro, 3 = DS, 4 = DS-Lite, 5 = NSO)")},
 #ifndef NO_LINK
     OptionData{
         "GBA/LinkAuto",
@@ -490,8 +684,8 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"GBA/ServerIP", "", _("Default network link server IP to bind")},
     OptionData{"GBA/LinkPort", "", _("Default network link port (server and client)")},
     OptionData{"GBA/LinkProto", "LinkProto", _("Default network protocol")},
-    OptionData{"GBA/LinkTimeout", "LinkTimeout", _("Link timeout (ms)")},
     OptionData{"GBA/LinkType", "LinkType", _("Link cable type")},
+    OptionData{"GBA/LinkUPnP", "", _("Forward the link server port on the router with UPnP")},
 #endif
     OptionData{"GBA/ROMDir", "", _("Directory to look for ROM files")},
     OptionData{"GBA/GBADarken", "", _("Color darkness factor")},
@@ -500,19 +694,19 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"General/AutoLoadLastState", "", _("Automatically load last saved state")},
     OptionData{"General/BatteryDir", "",
                _("Directory to store game save files (relative paths are "
-                 "relative to ROM; blank is config dir)")},
+                 "relative to the executable; blank is ROM dir)")},
     OptionData{"General/FreezeRecent", "", _("Freeze recent load list")},
     OptionData{"General/RecordingDir", "",
                _("Directory to store A / V and game recordings (relative paths "
-                 "are relative to ROM)")},
+                 "paths are relative to the executable; blank is ROM dir)")},
     OptionData{"General/RewindInterval", "",
                _("Number of seconds between rewind snapshots (0 to disable)")},
     OptionData{"General/ScreenshotDir", "",
                _("Directory to store screenshots (relative paths are relative "
-                 "to ROM)")},
+                 "to the executable; blank is ROM dir)")},
     OptionData{"General/StateDir", "",
                _("Directory to store saved state files (relative paths are "
-                 "relative to BatteryDir)")},
+                 "relative to the executable; blank is ROM dir)")},
     OptionData{"General/StatusBar", "StatusBar", _("Enable status bar")},
     OptionData{"General/IniVersion", "", _("INI file version (DO NOT MODIFY)")},
 
@@ -570,8 +764,6 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
                _("Enable RTC (vba-over.ini override is rtcEnabled")},
     OptionData{"preferences/saveType", "", _("Native save (\"battery\") hardware type")},
     OptionData{"preferences/showSpeed", "", _("Show speed indicator")},
-    OptionData{"preferences/showSpeedTransparent", "Transparent",
-               _("Draw on-screen messages transparently")},
     OptionData{"preferences/skipBios", "SkipIntro", _("Skip BIOS initialization")},
     OptionData{"preferences/skipSaveGameCheats", "",
                _("Do not overwrite cheat list when loading state")},
@@ -609,6 +801,8 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"ui/allowJoystickBackgroundInput", "AllowJoystickBackgroundInput",
                _("Capture joy events while on background")},
     OptionData{"ui/hideMenuBar", "HideMenuBar", _("Hide menu bar when mouse is inactive")},
+    OptionData{"ui/onScreenController", "OnScreenController",
+               _("Show the on-screen touch controller")},
     OptionData{"ui/suspendScreenSaver", "SuspendScreenSaver",
                _("Suspend screensaver when game is running")},
 
@@ -629,8 +823,8 @@ const std::array<OptionData, kNbOptions + 1> kAllOptionsData = {
     OptionData{"Sound/DSoundHWAccel", "DSoundHWAccel", _("Use DirectSound hardware acceleration")},
     OptionData{"Sound/Upmix", "Upmix", _("Upmix stereo to surround")},
     OptionData{"Sound/Volume", "", _("Sound volume (%)")},
-    OptionData{"Language/Locale", _("Language")},
-    OptionData{"Language/ExternalTranslations", _("External translations")},
+    OptionData{"Language/Locale", "", _("Language")},
+    OptionData{"Language/ExternalTranslations", "", _("External translations")},
 
     // Last. This should never be used, it actually maps to OptionID::kLast.
     // This is to prevent a memory access violation error in case something
@@ -790,7 +984,7 @@ AudioApi StringToAudioApi(const wxString& config_name, const wxString& input) {
         wxLogWarning(_("Invalid value %s for option %s; valid values are %s"),
                      input, config_name,
                      AllEnumValuesForType(Option::Type::kAudioApi));
-        return AudioApi::kOpenAL;
+        return AudioApi::kSDL;
     }
     return iter->second;
 }
@@ -850,11 +1044,9 @@ wxString AllEnumValuesForType(Option::Type type) {
         case Option::Type::kUnsigned:
         case Option::Type::kString:
         case Option::Type::kGbPalette:
-            VBAM_NOTREACHED();
-            return wxEmptyString;
+            VBAM_NOTREACHED_RETURN(wxEmptyString);
     }
-    VBAM_NOTREACHED();
-    return wxEmptyString;
+    VBAM_NOTREACHED_RETURN(wxEmptyString);
 }
 
 size_t MaxForType(Option::Type type) {
@@ -881,11 +1073,9 @@ size_t MaxForType(Option::Type type) {
         case Option::Type::kUnsigned:
         case Option::Type::kString:
         case Option::Type::kGbPalette:
-            VBAM_NOTREACHED();
-            return 0;
+            VBAM_NOTREACHED_RETURN(0);
     }
-    VBAM_NOTREACHED();
-    return 0;
+    VBAM_NOTREACHED_RETURN(0);
 }
 
 }  // namespace internal

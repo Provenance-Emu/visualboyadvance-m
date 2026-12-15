@@ -10,6 +10,9 @@
 #include "core/gb/gbGlobals.h"
 
 extern uint8_t* g_pix;
+extern bool gbSgbBorderCaptured;
+extern bool gbSkipBiosNextReset;
+
 extern bool speedup;
 extern bool gbSgbResetFlag;
 
@@ -21,12 +24,24 @@ uint8_t* gbSgbBorderChar = NULL;
 uint8_t* gbSgbBorder = NULL;
 
 int gbSgbCGBSupport = 0;
+
+// Set when gbSgbReadGame keeps the on-screen border rather than the state's.
+// The colours in gbPalette[64..127] have to be held back with the tiles.
+bool gbSgbKeptExistingBorder = false;
+
+// The colour to draw the border's transparent pixels in, taken when the border
+// arrives. Border tiles use palette index 0 for the areas the game shows
+// through, and drawing those from the live gbPalette[0] means the border is
+// tinted by whatever the game's background colour happens to be -- and follows
+// it as the game changes it, which in dual mode is constantly.
+uint16_t gbSgbBorderBgColor = 0;
 int gbSgbMask = 0;
 int gbSgbPacketState = GBSGB_NONE;
 int gbSgbBit = 0;
 int gbSgbPacketTimeout = 0;
 int GBSGB_PACKET_TIMEOUT = 66666;
 uint8_t gbSgbPacket[16 * 7];
+constexpr int kSgbMaxPackets = sizeof(gbSgbPacket) / 16;
 int gbSgbPacketNBits = 0;
 int gbSgbPacketByte = 0;
 int gbSgbPacketNumber = 0;
@@ -41,7 +56,12 @@ uint8_t gbSgbScreenBuffer[4160];
 
 inline void gbSgbDraw24Bit(uint8_t* p, uint16_t v)
 {
-    memcpy(p, &systemColorMap32[v], 3);
+    // The low three bytes, lowest first, as the other 24-bit writers do; a
+    // memcpy() of the first three would take the high ones on big-endian.
+    const uint32_t color = systemColorMap32[v];
+    p[0] = (uint8_t)(color & 0xFF);
+    p[1] = (uint8_t)((color >> 8) & 0xFF);
+    p[2] = (uint8_t)((color >> 16) & 0xFF);
 }
 
 inline void gbSgbDraw32Bit(uint32_t* p, uint16_t v)
@@ -77,15 +97,31 @@ void gbSgbReset()
     memset(gbSgbATF, 0, 20 * 18);
     memset(gbSgbATFList, 0, 45 * 20 * 18);
     memset(gbSgbPacket, 0, 16 * 7);
-    memset(gbSgbBorderChar, 0, 32 * 256);
-    memset(gbSgbBorder, 0, 2048);
-
+    // Keep the border once the cart has sent one. gbSgbReset runs on every
+    // gbReset, so clearing these unconditionally loses the border on a reset
+    // and leaves the surround black until the cart happens to send another --
+    // which for a dual-mode cart it never will, having already handed over.
     int i;
-    for (i = 1; i < 2048; i += 2) {
-        gbSgbBorder[i] = 1 << 2;
+
+    // Also kept while a border is on screen: gbReadSaveState resets first, so
+    // clearing here destroys the border before the state has had its say.
+    if (!gbSgbBorderCaptured && !gbBorderVisible()) {
+        memset(gbSgbBorderChar, 0, 32 * 256);
+        memset(gbSgbBorder, 0, 2048);
+
+        for (i = 1; i < 2048; i += 2) {
+            gbSgbBorder[i] = 1 << 2;
+        }
     }
 
-    for (i = 0; i < 32; i++) {
+    // Entries 64 upwards are the border's own palette, loaded by PCT_TRN.
+    // Once the cart has sent a border they are its colours, not ours to
+    // overwrite -- resetting them leaves the border drawn in the default
+    // greyscale ramp.
+    const int paletteEntries =
+        (gbSgbBorderCaptured || gbBorderVisible()) ? 16 : 32;
+
+    for (i = 0; i < paletteEntries; i++) {
         gbPalette[i * 4] = (0x1f) | (0x1f << 5) | (0x1f << 10);
         gbPalette[i * 4 + 1] = (0x15) | (0x15 << 5) | (0x15 << 10);
         gbPalette[i * 4 + 2] = (0x0c) | (0x0c << 5) | (0x0c << 10);
@@ -271,7 +307,7 @@ void gbSgbDrawBorderTile(int x, int y, int tile, int attr)
                 if (color) {
                     cc = gbPalette[palette + color];
                 } else {
-                    cc = gbPalette[0];
+                    cc = gbSgbBorderBgColor;
                 }
 
                 switch (systemColorDepth) {
@@ -281,6 +317,7 @@ void gbSgbDrawBorderTile(int x, int y, int tile, int attr)
 #else
                     gbSgbDraw8Bit(dest8b + yyy * (256 + 2) + xxx, cc);
 #endif
+                    break;
                 case 16:
 #ifdef __LIBRETRO__
                     gbSgbDraw16Bit(dest + yyy * 256 + xxx, cc);
@@ -314,7 +351,7 @@ void gbSgbDrawBorderTile(int x, int y, int tile, int attr)
 
 void gbSgbRenderBorder()
 {
-    if (gbBorderOn) {
+    if (gbBorderVisible()) {
         uint8_t* fromAddress = gbSgbBorder;
 
         for (uint8_t y = 0; y < 28; y++) {
@@ -340,22 +377,36 @@ void gbSgbPicture()
         gbPalette[i] = READ16LE(paletteAddr++);
     }
 
+    // Snapshot the background colour the border was authored against, before
+    // the game has a chance to move it.
+    gbSgbBorderBgColor = gbPalette[0];
+
     gbSgbCGBSupport |= 4;
 
-    if (gbBorderAutomatic && !gbBorderOn && gbSgbCGBSupport > 4) {
-        gbBorderOn = true;
+    if (gbBorderAutomatic && !gbBorderVisible() && gbSgbCGBSupport > 4) {
+        // Shown, not On: writing the setting here turns it into "always".
+        gbBorderShown = true;
         systemGbBorderOn();
     }
 
-    if (gbBorderOn && !gbSgbMask)
+    if (gbBorderVisible() && !gbSgbMask)
         gbSgbRenderBorder();
 
     if (gbSgbMode && gbCgbMode && gbSgbCGBSupport > 4) {
         gbSgbCGBSupport = 0;
         gbSgbMode = false;
         gbSgbMask = 0;
+        gbSgbBorderCaptured = true;
+        // Preserve the SGB border palette across gbReset, which would
+        // otherwise zero gbPalette while we're in CGB mode.
+        uint16_t savedSgbPal[64];
+        memcpy(savedSgbPal, &gbPalette[64], sizeof(savedSgbPal));
         gbSgbRenderBorder();
+        // The boot ROM has already run once; this reset only exists to restart
+        // the cart in CGB mode, so suppress the replay.
+        gbSkipBiosNextReset = true;
         gbReset();
+        memcpy(&gbPalette[64], savedSgbPal, sizeof(savedSgbPal));
     }
 
     if (gbSgbCGBSupport > 4)
@@ -376,7 +427,7 @@ void gbSgbSetPalette(int a, int b, uint16_t* p)
     }
 
     gbPalette[0] = gbPalette[4] = gbPalette[8] = gbPalette[12] = bit00;
-    if (gbBorderOn && !gbSgbMask)
+    if (gbBorderVisible() && !gbSgbMask)
         gbSgbRenderBorder();
 }
 
@@ -401,7 +452,7 @@ void gbSgbSetATF(int n)
 
     if (gbSgbPacket[1] & 0x40) {
         gbSgbMask = 0;
-        if (gbBorderOn)
+        if (gbBorderVisible())
             gbSgbRenderBorder();
     }
 }
@@ -428,7 +479,7 @@ void gbSgbSetPalette()
 
     if (atf & 0x40) {
         gbSgbMask = 0;
-        if (gbBorderOn)
+        if (gbBorderVisible())
             gbSgbRenderBorder();
     }
 }
@@ -668,7 +719,7 @@ void gbSgbMaskEnable()
         break;
     }
     if (!gbSgbMask) {
-        if (gbBorderOn)
+        if (gbBorderVisible())
             gbSgbRenderBorder();
     }
 }
@@ -686,20 +737,27 @@ void gbSgbChrTransfer()
 
     memcpy(&gbSgbBorderChar[address], gbSgbScreenBuffer, 128 * 32);
 
-    if (gbBorderAutomatic && !gbBorderOn && gbSgbCGBSupport > 4) {
-        gbBorderOn = true;
+    if (gbBorderAutomatic && !gbBorderVisible() && gbSgbCGBSupport > 4) {
+        gbBorderShown = true;
         systemGbBorderOn();
     }
 
-    if (gbBorderOn && !gbSgbMask)
+    if (gbBorderVisible() && !gbSgbMask)
         gbSgbRenderBorder();
 
     if (gbSgbMode && gbCgbMode && gbSgbCGBSupport == 7) {
         gbSgbCGBSupport = 0;
         gbSgbMode = false;
         gbSgbMask = 0;
+        gbSgbBorderCaptured = true;
+        uint16_t savedSgbPal[64];
+        memcpy(savedSgbPal, &gbPalette[64], sizeof(savedSgbPal));
         gbSgbRenderBorder();
+        // The boot ROM has already run once; this reset only exists to restart
+        // the cart in CGB mode, so suppress the replay.
+        gbSkipBiosNextReset = true;
         gbReset();
+        memcpy(&gbPalette[64], savedSgbPal, sizeof(savedSgbPal));
     }
 
     if (gbSgbCGBSupport > 4)
@@ -779,10 +837,27 @@ void gbSgbCommand()
     }
 }
 
+// Abandons the packet being received, but keeps the position in a multi-packet
+// command. A command of several packets carries gbSgbPacketNumber between them,
+// so clearing it discards every packet already accepted -- the whole command,
+// not the one that went wrong. ATTR_BLK arrives that way, which is how Pokemon
+// Red/Blue/Yellow set their in-game palettes.
 void gbSgbResetPacketState()
 {
     gbSgbPacketState = GBSGB_NONE;
     gbSgbPacketTimeout = 0;
+    gbSgbPacketNBits = 0;
+}
+
+// Abandons the whole command, position included. Only for a genuinely stuck
+// receiver, where whatever was in progress cannot be resumed: the boot ROM
+// handover, where the SGB BIOS may leave a partial packet behind, and a
+// receiver that has run past the end of its buffer.
+void gbSgbResetPacketStateFull()
+{
+    gbSgbResetPacketState();
+    gbSgbPacketByte = 0;
+    gbSgbPacketNumber = 0;
 }
 
 void gbSgbDoBitTransfer(uint8_t value)
@@ -841,11 +916,17 @@ void gbSgbDoBitTransfer(uint8_t value)
             gbSgbPacketTimeout = 0;
         } else if (value == 0x30) {
             if (gbSgbPacketNBits == 128) {
+                const int packetCount = gbSgbPacket[0] & 7;
+                if (packetCount == 0 || gbSgbPacketNumber >= kSgbMaxPackets) {
+                    gbSgbResetPacketStateFull();
+                    break;
+                }
+
                 gbSgbPacketNBits = 0;
                 gbSgbPacketByte = 0;
                 gbSgbPacketNumber++;
                 gbSgbPacketTimeout = 0;
-                if (gbSgbPacketNumber == (gbSgbPacket[0] & 7)) {
+                if (gbSgbPacketNumber == packetCount) {
                     gbSgbCommand();
                     gbSgbPacketNumber = 0;
                     gbSgbPacketState = GBSGB_NONE;
@@ -853,6 +934,11 @@ void gbSgbDoBitTransfer(uint8_t value)
                 }
             } else {
                 if (gbSgbPacketNBits < 128) {
+                    if (gbSgbPacketNumber >= kSgbMaxPackets ||
+                        gbSgbPacketByte >= 16) {
+                        gbSgbResetPacketStateFull();
+                        break;
+                    }
                     gbSgbPacket[gbSgbPacketNumber * 16 + gbSgbPacketByte] >>= 1;
                     gbSgbPacket[gbSgbPacketNumber * 16 + gbSgbPacketByte] |= gbSgbBit;
                     gbSgbPacketNBits++;
@@ -947,6 +1033,14 @@ void gbSgbSaveGame(gzFile gzFile)
     utilGzWrite(gzFile, gbSgbSCPPalette, 4 * 512 * sizeof(uint16_t));
     utilGzWrite(gzFile, gbSgbATF, 20 * 18);
     utilGzWrite(gzFile, gbSgbATFList, 45 * 20 * 18);
+
+    // Where the border has got to, as distinct from the picture above.
+    // Shown, not On: a state records what was on screen, not a user setting.
+    int borderOnOnWire = gbBorderShown ? 1 : 0;
+    utilGzWrite(gzFile, &borderOnOnWire, sizeof(int));
+    int borderCapturedOnWire = gbSgbBorderCaptured ? 1 : 0;
+    utilGzWrite(gzFile, &borderCapturedOnWire, sizeof(int));
+    utilGzWrite(gzFile, &gbSgbCGBSupport, sizeof(gbSgbCGBSupport));
 }
 
 void gbSgbReadGame(gzFile gzFile, int version)
@@ -958,9 +1052,22 @@ void gbSgbReadGame(gzFile gzFile, int version)
         gbSgbFourPlayers = 0;
     }
 
+    // A border on screen is kept even when the state predates it, so the
+    // incoming one waits here and is adopted only if the state carries one.
+    static uint8_t incomingBorder[2048];
+    static uint8_t incomingBorderChar[32 * 256];
+    bool stateHasBorder = false;
+
     if (version >= 8) {
-        utilGzRead(gzFile, gbSgbBorder, 2048);
-        utilGzRead(gzFile, gbSgbBorderChar, 32 * 256);
+        utilGzRead(gzFile, incomingBorder, 2048);
+        utilGzRead(gzFile, incomingBorderChar, 32 * 256);
+
+        for (size_t i = 0; i < sizeof(incomingBorderChar); i++) {
+            if (incomingBorderChar[i] != 0) {
+                stateHasBorder = true;
+                break;
+            }
+        }
     }
 
     utilGzRead(gzFile, gbSgbPacket, 16 * 7);
@@ -968,5 +1075,35 @@ void gbSgbReadGame(gzFile gzFile, int version)
     utilGzRead(gzFile, gbSgbSCPPalette, 4 * 512 * sizeof(uint16_t));
     utilGzRead(gzFile, gbSgbATF, 20 * 18);
     utilGzRead(gzFile, gbSgbATFList, 45 * 20 * 18);
+
+    bool borderWasOn = false;
+
+    if (version >= 13) {
+        borderWasOn = utilReadInt(gzFile) != 0;
+        const bool capturedInState = utilReadInt(gzFile) != 0;
+        int supportInState = 0;
+        utilGzRead(gzFile, &supportInState, sizeof(supportInState));
+
+        // Both only move forwards, so a captured border survives an older state.
+        gbSgbBorderCaptured = gbSgbBorderCaptured || capturedInState;
+        if (supportInState > gbSgbCGBSupport)
+            gbSgbCGBSupport = supportInState;
+    }
+
+    gbSgbKeptExistingBorder = false;
+
+    if (stateHasBorder) {
+        memcpy(gbSgbBorder, incomingBorder, sizeof(incomingBorder));
+        memcpy(gbSgbBorderChar, incomingBorderChar, sizeof(incomingBorderChar));
+    } else if (gbBorderVisible()) {
+        gbSgbKeptExistingBorder = true;
+    }
+
+    // Turning it on resizes the output, so tell the frontend. Never turned
+    // off here: a border already up stays up.
+    if ((borderWasOn || stateHasBorder) && !gbBorderVisible()) {
+        gbBorderShown = true;
+        systemGbBorderOn();
+    }
 }
 #endif // !__LIBRETRO__

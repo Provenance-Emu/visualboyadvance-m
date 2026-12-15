@@ -22,44 +22,97 @@ extern uint8_t  systemColorMap8[0x10000];
 extern uint16_t systemColorMap16[0x10000];
 extern uint32_t systemColorMap32[0x10000];
 
+namespace {
+
+// Where the top five bits of each 8-bit channel go in a 24- or 32-bit colour
+// map entry (systemRedShift & co.), fixed here rather than read from the
+// globals, which the filter threads override for a moment. Red is the low byte
+// and the top byte is unused, as values, on every host: the cores write a
+// 24-bit pixel as the low three bytes of the value, and the display filters
+// take the top byte of a 32-bit one for padding (the frontends set the same).
+void PackedShifts(int depth, int& r, int& g, int& b) {
+    (void)depth;
+    r = 3;
+    g = 11;
+    b = 19;
+}
+
+// The bits of a packed pixel that hold no colour: the alpha byte, whichever
+// end it is at.
+uint32_t UnusedBits(int r_shift, int g_shift, int b_shift) {
+    return ~((0xFFu << (r_shift - 3)) | (0xFFu << (g_shift - 3)) | (0xFFu << (b_shift - 3)));
+}
+
+}  // namespace
+
 // --- Global Constants and Variables for GBC Color Correction ---
-// Define the color profile matrix as a static const float 2D array
-// This replicates the column-major order of GLSL mat4 for easier translation.
-// Format: { {col0_row0, col0_row1, col0_row2, col0_row3}, ... }
-static const float GBC_sRGB[4][4] = {
-    {0.905f, 0.10f, 0.1575f, 0.0f}, // Column 0 (R output contributions from R, G, B, A)
-    {0.195f, 0.65f, 0.1425f, 0.0f}, // Column 1 (G output contributions from R, G, B, A)
-    {-0.10f, 0.25f, 0.70f,   0.0f}, // Column 2 (B output contributions from R, G, B, A)
-    {0.0f,   0.0f,  0.0f,    0.91f} // Column 3 (A/Luminance contribution)
+// One profile per (panel variant, color mode), taken from the matching shader.
+// Matrices use the column-major order of GLSL mat4.
+namespace {
+
+struct LcdProfile {
+    float m[4][4];        // Column 0-2 = R/G/B, column 3 = black lift + luminance
+    float in_gamma[3];    // Per-channel input gamma
+    float out_gamma;      // Output gamma; the pipeline raises to 1/out_gamma
+    float lighten_scale;  // Lighten slider multiplier, 0 = shader has no lighten
 };
 
-static const float GBC_DCI[4][4] = {
-    {0.76f,  0.125f,  0.16f, 0.0f},
-    {0.27f,  0.6375f, 0.18f, 0.0f},
-    {-0.03f, 0.2375f, 0.66f, 0.0f},
-    {0.0f,   0.0f,    0.0f,  0.97f}
-};
-
-static const float GBC_Rec2020[4][4] = {
-    {0.61f,  0.155f, 0.16f,   0.0f},
-    {0.345f, 0.615f, 0.1875f, 0.0f},
-    {0.045f, 0.23f,  0.6525f, 0.0f},
-    {0.0f,   0.0f,   0.0f,    1.0f}
+const LcdProfile kProfiles[kGbcFilterVariantCount][3] = {
+    // gbc-color. Same matrices as gba-color; lighten_screen offsets the gamma.
+    {
+        {{{0.905f, 0.10f,   0.1575f, 0.0f},
+          {0.195f, 0.65f,   0.1425f, 0.0f},
+          {-0.10f, 0.25f,   0.70f,   0.0f},
+          {0.0f,   0.0f,    0.0f,    0.91f}}, {2.2f, 2.2f, 2.2f}, 2.2f, -1.0f},
+        {{{0.76f,  0.125f,  0.16f,   0.0f},
+          {0.27f,  0.6375f, 0.18f,   0.0f},
+          {-0.03f, 0.2375f, 0.66f,   0.0f},
+          {0.0f,   0.0f,    0.0f,    0.97f}}, {2.2f, 2.2f, 2.2f}, 2.2f, -1.0f},
+        {{{0.61f,  0.155f,  0.16f,   0.0f},
+          {0.345f, 0.615f,  0.1875f, 0.0f},
+          {0.045f, 0.23f,   0.6525f, 0.0f},
+          {0.0f,   0.0f,    0.0f,    1.0f}},  {2.2f, 2.2f, 2.2f}, 2.2f, -1.0f},
+    },
+    // NSO-gbc-color. Per-channel input gamma, no inverse display gamma, and a
+    // non-zero lift column; all three modes share one matrix and differ only in
+    // luminance. Upstream notes this is an approximation of a LUT filter.
+    {
+        {{{0.84f,  0.105f, 0.15f,  0.0f},
+          {0.265f, 0.67f,  0.30f,  0.0f},
+          {0.0f,   0.24f,  0.525f, 0.0f},
+          {0.175f, 0.18f,  0.18f,  0.85f}}, {1.24f, 0.8f, 0.7f}, 1.0f, 0.0f},
+        {{{0.84f,  0.105f, 0.15f,  0.0f},
+          {0.265f, 0.67f,  0.30f,  0.0f},
+          {0.0f,   0.24f,  0.525f, 0.0f},
+          {0.175f, 0.18f,  0.18f,  1.0f}},  {1.24f, 0.8f, 0.7f}, 1.0f, 0.0f},
+        {{{0.84f,  0.105f, 0.15f,  0.0f},
+          {0.265f, 0.67f,  0.30f,  0.0f},
+          {0.0f,   0.24f,  0.525f, 0.0f},
+          {0.175f, 0.18f,  0.18f,  1.0f}},  {1.24f, 0.8f, 0.7f}, 1.0f, 0.0f},
+    },
 };
 
 // Screen lightening factor. Default to 0.0f.
-static float lighten_screen = 0.0f;
+float lighten_screen = 0.0f;
 
 // Color mode (0 for sRGB, 1 for DCI, 2 for Rec2020). Default to sRGB (0).
-static int color_mode = 0;
+int color_mode = 0;
 
-// Pointer to the currently selected color profile matrix.
-static const float (*profile)[4];
+// Panel variant. Default to CGB (0).
+int variant = kGbcFilterCgb;
 
-// Global constants from the shader for gamma correction values
-static const float target_gamma = 2.2f;
-static const float display_gamma = 2.2f;
+// The active profile, resolved for the per-pixel loop.
+struct LcdKernel {
+    float gamma[3];   // Input gamma with lighten_screen folded in
+    float mat[3][3];  // mat[out][in], transposed from LcdProfile
+    float off[3];     // Black lift, scaled by the alpha channel
+    float lum;
+    float out_recip;  // 1 / out_gamma
+};
 
+LcdKernel kernel;
+
+}  // namespace
 
 // --- Function Implementations ---
 
@@ -75,30 +128,78 @@ struct GbcfilterInitializer {
 static GbcfilterInitializer __gbcfilter_initializer;
 
 
-// Helper function to set the 'profile' pointer based on the 'color_mode' variable.
+// Helper function to resolve 'variant' and 'color_mode' into the kernel.
 static void set_profile_from_mode() {
-    if (color_mode == 0) {
-        profile = GBC_sRGB;
-    }
-    else if (color_mode == 1) {
-        profile = GBC_DCI;
-    }
-    else if (color_mode == 2) {
-        profile = GBC_Rec2020;
-    }
-    else {
-        profile = GBC_sRGB; // Default to sRGB if an invalid mode is set
+    const int v = (variant >= 0 && variant < kGbcFilterVariantCount)
+                      ? variant : kGbcFilterCgb;
+    const int m = (color_mode >= 0 && color_mode < 3) ? color_mode : 0;
+    const LcdProfile& p = kProfiles[v][m];
+
+    kernel.lum = p.m[3][3];
+    kernel.out_recip = 1.0f / p.out_gamma;
+
+    for (int row = 0; row < 3; row++) {
+        kernel.gamma[row] = p.in_gamma[row] + lighten_screen * p.lighten_scale;
+
+        // The shader lift column is scaled by the clamped alpha channel, which
+        // is lum for an opaque framebuffer -- NSO GBC's sRGB lift is
+        // 0.175 * 0.85, not 0.175.
+        kernel.off[row] = p.m[3][row] * kernel.lum;
+
+        for (int col = 0; col < 3; col++)
+            kernel.mat[row][col] = p.m[col][row];
     }
 }
 
 
-// Public function to set color mode and darken screen from external calls
-void gbcfilter_set_params(int new_color_mode, float new_lighten_screen) {
+// Public function to set color mode, lighten screen and panel variant from
+// external calls.
+void gbcfilter_set_params(int new_color_mode, float new_lighten_screen,
+                          int new_variant) {
     color_mode = new_color_mode;
-    lighten_screen = fmaxf(0.0f, fminf(1.0f, new_lighten_screen)); // Clamp to 0.0-1.0
+    lighten_screen = std::max(0.0f, std::min(1.0f, new_lighten_screen)); // Clamp to 0.0-1.0
+    variant = new_variant;
 
-    // Call the helper to update 'profile' based on the new 'color_mode'
+    // Call the helper to update the kernel based on the new parameters.
     set_profile_from_mode();
+}
+
+bool gbcfilter_variant_has_lighten(int v) {
+    if (v < 0 || v >= kGbcFilterVariantCount)
+        return true;
+    return kProfiles[v][0].lighten_scale != 0.0f;
+}
+
+// Shared by every palette function below.
+static inline void apply_filter(float& r, float& g, float& b) {
+    // 1. Apply initial gamma (including lighten_screen) to convert to linear space.
+    r = powf(r, kernel.gamma[0]);
+    g = powf(g, kernel.gamma[1]);
+    b = powf(b, kernel.gamma[2]);
+
+    // 2. Apply luminance factor and clamp.
+    r = std::max(0.0f, std::min(1.0f, r * kernel.lum));
+    g = std::max(0.0f, std::min(1.0f, g * kernel.lum));
+    b = std::max(0.0f, std::min(1.0f, b * kernel.lum));
+
+    // 3. Apply color profile matrix.
+    const float tr = kernel.mat[0][0] * r + kernel.mat[0][1] * g +
+                     kernel.mat[0][2] * b + kernel.off[0];
+    const float tg = kernel.mat[1][0] * r + kernel.mat[1][1] * g +
+                     kernel.mat[1][2] * b + kernel.off[1];
+    const float tb = kernel.mat[2][0] * r + kernel.mat[2][1] * g +
+                     kernel.mat[2][2] * b + kernel.off[2];
+
+    // 4. Apply display gamma. Mirror through the origin; the matrices carry
+    // negative cross terms and powf() rejects a negative base.
+    r = copysignf(powf(fabsf(tr), kernel.out_recip), tr);
+    g = copysignf(powf(fabsf(tg), kernel.out_recip), tg);
+    b = copysignf(powf(fabsf(tb), kernel.out_recip), tb);
+
+    // Final clamp: ensure values are within 0.0-1.0 range
+    r = std::max(0.0f, std::min(1.0f, r));
+    g = std::max(0.0f, std::min(1.0f, g));
+    b = std::max(0.0f, std::min(1.0f, b));
 }
 
 void gbcfilter_update_colors(bool lcd) {
@@ -114,19 +215,39 @@ void gbcfilter_update_colors(bool lcd) {
     } break;
     case 16: {
         for (int i = 0x0; i < 0x10000; i++) {
-            systemColorMap16[i] = ((i & 0x1f) << systemRedShift) |
-                (((i & 0x3e0) >> 5) << systemGreenShift) |
-                (((i & 0x7c00) >> 10) << systemBlueShift);
+            // GB/GBC uses BGR555 format: 0BBBBBGGGGGRRRRR
+            // Red: bits 0-4, Green: bits 5-9, Blue: bits 10-14
+            systemColorMap16[i] = ((i & 0x1f) << 10) |  // R
+                (((i & 0x3e0) >> 5) << 5) |  // G
+                (((i & 0x7c00) >> 10) << 0);   // B
         }
         if (lcd)
             gbcfilter_pal(systemColorMap16, 0x10000);
     } break;
     case 24:
     case 32: {
+        // Fixed shifts, not the globals: the filter threads override those
+        // for a moment (see PackedShifts()).
+        int rShift, gShift, bShift;
+        PackedShifts(systemColorDepth, rShift, gShift, bShift);
         for (int i = 0; i < 0x10000; i++) {
-            systemColorMap32[i] = ((i & 0x1f) << systemRedShift) |
-                (((i & 0x3e0) >> 5) << systemGreenShift) |
-                (((i & 0x7c00) >> 10) << systemBlueShift);
+            uint8_t r5 = static_cast<uint8_t>(i & 0x1f);
+            uint8_t g5 = static_cast<uint8_t>((i & 0x3e0) >> 5);
+            uint8_t b5 = static_cast<uint8_t>((i & 0x7c00) >> 10);
+
+            // Scale 5-bit to 8-bit: 0x1F -> 0xFF (bit replication preserves white)
+            uint8_t r8 = (r5 << 3) | (r5 >> 2);
+            uint8_t g8 = (g5 << 3) | (g5 >> 2);
+            uint8_t b8 = (b5 << 3) | (b5 >> 2);
+
+            uint32_t final_pix = 0;
+            final_pix |= ((r8 >> 3) & 0x1f) << rShift;
+            final_pix |= (r8 & 0x07)        << (rShift - 3);
+            final_pix |= ((g8 >> 3) & 0x1f) << gShift;
+            final_pix |= (g8 & 0x07)        << (gShift - 3);
+            final_pix |= ((b8 >> 3) & 0x1f) << bShift;
+            final_pix |= (b8 & 0x07)        << (bShift - 3);
+            systemColorMap32[i] = final_pix;
         }
         if (lcd)
             gbcfilter_pal32(systemColorMap32, 0x10000);
@@ -136,11 +257,6 @@ void gbcfilter_update_colors(bool lcd) {
 
 void gbcfilter_pal8(uint8_t* buf, int count)
 {
-    // Pre-calculate constants for efficiency within function scope
-    const float target_gamma_exponent = target_gamma + (lighten_screen * -1.0f);
-    const float display_gamma_reciprocal = 1.0f / display_gamma;
-    const float luminance_factor = profile[3][3]; // profile[3].w from GLSL
-
     while (count--) {
         uint8_t pix = *buf;
 
@@ -153,31 +269,10 @@ void gbcfilter_pal8(uint8_t* buf, int count)
         float g = (float)original_g_val_3bit / 7.0f;
         float b = (float)original_b_val_2bit / 3.0f;
 
-        // 1. Apply initial gamma (including lighten_screen as exponent) to convert to linear space.
-        // This step will affect non-"white" values.
-        r = powf(r, target_gamma_exponent);
-        g = powf(g, target_gamma_exponent);
-        b = powf(b, target_gamma_exponent);
-
-        // 2. Apply luminance factor and clamp.
-        r = fmaxf(0.0f, fminf(1.0f, r * luminance_factor));
-        g = fmaxf(0.0f, fminf(1.0f, g * luminance_factor));
-        b = fmaxf(0.0f, fminf(1.0f, b * luminance_factor));
-
-        // 3. Apply color profile matrix (using profile[column][row] access)
-        float transformed_r = profile[0][0] * r + profile[1][0] * g + profile[2][0] * b;
-        float transformed_g = profile[0][1] * r + profile[1][1] * g + profile[2][1] * b;
-        float transformed_b = profile[0][2] * r + profile[1][2] * g + profile[2][2] * b;
-
-        // 4. Apply display gamma to convert back for display.
-        transformed_r = copysignf(powf(fabsf(transformed_r), display_gamma_reciprocal), transformed_r);
-        transformed_g = copysignf(powf(fabsf(transformed_g), display_gamma_reciprocal), transformed_g);
-        transformed_b = copysignf(powf(fabsf(transformed_b), display_gamma_reciprocal), transformed_b);
-
-        // Final clamp: ensure values are within 0.0-1.0 range
-        transformed_r = fmaxf(0.0f, fminf(1.0f, transformed_r));
-        transformed_g = fmaxf(0.0f, fminf(1.0f, transformed_g));
-        transformed_b = fmaxf(0.0f, fminf(1.0f, transformed_b));
+        apply_filter(r, g, b);
+        const float transformed_r = r;
+        const float transformed_g = g;
+        const float transformed_b = b;
 
         // Convert back to 3-bit or 2-bit (0-7 or 0-3) integer and combine into uint8_t
         // Apply 3-bit or 2-bit to 8-bit conversion, as this palette is for 8-bit output.
@@ -197,48 +292,25 @@ void gbcfilter_pal8(uint8_t* buf, int count)
 }
 void gbcfilter_pal(uint16_t* buf, int count)
 {
-    // Pre-calculate constants for efficiency within function scope
-    const float target_gamma_exponent = target_gamma + (lighten_screen * -1.0f);
-    const float display_gamma_reciprocal = 1.0f / display_gamma;
-    const float luminance_factor = profile[3][3]; // profile[3].w from GLSL
-
     while (count--) {
         uint16_t pix = *buf;
 
-        uint8_t original_r_val_5bit = (uint8_t)((pix >> systemRedShift) & 0x1f);
-        uint8_t original_g_val_5bit = (uint8_t)((pix >> systemGreenShift) & 0x1f);
-        uint8_t original_b_val_5bit = (uint8_t)((pix >> systemBlueShift) & 0x1f);
+        // Hardcode RGB555 shifts (10/5/0) - systemRedShift etc. may be
+        // temporarily overridden to 32-bit values (19/11/3) by filter
+        // threads running concurrently, which would corrupt the palette.
+        uint8_t original_r_val_5bit = (pix >> 10) & 0x1f;
+        uint8_t original_g_val_5bit = (pix >> 5) & 0x1f;
+        uint8_t original_b_val_5bit = (pix >> 0) & 0x1f;
 
         // Normalize to 0.0-1.0 for calculations
         float r = (float)original_r_val_5bit / 31.0f;
         float g = (float)original_g_val_5bit / 31.0f;
         float b = (float)original_b_val_5bit / 31.0f;
 
-        // 1. Apply initial gamma (including lighten_screen as exponent) to convert to linear space.
-        // This step will affect non-"white" values.
-        r = powf(r, target_gamma_exponent);
-        g = powf(g, target_gamma_exponent);
-        b = powf(b, target_gamma_exponent);
-
-        // 2. Apply luminance factor and clamp.
-        r = fmaxf(0.0f, fminf(1.0f, r * luminance_factor));
-        g = fmaxf(0.0f, fminf(1.0f, g * luminance_factor));
-        b = fmaxf(0.0f, fminf(1.0f, b * luminance_factor));
-
-        // 3. Apply color profile matrix (using profile[column][row] access)
-        float transformed_r = profile[0][0] * r + profile[1][0] * g + profile[2][0] * b;
-        float transformed_g = profile[0][1] * r + profile[1][1] * g + profile[2][1] * b;
-        float transformed_b = profile[0][2] * r + profile[1][2] * g + profile[2][2] * b;
-
-        // 4. Apply display gamma to convert back for display.
-        transformed_r = copysignf(powf(fabsf(transformed_r), display_gamma_reciprocal), transformed_r);
-        transformed_g = copysignf(powf(fabsf(transformed_g), display_gamma_reciprocal), transformed_g);
-        transformed_b = copysignf(powf(fabsf(transformed_b), display_gamma_reciprocal), transformed_b);
-
-        // Final clamp: ensure values are within 0.0-1.0 range
-        transformed_r = fmaxf(0.0f, fminf(1.0f, transformed_r));
-        transformed_g = fmaxf(0.0f, fminf(1.0f, transformed_g));
-        transformed_b = fmaxf(0.0f, fminf(1.0f, transformed_b));
+        apply_filter(r, g, b);
+        const float transformed_r = r;
+        const float transformed_g = g;
+        const float transformed_b = b;
 
         // Convert back to 5-bit (0-31) integer and combine into uint16_t
         // Apply 5-bit to 5-bit conversion, as this palette is for 16-bit output.
@@ -251,27 +323,27 @@ void gbcfilter_pal(uint16_t* buf, int count)
         if (final_green > 31) final_green = 31;
         if (final_blue > 31) final_blue = 31;
 
-        *buf++ = (final_red << systemRedShift) |
-            (final_green << systemGreenShift) |
-            (final_blue << systemBlueShift);
+        *buf++ = (final_red   << 10) |
+                 (final_green <<  5) |
+                  final_blue;
     }
 }
 
 void gbcfilter_pal32(uint32_t* buf, int count)
 {
-    // Pre-calculate constants for efficiency within function scope
-    const float target_gamma_exponent = target_gamma + (lighten_screen * -1.0f);
-    const float display_gamma_reciprocal = 1.0f / display_gamma;
-    const float luminance_factor = profile[3][3]; // profile[3].w from GLSL
+    // Fixed shifts, not the globals: the filter threads override those for a
+    // moment (see PackedShifts()).
+    int rShift, gShift, bShift;
+    PackedShifts(systemColorDepth, rShift, gShift, bShift);
+    const uint32_t unused_bits = UnusedBits(rShift, gShift, bShift);
 
     while (count--) {
         uint32_t pix = *buf;
 
-        // Extract original 5-bit R, G, B values from the shifted positions in the 32-bit pixel.
-        // These shifts pull out the 5-bit value from its shifted position (e.g., bits 3-7 for Red).
-        uint8_t original_r_val_5bit = (uint8_t)((pix >> systemRedShift) & 0x1f);
-        uint8_t original_g_val_5bit = (uint8_t)((pix >> systemGreenShift) & 0x1f);
-        uint8_t original_b_val_5bit = (uint8_t)((pix >> systemBlueShift) & 0x1f);
+        // Extract the 5 MSBs of each 8-bit channel from its packed position.
+        uint8_t original_r_val_5bit = (uint8_t)((pix >> rShift) & 0x1f);
+        uint8_t original_g_val_5bit = (uint8_t)((pix >> gShift) & 0x1f);
+        uint8_t original_b_val_5bit = (uint8_t)((pix >> bShift) & 0x1f);
 
 
         // Normalize to 0.0-1.0 for calculations
@@ -279,47 +351,184 @@ void gbcfilter_pal32(uint32_t* buf, int count)
         float g = (float)original_g_val_5bit / 31.0f;
         float b = (float)original_b_val_5bit / 31.0f;
 
-        // 1. Apply initial gamma (including lighten_screen as exponent) to convert to linear space.
-        r = powf(r, target_gamma_exponent);
-        g = powf(g, target_gamma_exponent);
-        b = powf(b, target_gamma_exponent);
-
-        // 2. Apply luminance factor and clamp.
-        r = fmaxf(0.0f, fminf(1.0f, r * luminance_factor));
-        g = fmaxf(0.0f, fminf(1.0f, g * luminance_factor));
-        b = fmaxf(0.0f, fminf(1.0f, b * luminance_factor));
-
-        // 3. Apply color profile matrix
-        float transformed_r = profile[0][0] * r + profile[1][0] * g + profile[2][0] * b;
-        float transformed_g = profile[0][1] * r + profile[1][1] * g + profile[2][1] * b;
-        float transformed_b = profile[0][2] * r + profile[1][2] * g + profile[2][2] * b;
-
-        // 4. Apply display gamma.
-        transformed_r = copysignf(powf(fabsf(transformed_r), display_gamma_reciprocal), transformed_r);
-        transformed_g = copysignf(powf(fabsf(transformed_g), display_gamma_reciprocal), transformed_g);
-        transformed_b = copysignf(powf(fabsf(transformed_b), display_gamma_reciprocal), transformed_b);
-
-        // Final clamp: ensure values are within 0.0-1.0 range
-        transformed_r = fmaxf(0.0f, fminf(1.0f, transformed_r));
-        transformed_g = fmaxf(0.0f, fminf(1.0f, transformed_g));
-        transformed_b = fmaxf(0.0f, fminf(1.0f, transformed_b));
+        apply_filter(r, g, b);
+        const float transformed_r = r;
+        const float transformed_g = g;
+        const float transformed_b = b;
 
 
         // Convert the floating-point values to 8-bit integer components (0-255).
+        // Values are already guaranteed to be in 0-255 range since they are uint8_t
+        // and the floating point values are clamped to 0.0-1.0 before conversion.
         uint8_t final_red_8bit = (uint8_t)(transformed_r * 255.0f + 0.5f);
         uint8_t final_green_8bit = (uint8_t)(transformed_g * 255.0f + 0.5f);
         uint8_t final_blue_8bit = (uint8_t)(transformed_b * 255.0f + 0.5f);
 
-        // Ensure values are strictly within 0-255 range after rounding
-        if (final_red_8bit > 255) final_red_8bit = 255;
-        if (final_green_8bit > 255) final_green_8bit = 255;
-        if (final_blue_8bit > 255) final_blue_8bit = 255;
-
-        // --- NEW PACKING LOGIC ---
-        // This is the critical change to correctly map 8-bit color to the 5-bit shifted format,
-        // while allowing FFFFFF.
+        // --- 8bit shift scaling logic ---
+        // This maps 8-bit color to the 5-bit shifted format,
+        // while allowing FFFFFF, enhancing whites and color.
         // It uses the top 5 bits of the 8-bit value for the GBC's 5-bit component position,
         // and the bottom 3 bits to fill the lower, normally zeroed, positions.
+
+        uint32_t final_pix = 0;
+
+        // Red component
+        final_pix |= ((final_red_8bit >> 3) & 0x1f) << rShift;
+        final_pix |= (final_red_8bit & 0x07)        << (rShift - 3);
+
+        // Green component
+        final_pix |= ((final_green_8bit >> 3) & 0x1f) << gShift;
+        final_pix |= (final_green_8bit & 0x07)        << (gShift - 3);
+
+        // Blue component
+        final_pix |= ((final_blue_8bit >> 3) & 0x1f) << bShift;
+        final_pix |= (final_blue_8bit & 0x07)        << (bShift - 3);
+
+        // Keep whatever the pixel had in the bits that hold no colour (alpha).
+        if (systemColorDepth == 32) {
+            final_pix |= (pix & unused_bits);
+        }
+
+        *buf++ = final_pix;
+    }
+}
+
+void gbcfilter_update_colors_native(bool lcd) {
+    switch (systemColorDepth) {
+    case 8: {
+        for (int i = 0; i < 0x10000; i++) {
+            systemColorMap8[i] = (uint8_t)((((i & 0x1f) << 3) & 0xE0) |
+                ((((i & 0x3e0) >> 5) << 0) & 0x1C) |
+                ((((i & 0x7c00) >> 10) >> 3) & 0x3));
+        }
+        if (lcd)
+            gbcfilter_pal8(systemColorMap8, 0x10000);
+    } break;
+    case 16: {
+        for (int i = 0x0; i < 0x10000; i++) {
+            // GB/GBC uses BGR555 format: 0BBBBBGGGGGRRRRR
+            // Red: bits 0-4, Green: bits 5-9, Blue: bits 10-14
+            int r5 = i & 0x1F;
+            int g5 = (i >> 5) & 0x1F;
+            int b5 = (i >> 10) & 0x1F;
+
+            // Map to 16-bit RGB565 (5-6-5)
+            int g6 = (g5 << 1) | (g5 >> 4);
+
+            systemColorMap16[i] = static_cast<uint16_t>(
+                (r5 << systemRedShift) |
+                (g6 << (systemGreenShift - 1)) |
+                (b5 << systemBlueShift));
+        }
+        if (lcd)
+            gbcfilter_pal_565(systemColorMap16, 0x10000);
+    } break;
+    case 24:
+    case 32: {
+        for (int i = 0; i < 0x10000; i++) {
+            // GB/GBC uses BGR555 format: 0BBBBBGGGGGRRRRR
+            // Red: bits 0-4, Green: bits 5-9, Blue: bits 10-14
+            int r5 = i & 0x1F;
+            int g5 = (i >> 5) & 0x1F;
+            int b5 = (i >> 10) & 0x1F;
+
+            // Expand 5-bit to 8-bit components
+            uint8_t final_red_8bit = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+            uint8_t final_green_8bit = static_cast<uint8_t>((g5 << 3) | (g5 >> 2));
+            uint8_t final_blue_8bit = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+
+            uint32_t final_pix = 0;
+
+            // Red component
+            // 5 most significant bits (MSBs) for the 'systemRedShift' position
+            final_pix |= ((final_red_8bit >> 3) & 0x1f) << systemRedShift;
+            // 3 least significant bits (LSBs) for the 'base' position (systemRedShift - 3)
+            final_pix |= (final_red_8bit & 0x07) << (systemRedShift - 3);
+
+            // Green component
+            // 5 MSBs for the 'systemGreenShift' position
+            final_pix |= ((final_green_8bit >> 3) & 0x1f) << systemGreenShift;
+            // 3 LSBs for the 'base' position (systemGreenShift - 3)
+            final_pix |= (final_green_8bit & 0x07) << (systemGreenShift - 3);
+
+            // Blue component
+            // 5 MSBs for the 'systemBlueShift' position
+            final_pix |= ((final_blue_8bit >> 3) & 0x1f) << systemBlueShift;
+            // 3 LSBs for the 'base' position (systemBlueShift - 3)
+            final_pix |= (final_blue_8bit & 0x07) << (systemBlueShift - 3);
+
+            systemColorMap32[i] = final_pix;
+        }
+        if (lcd)
+            gbcfilter_pal_888(systemColorMap32, 0x10000);
+    } break;
+    }
+}
+
+void gbcfilter_pal_565(uint16_t* buf, int count)
+{
+    while (count--) {
+        uint16_t pix = *buf;
+
+        uint8_t original_r_val_5bit = (uint8_t)((pix >> systemRedShift) & 0x1f);
+        uint8_t original_g_val_6bit = (uint8_t)((pix >> (systemGreenShift - 1)) & 0x3f);
+        uint8_t original_b_val_5bit = (uint8_t)((pix >> systemBlueShift) & 0x1f);
+
+        // Normalize to 0.0-1.0 for calculations
+        float r = (float)original_r_val_5bit / 31.0f;
+        float g = (float)original_g_val_6bit / 63.0f;
+        float b = (float)original_b_val_5bit / 31.0f;
+
+        apply_filter(r, g, b);
+        const float transformed_r = r;
+        const float transformed_g = g;
+        const float transformed_b = b;
+
+        // Convert back to 5-bit (0-31) integer and combine into uint16_t
+        // Apply 5-bit to 5-bit conversion, as this palette is for 16-bit output.
+        uint8_t final_red = (uint8_t)(transformed_r * 31.0f + 0.5f);
+        uint8_t final_green = (uint8_t)(transformed_g * 63.0f + 0.5f);
+        uint8_t final_blue = (uint8_t)(transformed_b * 31.0f + 0.5f);
+
+        // Ensure values are strictly within 0-31 range after rounding
+        if (final_red > 31) final_red = 31;
+        if (final_green > 63) final_green = 63;
+        if (final_blue > 31) final_blue = 31;
+
+        *buf++ = (final_red << systemRedShift) |
+            (final_green << (systemGreenShift - 1)) |
+            (final_blue << systemBlueShift);
+    }
+}
+
+void gbcfilter_pal_888(uint32_t* buf, int count)
+{
+    while (count--) {
+        uint32_t pix = *buf;
+
+        // Extract original 5-bit R, G, B values from the shifted positions in the 32-bit pixel.
+        // These shifts pull out the 5-bit value from its shifted position (e.g., bits 3-7 for Red).
+        uint8_t original_r_val_8bit = (uint8_t)((pix >> (systemRedShift - 3)) & 0xff);
+        uint8_t original_g_val_8bit = (uint8_t)((pix >> (systemGreenShift - 3)) & 0xff);
+        uint8_t original_b_val_8bit = (uint8_t)((pix >> (systemBlueShift - 3)) & 0xff);
+
+
+        // Normalize to 0.0-1.0 for calculations
+        float r = (float)original_r_val_8bit / 255.0f;
+        float g = (float)original_g_val_8bit / 255.0f;
+        float b = (float)original_b_val_8bit / 255.0f;
+
+        apply_filter(r, g, b);
+        const float transformed_r = r;
+        const float transformed_g = g;
+        const float transformed_b = b;
+
+        // Convert the floating-point values to 8-bit integer components (0-255).
+        // Values are already guaranteed to be in 0-255 range since they are uint8_t
+        // and the floating point values are clamped to 0.0-1.0 before conversion.
+        uint8_t final_red_8bit = (uint8_t)(transformed_r * 255.0f + 0.5f);
+        uint8_t final_green_8bit = (uint8_t)(transformed_g * 255.0f + 0.5f);
+        uint8_t final_blue_8bit = (uint8_t)(transformed_b * 255.0f + 0.5f);
 
         uint32_t final_pix = 0;
 
@@ -328,7 +537,6 @@ void gbcfilter_pal32(uint32_t* buf, int count)
         final_pix |= ((final_red_8bit >> 3) & 0x1f) << systemRedShift;
         // 3 least significant bits (LSBs) for the 'base' position (systemRedShift - 3)
         final_pix |= (final_red_8bit & 0x07) << (systemRedShift - 3);
-
 
         // Green component
         // 5 MSBs for the 'systemGreenShift' position
@@ -342,9 +550,9 @@ void gbcfilter_pal32(uint32_t* buf, int count)
         // 3 LSBs for the 'base' position (systemBlueShift - 3)
         final_pix |= (final_blue_8bit & 0x07) << (systemBlueShift - 3);
 
-        // Preserve existing alpha if present (assuming it's at bits 24-31 for 32-bit depth)
+        // Keep whatever the pixel had in the bits that hold no colour (alpha).
         if (systemColorDepth == 32) {
-            final_pix |= (pix & (0xFF << 24));
+            final_pix |= (pix & UnusedBits(systemRedShift, systemGreenShift, systemBlueShift));
         }
 
         *buf++ = final_pix;

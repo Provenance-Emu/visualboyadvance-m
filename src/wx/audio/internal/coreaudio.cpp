@@ -1,5 +1,6 @@
 #ifdef __APPLE__
 #include "wx/audio/internal/coreaudio.h"
+#include "wx/audio/internal/macos-io-cycle.h"
 
 // === LOGALL writes very detailed informations to vba-trace.log ===
 // #define LOGALL
@@ -21,6 +22,9 @@
 #include <stdlib.h>
 #include <memory.h>
 #include <mutex>
+#include <condition_variable>
+#include <algorithm>
+#include <vector>
 
 #include <wx/arrstr.h>
 #include <wx/log.h>
@@ -59,12 +63,6 @@ namespace {
 
 static const AudioObjectPropertyAddress devlist_address = {
     kAudioHardwarePropertyDevices,
-    kAudioObjectPropertyScopeGlobal,
-    kAudioObjectPropertyElementMain
-};
-
-static const AudioObjectPropertyAddress default_playback_device_address = {
-    kAudioHardwarePropertyDefaultOutputDevice,
     kAudioObjectPropertyScopeGlobal,
     kAudioObjectPropertyElementMain
 };
@@ -108,48 +106,39 @@ public:
     int current_buffer = 0;
     int filled_buffers = 0;
     int soundBufferLen = 0;
-    AudioTimeStamp starttime;
-    AudioTimeStamp timestamp;
-    AudioQueueTimelineRef timeline = NULL;
     std::mutex buffer_mutex;
+    std::condition_variable buffer_ready;
+    std::vector<bool> buffer_pending;
 
 private:
     AudioDeviceID GetCoreAudioDevice(wxString name);
     void setBuffer(uint16_t* finalWave, int length);
+    void primeSilence();
+    bool queueRanAhead();
+    void restartQueue();
+    std::vector<uint16_t> silence_;
+    // Frames enqueued since the queue last started: where its clock should be
+    // once they have all played.
+    double queued_frames_ = 0;
 
     bool initialized = false;
 };
 
 static void PlaybackBufferReadyCallback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer)
 {
-    int curbuf = 0;
-    CoreAudioAudio *cadevice = (CoreAudioAudio *)inUserData;
+    auto* cadevice = static_cast<CoreAudioAudio*>(inUserData);
     (void)inAQ;
-
-    for (curbuf = 0; curbuf < OPTION(kSoundBuffers); curbuf++) {
-        if (cadevice->buffers[curbuf] == inBuffer) {
-            break;
-        }
-    }
-
-    if (curbuf >= OPTION(kSoundBuffers))
-        return;
-
-    // buffer is unexpectedly here? We're probably dying, but try to requeue this buffer with silence.
-    if (cadevice->buffers[curbuf] != NULL) {
-        AudioQueueFreeBuffer(inAQ, cadevice->buffers[curbuf]);
-        cadevice->soundBufferLen = (soundGetSampleRate() / 60) * cadevice->description.mBytesPerPacket;
-        AudioQueueAllocateBuffer(inAQ, cadevice->soundBufferLen, &cadevice->buffers[curbuf]);
-        cadevice->buffers[curbuf]->mAudioDataByteSize = 0;
-    } else {
-        cadevice->soundBufferLen = (soundGetSampleRate() / 60) * cadevice->description.mBytesPerPacket;
-        AudioQueueAllocateBuffer(inAQ, cadevice->soundBufferLen, &cadevice->buffers[curbuf]);
-        cadevice->buffers[curbuf]->mAudioDataByteSize = 0;
-    }
-
     std::lock_guard<std::mutex> lock(cadevice->buffer_mutex);
-    if (cadevice->filled_buffers > 0) {
-        cadevice->filled_buffers--;
+    if (!cadevice->buffers) return;
+    for (size_t i = 0; i < cadevice->buffer_pending.size(); ++i) {
+        if (cadevice->buffers[i] != inBuffer) continue;
+        if (cadevice->buffer_pending[i]) {
+            inBuffer->mAudioDataByteSize = 0;
+            cadevice->buffer_pending[i] = false;
+            --cadevice->filled_buffers;
+            cadevice->buffer_ready.notify_one();
+        }
+        return;
     }
 }
 
@@ -261,37 +250,48 @@ void CoreAudioAudio::deinit() {
     if (!initialized)
         return;
 
+    initialized = false;
+
     if (device != 0) {
         AudioObjectRemovePropertyListener(device, &alive_address, DeviceAliveNotification, this);
+        device = 0;
     }
 
-    if (buffers != NULL) {
-        for (int i = 0; i < OPTION(kSoundBuffers); i++) {
-            if (buffers[i] != NULL) {
-                AudioQueueFreeBuffer(audioQueue, buffers[i]);
+    // Idiomatic CoreAudio cleanup order:
+    // 1. Stop the queue (blocks until callbacks complete)
+    // 2. Free buffers explicitly
+    // 3. Dispose queue
+
+    // Stop the audio queue first and wait for all callbacks to complete
+    if (audioQueue != NULL) {
+        AudioQueueStop(audioQueue, TRUE);  // TRUE = immediate/synchronous stop
+    }
+
+    // Set buffers to NULL so any straggling callbacks will see it and return early
+    AudioQueueBufferRef *buffers_to_free = buffers;
+    buffers = NULL;
+
+    // Free all allocated buffers
+    if (buffers_to_free != NULL) {
+        for (size_t i = 0; i < buffer_pending.size(); i++) {
+            if (buffers_to_free[i] != NULL) {
+                AudioQueueFreeBuffer(audioQueue, buffers_to_free[i]);
+                buffers_to_free[i] = NULL;
             }
         }
-        free(buffers);
-        buffers = NULL;
+        free(buffers_to_free);
     }
 
-    AudioQueueStop(audioQueue, TRUE);
-
-    if (timeline != NULL) {
-        AudioQueueDisposeTimeline(audioQueue, timeline);
-        timeline = NULL;
-    }
-
+    // Finally dispose the queue itself
     if (audioQueue != NULL) {
-        AudioQueueDispose(audioQueue, TRUE);
+        AudioQueueDispose(audioQueue, TRUE);  // TRUE = synchronous dispose
         audioQueue = NULL;
     }
 
-    device = 0;
     current_buffer = 0;
     filled_buffers = 0;
-
-    initialized = false;
+    buffer_pending.clear();
+    buffer_ready.notify_all();
 }
 
 CoreAudioAudio::~CoreAudioAudio() {
@@ -419,23 +419,54 @@ bool CoreAudioAudio::init(long sampleRate) {
         return false;
     }
 
-    buffers = (AudioQueueBufferRef *)calloc(OPTION(kSoundBuffers), sizeof(AudioQueueBufferRef));
+    // A buffer is one write(), 1/60 s of the emulator's sound, which plays faster when the
+    // throttle is up: at 200 % the configured three buffers were 25 ms of real time instead
+    // of 50, and a frame or two that ran late at 120 fps drained the queue, which then
+    // never caught up -- seconds of sound cut to pieces, where SDL and OpenAL, which buffer
+    // more behind their queues, played on. So the count grows with the throttle, keeping
+    // the queue as long in real time as the option says; the buffers stay a frame each,
+    // so the emulator is still paced a frame at a time.
+    //
+    // Above full speed the queue is also never shorter than 100 ms. There the emulator has
+    // less time a frame -- 8.3 ms at 200 %, nearly all of it taken with DLSS NR -- and a
+    // heavy second falls behind: 50 ms still ran dry for a second at a time, where SDL and
+    // OpenAL, with their mixers' buffering behind the queue, did not. At full speed and
+    // below the option alone decides, so the sound's latency there is what it was.
+    {
+        const int buffers = OPTION(kSoundBuffers);
+        const int rate = current_rate > 100 ? current_rate : 100;
+        int count = (buffers * rate + 99) / 100;
+        if (rate > 100)
+            count = std::max(count, (6 * rate + 99) / 100);  // 100 ms of 1/60 s buffers
+        buffer_pending.assign(static_cast<size_t>(count), false);
+    }
+    buffers = (AudioQueueBufferRef *)calloc(buffer_pending.size(), sizeof(AudioQueueBufferRef));
 
-    for (int i = 0; i < OPTION(kSoundBuffers); i++) {
+    for (size_t i = 0; i < buffer_pending.size(); i++) {
         result = AudioQueueAllocateBuffer(audioQueue, soundBufferLen, &buffers[i]);
 
         if (result != noErr) {
+            wxLogError(_("Failed to allocate CoreAudio buffer %d: error %d"), i, (int)result);
             return false;
         }
 
+        // Initialize buffer with silence and set size to 0 (empty, ready for write())
         memset(buffers[i]->mAudioData, 0x00, buffers[i]->mAudioDataBytesCapacity);
-        buffers[i]->mAudioDataByteSize = buffers[i]->mAudioDataBytesCapacity;
-
-        PlaybackBufferReadyCallback(this, audioQueue, buffers[i]);
         buffers[i]->mAudioDataByteSize = 0;
     }
 
+    // Space the queue's buffers evenly in time (SetMacosIoCycle).
+    audio::internal::SetMacosIoCycle(
+        use_default_device ? audio::internal::MacosOutputDevice(wxString()) : device,
+        soundBufferLen / description.mBytesPerFrame, static_cast<UInt32>(description.mSampleRate));
+
+    queued_frames_ = 0;
     result = AudioQueueStart(audioQueue, NULL);
+
+    if (result != noErr) {
+        wxLogError(_("Failed to start CoreAudio queue: error %d"), (int)result);
+        return false;
+    }
 
     return initialized = true;
 }
@@ -479,92 +510,134 @@ void CoreAudioAudio::reset() {
 }
 
 void CoreAudioAudio::setBuffer(uint16_t* finalWave, int length) {
-    AudioQueueBufferRef this_buf = NULL;
-    OSStatus status = 0;
-
-    this_buf = buffers[current_buffer];
-
-    if (this_buf == NULL) {
-        return;
-    }
-
-    // Bounds checking: ensure we don't write past buffer capacity
-    if (this_buf->mAudioDataByteSize + length > this_buf->mAudioDataBytesCapacity) {
-        length = this_buf->mAudioDataBytesCapacity - this_buf->mAudioDataByteSize;
-        if (length <= 0) {
-            return;
+    AudioQueueBufferRef this_buf = nullptr;
+    size_t index = 0;
+    bool enqueue = false;
+    {
+        std::lock_guard<std::mutex> lock(buffer_mutex);
+        index = current_buffer;
+        this_buf = buffers[index];
+        const int available = this_buf->mAudioDataBytesCapacity - this_buf->mAudioDataByteSize;
+        length = std::min(length, available);
+        if (length <= 0) return;
+        memcpy(static_cast<uint8_t*>(this_buf->mAudioData) + this_buf->mAudioDataByteSize,
+               finalWave, length);
+        this_buf->mAudioDataByteSize += length;
+        if (this_buf->mAudioDataByteSize == this_buf->mAudioDataBytesCapacity) {
+            // Register ownership BEFORE enqueue: a fast callback can otherwise
+            // complete before the producer increments its pending-buffer count.
+            buffer_pending[index] = true;
+            ++filled_buffers;
+            current_buffer = (current_buffer + 1) % buffer_pending.size();
+            enqueue = true;
         }
     }
-
-    memcpy((uint8_t *)this_buf->mAudioData + this_buf->mAudioDataByteSize, finalWave, length);
-    this_buf->mAudioDataByteSize += (UInt32)length;
-
-    if (this_buf->mAudioDataByteSize == this_buf->mAudioDataBytesCapacity) {
-        status = AudioQueueCreateTimeline(audioQueue, &timeline);
-        if(status == noErr) {
-            AudioQueueGetCurrentTime(audioQueue, timeline, &starttime, NULL);
-            AudioQueueEnqueueBufferWithParameters(audioQueue, this_buf, 0, NULL, 0, 0, 0, NULL, &starttime, &timestamp);
+    if (enqueue) {
+        // Plain FIFO playback is sufficient. Scheduling at a cached AudioTimeStamp
+        // from the previous-rate queue can put new buffers seconds into the future.
+        const OSStatus status = AudioQueueEnqueueBuffer(audioQueue, this_buf, 0, nullptr);
+        if (status == noErr) {
+            queued_frames_ += static_cast<double>(this_buf->mAudioDataByteSize) /
+                              description.mBytesPerFrame;
         } else {
-            AudioQueueEnqueueBufferWithParameters(audioQueue, this_buf, 0, NULL, 0, 0, 0, NULL, NULL, &timestamp);
+            std::lock_guard<std::mutex> lock(buffer_mutex);
+            if (buffer_pending[index]) {
+                buffer_pending[index] = false;
+                --filled_buffers;
+            }
+            this_buf->mAudioDataByteSize = 0;
+            buffer_ready.notify_one();
         }
     }
 }
 
-void CoreAudioAudio::write(uint16_t* finalWave, int length) {
-    std::size_t samples = length / (description.mBitsPerChannel / 8);
-    std::size_t avail = 0;
+// Whether the queue's clock has run on past the sound it was given: more than two
+// buffers further than everything enqueued since it started.
+bool CoreAudioAudio::queueRanAhead() {
+    AudioTimeStamp now = {};
+    if (AudioQueueGetCurrentTime(audioQueue, nullptr, &now, nullptr) != noErr ||
+        !(now.mFlags & kAudioTimeStampSampleTimeValid))
+        return false;
+    const double buffer_frames =
+        static_cast<double>(soundBufferLen) / description.mBytesPerFrame;
+    return now.mSampleTime > queued_frames_ + 2 * buffer_frames;
+}
 
-    if (!initialized)
-        return;
+// Starts the queue's clock over. Only with no buffer enqueued, so no callback can
+// come late for one.
+void CoreAudioAudio::restartQueue() {
+    AudioQueueStop(audioQueue, TRUE);
+    queued_frames_ = 0;
+    AudioQueueStart(audioQueue, nullptr);
+}
 
-    while ((avail = ((buffers[current_buffer]->mAudioDataBytesCapacity - buffers[current_buffer]->mAudioDataByteSize) / (description.mBitsPerChannel / 8))) < samples)
-    {
-        setBuffer(finalWave, (avail * (description.mBitsPerChannel / 8)));
-
-        finalWave += avail;
-        samples -= avail;
-
-        if (buffers[current_buffer]->mAudioDataByteSize >= buffers[current_buffer]->mAudioDataBytesCapacity) {
-            std::lock_guard<std::mutex> lock(buffer_mutex);
-            current_buffer++;
-            filled_buffers++;
-        }
-
-        if (current_buffer >= OPTION(kSoundBuffers)) {
-            current_buffer = 0;
-        }
-
-        while (true) {
-            {
-                std::lock_guard<std::mutex> lock(buffer_mutex);
-                if (filled_buffers < OPTION(kSoundBuffers)) {
-                    break;
-                }
-            }
-            wxMilliSleep(((soundGetSampleRate() / 60) * 4) / (soundGetSampleRate() >> 7));
-        }
-    }
-
-    setBuffer(finalWave, samples * (description.mBitsPerChannel / 8));
-
-    if (buffers[current_buffer]->mAudioDataByteSize >= buffers[current_buffer]->mAudioDataBytesCapacity) {
-        std::lock_guard<std::mutex> lock(buffer_mutex);
-        current_buffer++;
-        filled_buffers++;
-    }
-
-    if (current_buffer >= OPTION(kSoundBuffers)) {
-        current_buffer = 0;
-    }
-
-    while (true) {
+// Tops the queue up with silence to one buffer short of full: where write() keeps it.
+void CoreAudioAudio::primeSilence() {
+    for (;;) {
+        int room = 0;
         {
             std::lock_guard<std::mutex> lock(buffer_mutex);
-            if (filled_buffers < OPTION(kSoundBuffers)) {
-                break;
-            }
+            if (!buffers || filled_buffers + 1 >= static_cast<int>(buffer_pending.size()) ||
+                buffer_pending[current_buffer])
+                return;
+            const AudioQueueBufferRef buf = buffers[current_buffer];
+            room = static_cast<int>(buf->mAudioDataBytesCapacity - buf->mAudioDataByteSize);
         }
-        wxMilliSleep(((soundGetSampleRate() / 60) * 4) / (soundGetSampleRate() >> 7));
+        if (room <= 0)
+            return;
+        silence_.assign(room / sizeof(uint16_t) + 1, 0);
+        setBuffer(silence_.data(), room);  // fills the buffer, which enqueues it
+    }
+}
+
+void CoreAudioAudio::write(uint16_t* finalWave, int length) {
+    if (!initialized) return;
+
+    // The queue paces the emulator: write() waits while every buffer is pending. When the
+    // emulator has not kept up -- a live window resize, the fullscreen animation, anything
+    // that holds the event loop, or a filter it runs at 30 fps with -- the queue runs dry,
+    // and its clock runs on without it. A buffer enqueued after that is late by all the
+    // time the queue had nothing, and is played short or not at all: it comes back at
+    // once, write() never waits, and the game runs faster than full speed until it has
+    // made up every second it lost. After a minute at 30 fps, switching xBRZ 9x with DLSS
+    // NR down to 6x ran the game at 100 fps for minutes. The gap is in the sound already,
+    // so start the queue's clock over and fill the queue with silence, and the game goes
+    // on at its own rate. Only when the queue has run on past what it was given, though: a
+    // frame or two that ran late is made up by catching up, as it always was.
+    //
+    // Fast-forward, an unthrottled speed and a GBA joybus link are not paced by the
+    // queue, as in the other drivers: write() takes what fits and drops the rest, and
+    // the emulator runs on. Waiting here held a fast-forward to the queue's rate, the
+    // nine frames in ten it skips included: 5 fps on the screen and no faster.
+    const bool paced = !coreOptions.speedup && coreOptions.throttle && !gba_joybus_active;
+    bool drained;
+    {
+        std::lock_guard<std::mutex> lock(buffer_mutex);
+        drained = filled_buffers == 0;
+    }
+    if (drained && paced && queueRanAhead()) {
+        restartQueue();
+        primeSilence();
+    }
+    auto* source = reinterpret_cast<uint8_t*>(finalWave);
+    while (length > 0) {
+        int chunk = 0;
+        {
+            std::unique_lock<std::mutex> lock(buffer_mutex);
+            if (!paced && buffer_pending[current_buffer])
+                return;
+            buffer_ready.wait(lock, [this] {
+                return !initialized || !buffer_pending[current_buffer];
+            });
+            if (!initialized) return;
+            const auto buffer = buffers[current_buffer];
+            chunk = std::min(length, static_cast<int>(
+                buffer->mAudioDataBytesCapacity - buffer->mAudioDataByteSize));
+        }
+        if (chunk <= 0) return;
+        setBuffer(reinterpret_cast<uint16_t*>(source), chunk);
+        source += chunk;
+        length -= chunk;
     }
 }
 

@@ -1,6 +1,7 @@
 #include "core/gb/gbMemory.h"
 
 #include <cstdint>
+#include <cstring>
 
 #include "core/base/port.h"
 #include "core/base/sizes.h"
@@ -21,136 +22,84 @@ mapperMBC1 gbDataMBC1 = {
     0 // Rom Bank 0 remapping
 };
 
+// Real MBC1 register model (verified by mooneye emulator-only/mbc1):
+//
+//   BANK1 (5 bits) — $2000-$3FFF. A value of 0 selects 1 (the check is
+//                    done on the full 5-bit register).
+//   BANK2 (2 bits) — $4000-$5FFF.
+//   MODE  (1 bit)  — $6000-$7FFF.
+//
+//   $4000-$7FFF always maps ROM bank (BANK2 << 5) | BANK1 — BANK2
+//   contributes in BOTH modes.
+//   $0000-$3FFF maps bank 0 in mode 0 and (BANK2 << 5) in mode 1.
+//   RAM maps bank 0 in mode 0 and BANK2 in mode 1.
+//
+// MBC1M multicarts (8 Mbit, detected by a second Nintendo logo in bank
+// $10) only wire 4 bits of BANK1, with BANK2 shifted left by 4.
+//
+// gbDataMBC1 field mapping: mapperROMBank = BANK1, mapperROMHighAddress
+// = BANK2, mapperMemoryModel = MODE, mapperRomBank0Remapping = 3 for a
+// detected MBC1M multicart (value kept for save-state compatibility).
+static void memoryUpdateMBC1Mapping()
+{
+    const bool multicart = (gbDataMBC1.mapperRomBank0Remapping == 3);
+    const int upper_shift = multicart ? 4 : 5;
+    const int bank1_mask = multicart ? 0x0f : 0x1f;
+
+    // The zero-adjust looks at the full 5-bit register, then the
+    // multicart truncates to the wired 4 bits (so writing $10 to a
+    // multicart's BANK1 really selects bank 0 within the game).
+    int bank1 = gbDataMBC1.mapperROMBank & 0x1f;
+    if (bank1 == 0)
+        bank1 = 1;
+    bank1 &= bank1_mask;
+
+    const int bank_upper = (gbDataMBC1.mapperROMHighAddress & 3) << upper_shift;
+
+    int tmpAddress = ((bank_upper | bank1) << 14) & (int)g_gbCartData.rom_mask();
+    gbMemoryMap[0x04] = &gbRom[tmpAddress];
+    gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
+    gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
+    gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
+
+    tmpAddress = gbDataMBC1.mapperMemoryModel == 1
+                     ? (bank_upper << 14) & (int)g_gbCartData.rom_mask()
+                     : 0;
+    gbMemoryMap[0x00] = &gbRom[tmpAddress];
+    gbMemoryMap[0x01] = &gbRom[tmpAddress + 0x1000];
+    gbMemoryMap[0x02] = &gbRom[tmpAddress + 0x2000];
+    gbMemoryMap[0x03] = &gbRom[tmpAddress + 0x3000];
+
+    if (g_gbCartData.HasRam()) {
+        const int ram_bank = gbDataMBC1.mapperMemoryModel == 1
+                                 ? (gbDataMBC1.mapperROMHighAddress & 3)
+                                 : 0;
+        const int ram_address = (ram_bank << 13) & (int)g_gbCartData.ram_mask();
+        gbDataMBC1.mapperRAMBank = ram_bank;
+        gbDataMBC1.mapperRAMAddress = ram_address;
+        gbMemoryMap[0x0a] = &gbRam[ram_address];
+        gbMemoryMap[0x0b] = &gbRam[ram_address + 0x1000];
+    }
+}
+
 // MBC1 ROM write registers
 void mapperMBC1ROM(uint16_t address, uint8_t value)
 {
-    int tmpAddress = 0;
-
     switch (address & 0x6000) {
     case 0x0000: // RAM enable register
-        gbDataMBC1.mapperRAMEnable = ((value & 0x0a) == 0x0a ? 1 : 0);
+        gbDataMBC1.mapperRAMEnable = ((value & 0x0f) == 0x0a ? 1 : 0);
         break;
-    case 0x2000: // ROM bank select
-        //    value = value & 0x1f;
-        if ((value == 1) && (address == 0x2100))
-            gbDataMBC1.mapperRomBank0Remapping = 1;
-
-        if ((value & 0x1f) == 0)
-            value += 1;
-        if (value == gbDataMBC1.mapperROMBank)
-            break;
-
-        tmpAddress = value << 14;
-
-        // check current model
-        if (gbDataMBC1.mapperRomBank0Remapping == 3) {
-            tmpAddress = (value & 0xf) << 14;
-            tmpAddress |= (gbDataMBC1.mapperROMHighAddress & 3) << 18;
-        } else if (gbDataMBC1.mapperMemoryModel == 0) {
-            // model is 16/8, so we have a high address in use
-            tmpAddress |= (gbDataMBC1.mapperROMHighAddress & 3) << 19;
-        }
-
-        tmpAddress &= g_gbCartData.rom_mask();
-        gbDataMBC1.mapperROMBank = value;
-        gbMemoryMap[0x04] = &gbRom[tmpAddress];
-        gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-        gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-        gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
+    case 0x2000: // BANK1
+        gbDataMBC1.mapperROMBank = value & 0x1f;
+        memoryUpdateMBC1Mapping();
         break;
-    case 0x4000: // RAM bank select
-        if (gbDataMBC1.mapperMemoryModel == 1) {
-            if (!g_gbCartData.HasRam()) {
-                if (gbDataMBC1.mapperRomBank0Remapping == 3) {
-                    gbDataMBC1.mapperROMHighAddress = value & 0x03;
-                    tmpAddress = (gbDataMBC1.mapperROMHighAddress) << 18;
-                    tmpAddress &= g_gbCartData.rom_mask();
-                    gbMemoryMap[0x00] = &gbRom[tmpAddress];
-                    gbMemoryMap[0x01] = &gbRom[tmpAddress + 0x1000];
-                    gbMemoryMap[0x02] = &gbRom[tmpAddress + 0x2000];
-                    gbMemoryMap[0x03] = &gbRom[tmpAddress + 0x3000];
-                    gbMemoryMap[0x04] = &gbRom[tmpAddress + 0x4000];
-                    gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x5000];
-                    gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x6000];
-                    gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x7000];
-                } else
-                    gbDataMBC1.mapperRomBank0Remapping = 0;
-            }
-            // 4/32 model, RAM bank switching provided
-            value = value & 0x03;
-            if (value == gbDataMBC1.mapperRAMBank)
-                break;
-            tmpAddress = value << 13;
-            tmpAddress &= g_gbCartData.ram_mask();
-            if (g_gbCartData.HasRam()) {
-                gbMemoryMap[0x0a] = &gbRam[tmpAddress];
-                gbMemoryMap[0x0b] = &gbRam[tmpAddress + 0x1000];
-            }
-            gbDataMBC1.mapperRAMBank = value;
-            gbDataMBC1.mapperRAMAddress = tmpAddress;
-
-            if (gbDataMBC1.mapperRomBank0Remapping != 3)
-                gbDataMBC1.mapperROMHighAddress = 0;
-        } else {
-            // 16/8, set the high address
-            gbDataMBC1.mapperROMHighAddress = value & 0x03;
-            tmpAddress = gbDataMBC1.mapperROMBank << 14;
-            tmpAddress |= (gbDataMBC1.mapperROMHighAddress) << 19;
-            tmpAddress &= g_gbCartData.rom_mask();
-            gbMemoryMap[0x04] = &gbRom[tmpAddress];
-            gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-            gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-            gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
-            if (g_gbCartData.HasRam()) {
-                gbMemoryMap[0x0a] = &gbRam[0];
-                gbMemoryMap[0x0b] = &gbRam[0x1000];
-            }
-
-            gbDataMBC1.mapperRAMBank = 0;
-        }
+    case 0x4000: // BANK2
+        gbDataMBC1.mapperROMHighAddress = value & 0x03;
+        memoryUpdateMBC1Mapping();
         break;
-    case 0x6000: // memory model select
+    case 0x6000: // MODE
         gbDataMBC1.mapperMemoryModel = value & 1;
-
-        if (gbDataMBC1.mapperMemoryModel == 1) {
-            // 4/32 model, RAM bank switching provided
-
-            value = gbDataMBC1.mapperRAMBank & 0x03;
-            tmpAddress = value << 13;
-            tmpAddress &= g_gbCartData.ram_mask();
-            if (g_gbCartData.HasRam()) {
-                gbMemoryMap[0x0a] = &gbRam[gbDataMBC1.mapperRAMAddress];
-                gbMemoryMap[0x0b] = &gbRam[gbDataMBC1.mapperRAMAddress + 0x1000];
-                gbDataMBC1.mapperRomBank0Remapping = 0;
-            } else
-                gbDataMBC1.mapperRomBank0Remapping |= 2;
-
-            gbDataMBC1.mapperRAMBank = value;
-            gbDataMBC1.mapperRAMAddress = tmpAddress;
-
-            tmpAddress = gbDataMBC1.mapperROMBank << 14;
-
-            tmpAddress &= g_gbCartData.rom_mask();
-            gbMemoryMap[0x04] = &gbRom[tmpAddress];
-            gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-            gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-            gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
-
-        } else {
-            // 16/8, set the high address
-
-            tmpAddress = gbDataMBC1.mapperROMBank << 14;
-            tmpAddress |= (gbDataMBC1.mapperROMHighAddress) << 19;
-            tmpAddress &= g_gbCartData.rom_mask();
-            gbMemoryMap[0x04] = &gbRom[tmpAddress];
-            gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-            gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-            gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
-            if (g_gbCartData.HasRam()) {
-                gbMemoryMap[0x0a] = &gbRam[0];
-                gbMemoryMap[0x0b] = &gbRam[0x1000];
-            }
-        }
+        memoryUpdateMBC1Mapping();
         break;
     }
 }
@@ -170,7 +119,7 @@ void mapperMBC1RAM(uint16_t address, uint8_t value)
 uint8_t mapperMBC1ReadRAM(uint16_t address)
 {
 
-    if (gbDataMBC1.mapperRAMEnable)
+    if (gbDataMBC1.mapperRAMEnable && g_gbCartData.HasRam())
         return gbMemoryMap[address >> 12][address & 0x0fff];
 
     return 0xff;
@@ -178,44 +127,17 @@ uint8_t mapperMBC1ReadRAM(uint16_t address)
 
 void memoryUpdateMapMBC1()
 {
-    int tmpAddress = gbDataMBC1.mapperROMBank << 14;
+    memoryUpdateMBC1Mapping();
+}
 
-    // check current model
-    if (gbDataMBC1.mapperRomBank0Remapping == 3) {
-        tmpAddress = (gbDataMBC1.mapperROMHighAddress & 3) << 18;
-        tmpAddress &= g_gbCartData.rom_mask();
-        gbMemoryMap[0x00] = &gbRom[tmpAddress];
-        gbMemoryMap[0x01] = &gbRom[tmpAddress + 0x1000];
-        gbMemoryMap[0x02] = &gbRom[tmpAddress + 0x2000];
-        gbMemoryMap[0x03] = &gbRom[tmpAddress + 0x3000];
-
-        tmpAddress |= (gbDataMBC1.mapperROMBank & 0xf) << 14;
-        gbMemoryMap[0x04] = &gbRom[tmpAddress];
-        gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-        gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-        gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
-    } else {
-        if (gbDataMBC1.mapperMemoryModel == 0) {
-            // model is 16/8, so we have a high address in use
-            tmpAddress |= (gbDataMBC1.mapperROMHighAddress & 3) << 19;
-        }
-
-        tmpAddress &= g_gbCartData.rom_mask();
-        gbMemoryMap[0x04] = &gbRom[tmpAddress];
-        gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-        gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-        gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
-    }
-
-    if (g_gbCartData.HasRam()) {
-        if (gbDataMBC1.mapperMemoryModel == 1) {
-            gbMemoryMap[0x0a] = &gbRam[gbDataMBC1.mapperRAMAddress];
-            gbMemoryMap[0x0b] = &gbRam[gbDataMBC1.mapperRAMAddress + 0x1000];
-        } else {
-            gbMemoryMap[0x0a] = &gbRam[0];
-            gbMemoryMap[0x0b] = &gbRam[0x1000];
-        }
-    }
+// MBC1M multicart detection: 8 Mbit ROM with a second Nintendo logo in
+// bank $10 (each 2 Mbit sub-game carries its own header). Called from
+// gbReset() when the cartridge uses MBC1.
+bool gbIsMBC1Multicart()
+{
+    if (gbRom == nullptr || g_gbCartData.rom_size() != 0x100000)
+        return false;
+    return memcmp(&gbRom[0x0104], &gbRom[0x40104], 0x30) == 0;
 }
 
 mapperMBC2 gbDataMBC2 = {
@@ -223,47 +145,74 @@ mapperMBC2 gbDataMBC2 = {
     1 // ROM bank
 };
 
-// MBC2 ROM write registers
+// MBC2 ROM write registers.
+// Per Pan Docs: writes anywhere in $0000-$3FFF dispatch on bit 8 of
+// the address (NOT the upper bits) — bit 8 == 0 enables/disables RAM,
+// bit 8 == 1 selects the ROM bank. Writes to $4000-$7FFF have no
+// MBC2 effect.
 void mapperMBC2ROM(uint16_t address, uint8_t value)
 {
-    switch (address & 0x6000) {
-    case 0x0000: // RAM enable
-        if (!(address & 0x0100)) {
-            gbDataMBC2.mapperRAMEnable = (value & 0x0f) == 0x0a;
+    if (address >= 0x4000)
+        return;
+
+    if (address & 0x0100) {
+        // ROM bank select (bit 8 == 1, anywhere in $0000-$3FFF)
+        value &= 0x0f;
+
+        if (value == 0)
+            value = 1;
+        if (gbDataMBC2.mapperROMBank != value) {
+            gbDataMBC2.mapperROMBank = value;
+
+            int tmpAddress = value << 14;
+
+            tmpAddress &= g_gbCartData.rom_mask();
+
+            gbMemoryMap[0x04] = &gbRom[tmpAddress];
+            gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
+            gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
+            gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
         }
-        break;
-    case 0x2000: // ROM bank select
-        if (address & 0x0100) {
-            value &= 0x0f;
-
-            if (value == 0)
-                value = 1;
-            if (gbDataMBC2.mapperROMBank != value) {
-                gbDataMBC2.mapperROMBank = value;
-
-                int tmpAddress = value << 14;
-
-                tmpAddress &= g_gbCartData.rom_mask();
-
-                gbMemoryMap[0x04] = &gbRom[tmpAddress];
-                gbMemoryMap[0x05] = &gbRom[tmpAddress + 0x1000];
-                gbMemoryMap[0x06] = &gbRom[tmpAddress + 0x2000];
-                gbMemoryMap[0x07] = &gbRom[tmpAddress + 0x3000];
-            }
-        }
-        break;
+    } else {
+        // RAM enable (bit 8 == 0, anywhere in $0000-$3FFF)
+        gbDataMBC2.mapperRAMEnable = (value & 0x0f) == 0x0a;
     }
 }
 
-// MBC2 RAM write
+// MBC2 RAM write.
+// MBC2 has 512 × 4-bit internal RAM at $A000-$A1FF, mirrored every
+// 512 bytes through $BFFF. Only the LOW 4 bits of the value matter;
+// the canonical byte is stored as `0xF0 | (value & 0x0F)` so reads
+// through `mapperMBC2ReadRAM` return $Fn directly.
 void mapperMBC2RAM(uint16_t address, uint8_t value)
 {
-    if (gbDataMBC2.mapperRAMEnable) {
-        if (g_gbCartData.HasRam() && address < 0xa200) {
-            gbMemoryMap[address >> 12][address & 0x0fff] = value;
-            systemSaveUpdateCounter = SYSTEM_SAVE_UPDATED;
-        }
-    }
+    if (!gbDataMBC2.mapperRAMEnable)
+        return;
+    if (!g_gbCartData.HasRam())
+        return;
+    if (address < 0xa000 || address > 0xbfff)
+        return;
+
+    uint16_t offset = (uint16_t)(address & 0x01ff);
+    gbMemoryMap[0x0a][offset] = (uint8_t)(0xf0 | (value & 0x0f));
+    systemSaveUpdateCounter = SYSTEM_SAVE_UPDATED;
+}
+
+// MBC2 RAM read.
+// Real DMG with RAM-enable cleared returns $FF for any read in the
+// $A000-$BFFF range. With RAM enabled, reads return the canonical
+// 512-byte block at $A000-$A1FF mirrored every 512 bytes. The default
+// read path (`address <= 0xa000 + ram_mask`) caps at $A1FF for the
+// 512-byte ram_mask, so we need a custom hook to return the mirrored
+// value across the full $A000-$BFFF range.
+uint8_t mapperMBC2ReadRAM(uint16_t address)
+{
+    if (!gbDataMBC2.mapperRAMEnable)
+        return 0xff;
+    if (address < 0xa000 || address > 0xbfff)
+        return 0xff;
+    uint16_t offset = (uint16_t)(address & 0x01ff);
+    return gbMemoryMap[0x0a][offset];
 }
 
 void memoryUpdateMapMBC2()
@@ -295,15 +244,32 @@ mapperMBC3 gbDataMBC3 = {
     0, // timer latched hours
     0, // timer latched days
     0, // timer latched control
-    {0}  // last time
+    {(time_t)-1}  // last time
 };
 
 void memoryUpdateMBC3Clock()
 {
+    // Check halt bit (bit 6)
+    if (gbDataMBC3.mapperControl & 0x40) {
+        return;
+    }
     time_t now = time(NULL);
+
+    // Halt (0=Active, 1=Stop Timer)
+    if (gbDataMBC3.mapperControl & 0x40) {
+        return;
+    }
+
+    // mapperLastTime should have already been initialize on init or reset on first run
+    if (gbDataMBC3.mapperLastTime == now) {
+        return;
+    }
+
     time_t diff = now - gbDataMBC3.mapperLastTime;
+    gbDataMBC3.mapperLastTime = now;
+
     if (diff > 0) {
-        // update the clock according to the last update time
+        // Update seconds
         gbDataMBC3.mapperSeconds += (int)(diff % 60);
         if (gbDataMBC3.mapperSeconds > 59) {
             gbDataMBC3.mapperSeconds -= 60;
@@ -311,7 +277,6 @@ void memoryUpdateMBC3Clock()
         }
 
         diff /= 60;
-
         gbDataMBC3.mapperMinutes += (int)(diff % 60);
         if (gbDataMBC3.mapperMinutes > 59) {
             gbDataMBC3.mapperMinutes -= 60;
@@ -319,24 +284,28 @@ void memoryUpdateMBC3Clock()
         }
 
         diff /= 60;
-
         gbDataMBC3.mapperHours += (int)(diff % 24);
         if (gbDataMBC3.mapperHours > 23) {
             gbDataMBC3.mapperHours -= 24;
             gbDataMBC3.mapperDays++;
         }
-        diff /= 24;
 
+        diff /= 24;
         gbDataMBC3.mapperDays += (int)(diff & 0xffffffff);
         if (gbDataMBC3.mapperDays > 255) {
+            // Preserve halt/overflow, clear unused bits, and set high-day bit (bit 0)
+            gbDataMBC3.mapperControl = (gbDataMBC3.mapperControl & 0xC1) | 0x01;
+
             if (gbDataMBC3.mapperDays > 511) {
+                // Wrap day counter to 9-bit range and set overflow flag (bit 7)
                 gbDataMBC3.mapperDays %= 512;
-                gbDataMBC3.mapperControl |= 0x80;
+                gbDataMBC3.mapperControl |= 0x80; // Set overflow bit
+                gbDataMBC3.mapperControl &= 0xC0; // Preserve only overflow + halt, clear others
             }
-            gbDataMBC3.mapperControl = (gbDataMBC3.mapperControl & 0xfe) | (gbDataMBC3.mapperDays > 255 ? 1 : 0);
+        } else {
+            gbDataMBC3.mapperControl &= ~0x01; // clear high-day bit
         }
     }
-    gbDataMBC3.mapperLastTime = now;
 }
 
 // MBC3 ROM write registers
@@ -346,7 +315,7 @@ void mapperMBC3ROM(uint16_t address, uint8_t value)
 
     switch (address & 0x6000) {
     case 0x0000: // RAM enable register
-        gbDataMBC3.mapperRAMEnable = ((value & 0x0a) == 0x0a ? 1 : 0);
+        gbDataMBC3.mapperRAMEnable = ((value & 0x0f) == 0x0a ? 1 : 0);
         break;
     case 0x2000: { // ROM bank select
         if (g_gbCartData.rom_size() != k4MiB)
@@ -395,8 +364,9 @@ void mapperMBC3ROM(uint16_t address, uint8_t value)
                 gbDataMBC3.mapperLSeconds = gbDataMBC3.mapperSeconds;
                 gbDataMBC3.mapperLMinutes = gbDataMBC3.mapperMinutes;
                 gbDataMBC3.mapperLHours = gbDataMBC3.mapperHours;
-                gbDataMBC3.mapperLDays = gbDataMBC3.mapperDays;
-                gbDataMBC3.mapperLControl = gbDataMBC3.mapperControl;
+                gbDataMBC3.mapperLDays = gbDataMBC3.mapperDays & 0xFF;
+                gbDataMBC3.mapperLControl = ((gbDataMBC3.mapperDays >> 8) & 0x01)
+                                           | (gbDataMBC3.mapperControl & 0xC0);
             }
             if (value == 0x00 || value == 0x01)
                 gbDataMBC3.mapperClockLatch = value;
@@ -415,25 +385,39 @@ void mapperMBC3RAM(uint16_t address, uint8_t value)
                 systemSaveUpdateCounter = SYSTEM_SAVE_UPDATED;
             }
         } else if (g_gbCartData.has_rtc()) {
-            time(&gbDataMBC3.mapperLastTime);
             switch (gbDataMBC3.mapperClockRegister) {
             case 0x08:
-                gbDataMBC3.mapperSeconds = value;
+                if (value >= 60) {
+                    log("RTC: write to seconds register with undefined bits: 0x%02X (valid range: 0-59)\n", value);
+                }
+                gbDataMBC3.mapperSeconds = value % 60;
                 break;
             case 0x09:
-                gbDataMBC3.mapperMinutes = value;
+                if (value >= 60) {
+                    log("RTC: write to minutes register with undefined bits: 0x%02X (valid range: 0-59)\n", value);
+                }
+                gbDataMBC3.mapperMinutes = value % 60;
                 break;
             case 0x0a:
-                gbDataMBC3.mapperHours = value;
+                if (value >= 24) {
+                    log("RTC: write to hours register with undefined bits: 0x%02X (valid range: 0-23)\n", value);
+                }
+                gbDataMBC3.mapperHours = value % 24;
                 break;
             case 0x0b:
-                gbDataMBC3.mapperDays = value;
+                gbDataMBC3.mapperDays = (gbDataMBC3.mapperDays & 0x100) | value;
                 break;
             case 0x0c:
-                if (gbDataMBC3.mapperControl & 0x80)
-                    gbDataMBC3.mapperControl = 0x80 | value;
-                else
-                    gbDataMBC3.mapperControl = value;
+                // Allow writing bits 0, 6, and 7 (day high bit, halt, overflow)
+                if (value & 0x3E) {
+                    log("RTC: write to control register with undefined bits: 0x%02X (defined bits: 0, 6, 7)\n", value);
+                }
+                gbDataMBC3.mapperControl = value & 0xC1;
+                if (value & 0x01) {
+                    gbDataMBC3.mapperDays |= 0x100;
+                } else {
+                    gbDataMBC3.mapperDays &= ~0x100;
+                }
                 break;
             }
         }
@@ -443,26 +427,63 @@ void mapperMBC3RAM(uint16_t address, uint8_t value)
 // MBC3 read RAM
 uint8_t mapperMBC3ReadRAM(uint16_t address)
 {
+#ifdef DEBUG
+    static int prevLControl = -1;
+
+    bool valueChanged = false;
+    uint8_t currentValue = 0;
+#endif
+
     if (gbDataMBC3.mapperRAMEnable) {
         if (gbDataMBC3.mapperRAMBank >= 0) {
             return gbMemoryMap[address >> 12][address & 0x0fff];
-        } else if (g_gbCartData.has_rtc()) {
+        }
+        else if (g_gbCartData.has_rtc()) {
             switch (gbDataMBC3.mapperClockRegister) {
+#ifdef DEBUG
             case 0x08:
                 return (uint8_t)(gbDataMBC3.mapperLSeconds);
-                break;
             case 0x09:
                 return (uint8_t)(gbDataMBC3.mapperLMinutes);
-                break;
             case 0x0a:
                 return (uint8_t)(gbDataMBC3.mapperLHours);
-                break;
             case 0x0b:
                 return (uint8_t)(gbDataMBC3.mapperLDays);
+            case 0x0c:
+                currentValue = (uint8_t)(gbDataMBC3.mapperLControl);
+                if (currentValue != prevLControl) {
+                    valueChanged = true;
+                }
                 break;
+#else
+            case 0x08:
+                return (uint8_t)(gbDataMBC3.mapperLSeconds);
+            case 0x09:
+                return (uint8_t)(gbDataMBC3.mapperLMinutes);
+            case 0x0a:
+                return (uint8_t)(gbDataMBC3.mapperLHours);
+            case 0x0b:
+                return (uint8_t)(gbDataMBC3.mapperLDays & 0xFF);
             case 0x0c:
                 return (uint8_t)(gbDataMBC3.mapperLControl);
+#endif
             }
+
+#ifdef DEBUG
+            if (valueChanged) {
+                printf("--- RTC Update ---\n");
+                printf("Seconds: %d\n", (uint8_t)gbDataMBC3.mapperLSeconds);
+                printf("Minutes: %d\n", (uint8_t)gbDataMBC3.mapperLMinutes);
+                printf("Hours:   %d\n", (uint8_t)gbDataMBC3.mapperLHours);
+                printf("Days:    %d\n", (uint8_t)(gbDataMBC3.mapperLDays & 0xFF));
+                printf("Control: 0x%02X\n", (uint8_t)gbDataMBC3.mapperLControl);
+
+                prevLControl = (uint8_t)gbDataMBC3.mapperLControl;
+            }
+
+            return currentValue;
+
+#endif
         }
     }
 
@@ -504,7 +525,7 @@ void mapperMBC5ROM(uint16_t address, uint8_t value)
 
     switch (address & 0x6000) {
     case 0x0000: // RAM enable register
-        gbDataMBC5.mapperRAMEnable = ((value & 0x0a) == 0x0a ? 1 : 0);
+        gbDataMBC5.mapperRAMEnable = ((value & 0x0f) == 0x0a ? 1 : 0);
         break;
     case 0x2000: // ROM bank select
 
@@ -855,7 +876,7 @@ void mapperHuC1ROM(uint16_t address, uint8_t value)
 
     switch (address & 0x6000) {
     case 0x0000: // RAM enable register
-        gbDataHuC1.mapperRAMEnable = ((value & 0x0a) == 0x0a ? 1 : 0);
+        gbDataHuC1.mapperRAMEnable = ((value & 0x0f) == 0x0a ? 1 : 0);
         break;
     case 0x2000: // ROM bank select
         value = value & 0x3f;
@@ -1399,7 +1420,7 @@ void mapperTAMA5RAM(uint16_t address, uint8_t value)
         } break;
         case 1: // 'Commands' Register
         {
-            gbDataTAMA5.mapperCommandNumber = value;
+            gbDataTAMA5.mapperCommandNumber = value & 0x0f;
             gbMemoryMap[0xa][1] = value;
 
             // This should be only a 'is the flashrom ready ?' command.
@@ -1421,9 +1442,9 @@ void mapperTAMA5RAM(uint16_t address, uint8_t value)
                 if ((value & 0x0e) == 0x0c) {
                     gbDataTAMA5.mapperRamByteSelect = gbDataTAMA5.mapperCommands[6] | (gbDataTAMA5.mapperCommands[7] << 4);
 
-                    uint8_t byte = gbTAMA5ram[gbDataTAMA5.mapperRamByteSelect];
+                    uint8_t b = gbTAMA5ram[gbDataTAMA5.mapperRamByteSelect];
 
-                    gbMemoryMap[0xa][0] = (value & 1) ? byte >> 4 : byte & 0x0f;
+                    gbMemoryMap[0xa][0] = (value & 1) ? b >> 4 : b & 0x0f;
 
                     gbDataTAMA5.mapperCommands[0x0f] = 0;
                 }
@@ -1485,7 +1506,7 @@ void mapperMMM01ROM(uint16_t address, uint8_t value)
 
     switch (address & 0x6000) {
     case 0x0000: // RAM enable register
-        gbDataMMM01.mapperRAMEnable = ((value & 0x0a) == 0x0a ? 1 : 0);
+        gbDataMMM01.mapperRAMEnable = ((value & 0x0f) == 0x0a ? 1 : 0);
         break;
     case 0x2000: // ROM bank select
         //    value = value & 0x1f;
@@ -1561,6 +1582,19 @@ void mapperMMM01RAM(uint16_t address, uint8_t value)
 
 void memoryUpdateMapMMM01()
 {
+    // These values are restored verbatim from save states. Normalize the
+    // register fields before using them in shifts or host pointer arithmetic,
+    // and rebuild the derived RAM address instead of trusting its serialized
+    // value.
+    gbDataMMM01.mapperRAMEnable = gbDataMMM01.mapperRAMEnable == 1;
+    gbDataMMM01.mapperROMBank &= 0xff;
+    if (gbDataMMM01.mapperROMBank == 0)
+        gbDataMMM01.mapperROMBank = 1;
+    gbDataMMM01.mapperRAMBank &= 0x03;
+    gbDataMMM01.mapperMemoryModel = gbDataMMM01.mapperMemoryModel == 1;
+    gbDataMMM01.mapperROMHighAddress &= 0x03;
+    gbDataMMM01.mapperRomBank0Remapping &= 0xff;
+
     int tmpAddress = gbDataMMM01.mapperROMBank << 14;
 
     // check current model
@@ -1583,8 +1617,11 @@ void memoryUpdateMapMMM01()
     gbMemoryMap[0x03] = &gbRom[tmpAddress + 0x3000];
 
     if (g_gbCartData.HasRam()) {
-        gbMemoryMap[0x0a] = &gbRam[gbDataMMM01.mapperRAMAddress];
-        gbMemoryMap[0x0b] = &gbRam[gbDataMMM01.mapperRAMAddress + 0x1000];
+        const int ramAddress = (gbDataMMM01.mapperRAMBank << 13) &
+                               (int)g_gbCartData.ram_mask();
+        gbDataMMM01.mapperRAMAddress = ramAddress;
+        gbMemoryMap[0x0a] = &gbRam[ramAddress];
+        gbMemoryMap[0x0b] = &gbRam[ramAddress + 0x1000];
     }
 }
 

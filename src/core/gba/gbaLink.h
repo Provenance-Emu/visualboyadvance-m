@@ -13,6 +13,18 @@ extern uint16_t IP_LINK_PORT;
 extern std::string IP_LINK_BIND_ADDRESS;
 
 /**
+ * Directory used to hold the on-disk state of the IPC (same-machine) link.
+ *
+ * On Android this is the whole shared mapping (Bionic has no POSIX shared
+ * memory to name, so the segment has to be a file somewhere every instance
+ * can reach). On other POSIX systems it holds the flock(2) liveness/init
+ * lock files that pair with the named shm/semaphores. Leave it empty to let
+ * the core pick a location ($VBAM_LINK_DIR, then a world-reachable default);
+ * set it before InitLink() to override.
+ */
+extern std::string LOCAL_LINK_DIR;
+
+/**
  * Link modes to be passed to InitLink
  */
 enum LinkMode {
@@ -58,6 +70,20 @@ extern ConnectionState ConnectLinkUpdate(char* const message, size_t size);
 extern LinkMode GetLinkMode();
 
 /**
+ * Is a network session that dropped reconnecting? The client connects to the
+ * server again and the server waits for its players, from
+ * CheckLinkConnection(), until CloseLink(); GetLinkMode() meanwhile says
+ * LINK_DISCONNECTED, as the games run unlinked.
+ */
+extern bool IsLinkReconnecting();
+
+/**
+ * The mode of the open link session: GetLinkMode(), or while the session
+ * reconnects, the mode it reconnects in.
+ */
+extern LinkMode GetOpenLinkMode();
+
+/**
  * Is this instance going to host a LAN link server?
  *
  * @param enabled Server mode
@@ -91,15 +117,17 @@ extern bool SetLinkServerHost(const char* host);
 extern bool GetLinkServerHost(char* const host, size_t size);
 
 /**
- * Set the value in milliseconds of the timeout after which a connection is
- * deemed lost.
+ * Set the value in milliseconds of the link's peer waits (500 by default;
+ * for tests).
  *
  * @param value timeout
  */
 extern void SetLinkTimeout(int value);
 
 /**
- * Verify that the link between the emulators is still active
+ * Verify that the link between the emulators is still active, and drive the
+ * reconnect of a dropped network session (call once a frame while
+ * GetOpenLinkMode() is not LINK_DISCONNECTED)
  */
 extern void CheckLinkConnection();
 
@@ -121,6 +149,13 @@ extern int GetLinkPlayerId();
  * @param siocnt the value of SIOCNT to be written
  */
 extern void StartLink(uint16_t siocnt);
+// True when the active link driver itself drives the Normal-mode transfer
+// this SIOCNT write starts (currently only the wireless adapter in
+// Normal-32, whose emulated adapter is the far end). The caller skips the
+// stand-alone cycle-accurate completion event in that case; every other
+// configuration -- no driver, cable drivers, RFU in Normal-8 -- behaves as
+// a dangling cable and takes the stand-alone path.
+extern bool LinkOwnsNormalSio(uint16_t siocnt);
 
 /**
  * Start a general purpose link transfer
@@ -138,6 +173,47 @@ extern void LinkUpdate(int);
  * Clean up IPC shared memory
  */
 extern void CleanLocalLink();
+
+/**
+ * What a link observer sees of one GBA's side of a cable session: the
+ * game's writes to the link registers, and each transfer the link
+ * completes. `clock` is the emulated time in cycles that LinkUpdate() has
+ * been given since the observer was set (the core reports time to the link
+ * only through LinkUpdate(), so a write lands at the clock of the last
+ * update before it). For the link tests' capture and replay
+ * (src/core/test/emerald_link_runner.cpp); no frontend sets one.
+ */
+enum LinkObservedKind {
+    LINK_OBSERVED_WRITE,  // addr: COMM_SIOCNT, COMM_SIODATA8 or COMM_RCNT
+    LINK_OBSERVED_COMMIT, // value: SIOCNT; multi: SIOMULTI0-3
+    // Game Boy link (gbStartLink / gbLinkUpdate): value is the byte sent,
+    // multi[0] the byte received; for an exchange, addr is 1 when the peer
+    // answered and 0 when the link timed out. The GB core gives the link no
+    // time, so `clock` stays 0: an observer keeps its own.
+    LINK_OBSERVED_GB_EXCHANGE, // this side clocked the byte (internal clock)
+    LINK_OBSERVED_GB_RECEIVE,  // the peer clocked it (external clock)
+};
+struct LinkObservation {
+    LinkObservedKind kind;
+    uint64_t clock;
+    uint16_t addr;
+    uint16_t value;
+    uint16_t multi[4];
+};
+typedef void (*LinkObserver)(const LinkObservation& event);
+// nullptr stops observing; setting one also restarts the clock at 0.
+extern void SetLinkObserver(LinkObserver observer);
+extern uint64_t GetLinkObserverClock();
+// The core reports SIODATA8 writes here (StartLink and StartGPLink see the
+// other two registers themselves).
+extern void LinkObserveWrite(uint16_t addr, uint16_t value);
+
+/**
+ * For the link tests: how many of the socket link's connected sockets there
+ * are, and how many of them send without Nagle's delay (TCP_NODELAY), which
+ * every one must: the link's frames are tiny and a reply waits on each.
+ */
+extern void GetLinkSocketNoDelay(int* sockets, int* nodelay);
 
 /**
  * Append the current VBA ID to a filemane
@@ -192,6 +268,6 @@ extern void gbInitLinkIPC();
 extern uint8_t gbStartLinkIPC(uint8_t b);
 extern uint16_t gbLinkUpdateIPC(uint8_t b, int gbSerialOn);
 
-extern void BootLink(int m_type, const char* host, int timeout, bool m_hacks, int m_numplayers);
+extern void BootLink(int m_type, const char* host, bool m_hacks, int m_numplayers);
 
 #endif // VBAM_CORE_GBA_GBALINK_H_

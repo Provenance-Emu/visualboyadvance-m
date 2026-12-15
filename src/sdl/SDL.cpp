@@ -46,9 +46,14 @@
 #define S_ISDIR(mode)  (((mode) & _S_IFMT) == _S_IFDIR)
 #endif
 
+#else
+
+#include <unistd.h>
+
 #endif // _WIN32
 
-#ifndef __GNUC__
+// DJGPP's libc has getopt() but no getopt_long(); use the bundled GNU copy.
+#if !defined(__GNUC__) || defined(__DJGPP__)
 
 #define HAVE_DECL_GETOPT 0
 #define __STDC__ 1
@@ -64,7 +69,9 @@
 // OpenGL library.
 #if defined(_WIN32)
 
+#if defined(_MSC_VER)
 #pragma comment(lib, "OpenGL32")
+#endif
 #include <Windows.h>
 
 #define strdup _strdup
@@ -115,6 +122,7 @@
 #include "components/user_config/user_config.h"
 #include "core/base/file_util.h"
 #include "core/base/message.h"
+#include "core/base/null_sound_driver.h"
 #include "core/base/patch.h"
 #include "core/base/version.h"
 #include "core/gb/gb.h"
@@ -123,6 +131,7 @@
 #include "core/gb/gbSound.h"
 #include "core/gba/gba.h"
 #include "core/gba/gbaCheats.h"
+#include "core/gba/gbaEeprom.h"
 #include "core/gba/gbaFlash.h"
 #include "core/gba/gbaGlobals.h"
 #include "core/gba/gbaRtc.h"
@@ -214,7 +223,9 @@ int filter_enlarge = 2;
 int cartridgeType = 3;
 
 int textureSize = 256;
+#if !defined(CONFIG_IDF_TARGET) && !defined(NO_OPENGL)
 GLuint screenTexture = 0;
+#endif
 uint8_t* filterPix = 0;
 
 int emulating = 0;
@@ -679,7 +690,7 @@ static void sdlApplyPerImagePreferences()
     } else
         fprintf(stdout, "Reading vba-over.ini\n");
 
-    char buffer[7];
+    char buffer[15];
     buffer[0] = '[';
     buffer[1] = g_rom[0xac];
     buffer[2] = g_rom[0xad];
@@ -687,6 +698,15 @@ static void sdlApplyPerImagePreferences()
     buffer[4] = g_rom[0xaf];
     buffer[5] = ']';
     buffer[6] = 0;
+
+    bool validCode = true;
+    for (int i = 1; i <= 4; i++) {
+        if (buffer[i] < 0x21 || buffer[i] > 0x7e) { validCode = false; break; }
+    }
+    if (!validCode) {
+        uint32_t romcrc = crc32(0L, g_rom, static_cast<uInt>(gbaGetRomSize()));
+        snprintf(buffer, sizeof(buffer), "[CRC_%08X]", romcrc);
+    }
 
     char readBuffer[2048];
 
@@ -1020,20 +1040,27 @@ static void sdlResizeVideo()
 #endif
 #endif
         } else if (systemColorDepth == 24) {
+            // The core emits 24-bit pixels as R,G,B bytes in memory (see the
+            // 24-bit writer in gba.cpp/gb.cpp), which is SDL_PIXELFORMAT_RGB24.
 #ifdef ENABLE_SDL3
-            surface = SDL_CreateSurface(destWidth, destHeight, SDL_GetPixelFormatForMasks(24, 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00000000));
-            texture = SDL_CreateTexture(renderer, SDL_GetPixelFormatForMasks(24, 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00000000), SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
+            surface = SDL_CreateSurface(destWidth, destHeight, SDL_PIXELFORMAT_RGB24);
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
 #else
-            surface = SDL_CreateRGBSurface(0, destWidth, destHeight, 24, 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00000000);
-            texture = SDL_CreateTexture(renderer, SDL_MasksToPixelFormatEnum(24, 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00000000), SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
+            surface = SDL_CreateRGBSurfaceWithFormat(0, destWidth, destHeight, 24, SDL_PIXELFORMAT_RGB24);
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
 #endif
         } else {
+            // gbafilter_update_colors()/gbcfilter_update_colors() build the
+            // 32-bit palette with red in bits 0-7, green in 8-15 and blue in
+            // 16-23 (shifts 3/11/19), i.e. the packed word 0x00BBGGRR. That is
+            // SDL_PIXELFORMAT_XBGR8888; the masks below must agree with the
+            // rmask/gmask/bmask chosen in sdlInitVideo().
 #ifdef ENABLE_SDL3
-            surface = SDL_CreateSurface(destWidth, destHeight, SDL_GetPixelFormatForMasks(32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00000000));
-            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
+            surface = SDL_CreateSurface(destWidth, destHeight, SDL_GetPixelFormatForMasks(32, 0x000000FF, 0x0000FF00, 0x00FF0000, 0x00000000));
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XBGR8888, SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
 #else
-            surface = SDL_CreateRGBSurface(0, destWidth, destHeight, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00000000);
-            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
+            surface = SDL_CreateRGBSurface(0, destWidth, destHeight, 32, 0x000000FF, 0x0000FF00, 0x00FF0000, 0x00000000);
+            texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XBGR8888, SDL_TEXTUREACCESS_STREAMING, destWidth, destHeight);
 #endif
         }
 #if !defined(CONFIG_IDF_TARGET) && !defined(NO_OPENGL)
@@ -1051,13 +1078,55 @@ static void sdlResizeVideo()
     }
 }
 
+#if defined(ENABLE_SDL3) && defined(SDL_PLATFORM_DOS)
+// On DOS a window is a VESA mode, and SDL chooses the mode for a window by
+// aspect ratio before size: for the 10:9 Game Boy screen the closest ratio
+// is 5:4, which is 1280x1024, a mode the card offers in 8-bit indexed colour
+// only, and the picture never shows. A GBA window is 3:2, nearest 16:10,
+// and lands on 640x400 in 32-bit colour by luck. Pick the mode here instead:
+// the richest direct-colour format on offer, and the smallest mode in that
+// format that holds the picture. The renderer's logical presentation centres
+// the picture in it. Returns false when no mode holds the picture, and the
+// window is then requested at its own size as on any other platform.
+static bool sdlDosPickMode(int width, int height, int* mode_width, int* mode_height)
+{
+    int count = 0;
+    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), &count);
+    if (!modes)
+        return false;
+
+    const SDL_DisplayMode* best = nullptr;
+    for (int i = 0; i < count; i++) {
+        const SDL_DisplayMode* mode = modes[i];
+        if (mode->w < width || mode->h < height || SDL_ISPIXELFORMAT_INDEXED(mode->format))
+            continue;
+        if (!best) {
+            best = mode;
+            continue;
+        }
+        const int bpp = SDL_BYTESPERPIXEL(mode->format);
+        const int best_bpp = SDL_BYTESPERPIXEL(best->format);
+        if (bpp > best_bpp || (bpp == best_bpp && mode->w * mode->h < best->w * best->h))
+            best = mode;
+    }
+
+    if (best) {
+        *mode_width = best->w;
+        *mode_height = best->h;
+    }
+    SDL_free(modes);
+    return best != nullptr;
+}
+#endif
+
 void sdlInitVideo()
 {
     int flags;
     int screenWidth;
     int screenHeight;
-    int window_width, window_height, render_width, render_height;
+    int render_width, render_height;
 #ifdef ENABLE_SDL3
+    int window_width, window_height;
     SDL_RendererLogicalPresentation representation;
     bool makes_sense = false;
 #else
@@ -1084,6 +1153,14 @@ void sdlInitVideo()
 
     screenWidth = destWidth;
     screenHeight = destHeight;
+
+#if defined(ENABLE_SDL3) && defined(SDL_PLATFORM_DOS)
+    int modeWidth, modeHeight;
+    if (sdlDosPickMode(destWidth, destHeight, &modeWidth, &modeHeight)) {
+        screenWidth = modeWidth;
+        screenHeight = modeHeight;
+    }
+#endif
 
     if (window)
         SDL_DestroyWindow(window);
@@ -1143,9 +1220,9 @@ void sdlInitVideo()
 
     if (makes_sense == true)
     {
-        SDL_SetRenderLogicalPresentation(renderer, screenWidth, screenHeight, SDL_LOGICAL_PRESENTATION_INTEGER_SCALE);
+        SDL_SetRenderLogicalPresentation(renderer, destWidth, destHeight, SDL_LOGICAL_PRESENTATION_INTEGER_SCALE);
     } else {
-        SDL_SetRenderLogicalPresentation(renderer, screenWidth, screenHeight, SDL_LOGICAL_PRESENTATION_DISABLED);
+        SDL_SetRenderLogicalPresentation(renderer, destWidth, destHeight, SDL_LOGICAL_PRESENTATION_DISABLED);
     }
 
     SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR);
@@ -1200,25 +1277,38 @@ void sdlInitVideo()
 #endif
     }
 
+    // The masks describe the pixel layout the core's palette tables produce
+    // (systemColorMap8/16/32, built by gbafilter_update_colors() and
+    // gbcfilter_update_colors()). The derived systemRed/Green/BlueShift values
+    // are what draw_text, the image writers and the scaling filters use, so
+    // they must match both the palette and the SDL surface created in
+    // sdlResizeVideo().
     if (systemColorDepth == 8)
     {
+        // RGB332
         rmask = 0x000000E0;
         gmask = 0x0000001C;
         bmask = 0x00000003;
+        RGB_LOW_BITS_MASK = 0x00000025;
     } else if (systemColorDepth == 16) {
 #ifdef CONFIG_RGB565
         rmask = 0x0000F800;
         gmask = 0x000007E0;
         bmask = 0x0000001F;
+        RGB_LOW_BITS_MASK = 0x00000821;
 #else
         rmask = 0x00007C00;
         gmask = 0x000003E0;
         bmask = 0x0000001F;
+        RGB_LOW_BITS_MASK = 0x00000421;
 #endif
     } else {
-        rmask = 0x00FF0000;
+        // 24 and 32-bit: red in the low byte, then green, then blue
+        // (R,G,B[,X] byte order in memory; packed word 0x00BBGGRR).
+        rmask = 0x000000FF;
         gmask = 0x0000FF00;
-        bmask = 0x000000FF;
+        bmask = 0x00FF0000;
+        RGB_LOW_BITS_MASK = 0x00010101;
     }
 
     systemRedShift = sdlCalculateShift(rmask);
@@ -1227,19 +1317,7 @@ void sdlInitVideo()
 
     //printf("systemRedShift %d, systemGreenShift %d, systemBlueShift %d\n",
     //   systemRedShift, systemGreenShift, systemBlueShift);
-    //  originally 3, 11, 19 -> 27, 19, 11
-
-#if !defined(CONFIG_IDF_TARGET) && !defined(NO_OPENGL)
-    if (openGL) {
-        if (systemColorDepth == 32)
-        {
-            // Align to BGRA instead of ABGR
-            systemRedShift += 8;
-            systemGreenShift += 8;
-            systemBlueShift += 8;
-        }
-    }
-#endif
+    // 32-bit: 3, 11, 19; 16-bit RGB555: 10, 5, 0
 
 #if !defined(CONFIG_IDF_TARGET) && !defined(NO_OPENGL)
     if (openGL) {
@@ -1942,7 +2020,7 @@ Options:\n\
       --no-opengl       0 - Disable OpenGL\n\
       --opengl-nearest  1 - No filtering\n\
       --opengl-bilinear   2 - Bilinear filtering\n\
-  -F, --fullscreen   Full screen\n\
+  -F, --full-screen            Full screen\n\
   -G, --gdb=PROTOCOL           GNU Remote Stub mode:\n\
                                 tcp   - use TCP at port 55555\n\
                                 tcp:PORT - use TCP at port PORT\n\
@@ -1956,7 +2034,8 @@ Options:\n\
   -S, --flash-size=SIZE  Set the Flash size\n\
       --flash-64k       0 -  64K Flash\n\
       --flash-128k  1 - 128K Flash\n\
-  -T, --throttle=THROTTLE   Set the desired throttle (5...1000)\n\
+  -T, --throttle=THROTTLE      Set the throttle, as a percentage\n\
+                                 (5...1000, or 0 for unlimited)\n\
   -b, --bios=BIOS       Use given bios file\n\
   -c, --config=FILE   Read the given configuration file\n\
   -f, --filter=FILTER     Select filter:\n\
@@ -1988,21 +2067,66 @@ Options:\n\
                                 512 - AGBPrint messages\n\
 \n\
 Long options only:\n\
-      --agb-print       Enable AGBPrint support\n\
-      --auto-frameskip   Enable auto frameskipping\n\
+      --agb-print              Enable AGBPrint support\n\
       --no-agb-print           Disable AGBPrint support\n\
-      --no-auto-frameskip   Disable auto frameskipping\n\
-      --color-depth   Set color depth (8, 16, 24 or 32)\n\
+      --auto-frame-skip=N      Auto frame skipping on (non-zero) or off (0)\n\
+      --no-auto-frameskip      Disable auto frameskipping\n\
+      --auto-patch             Automatically apply patch\n\
       --no-patch               Do not automatically apply patch\n\
+      --autofire=FRAMES        Autofire toggle period, in frames (1 or more)\n\
+      --battery-dir=DIR        Directory to keep battery saves in\n\
+      --bios-file-name-gb=FILE   Game Boy BIOS file\n\
+      --bios-file-name-gba=FILE  Game Boy Advance BIOS file\n\
+      --bios-file-name-gbc=FILE  Game Boy Color BIOS file\n\
+      --use-bios               Use the BIOS file\n\
+      --skip-bios              Skip the BIOS intro\n\
+      --border-on              Show the Super Game Boy border\n\
+      --gb-border-on           Same as --border-on\n\
+      --border-automatic       Show the border only when the game has one\n\
+      --gb-border-automatic    Same as --border-automatic\n\
+      --capture-format=N       Screen capture format (0 - PNG, 1 - BMP)\n\
+      --cheat 'CHEAT'          Add a cheat\n\
+      --cheats-enabled         Enable cheats\n\
+      --color-depth=N          Set color depth (8, 16, 24 or 32)\n\
+      --cpu-disable-sfx        Disable CPU special effects\n\
+      --disable-sfx            Same as --cpu-disable-sfx\n\
+      --cpu-save-type=TYPE     Save type by number, as for --save-type\n\
+      --debug                  Start the debugger\n\
+      --disable-status-messages  Do not show status messages\n\
+      --dotcode-file-name-load=FILE  e-Reader dot code to load\n\
+      --dotcode-file-name-save=FILE  e-Reader dot code to save\n\
+      --full-screen            Full screen\n\
+      --gb-emulator-type=N     Game Boy system to emulate (0...5)\n\
+      --gb-frame-skip=N        Game Boy frame skip\n\
+      --gb-palette-option=N    Game Boy palette to use\n\
+      --gb-printer             Enable the Game Boy printer\n\
+      --win-gb-printer-enabled   Same as --gb-printer\n\
+      --ifb-type=N             Interframe blending by number, as for -I\n\
+      --null-sound             Produce no sound output\n\
+      --opt-flash-size=N       Flash size (0 - 64K, 1 - 128K)\n\
+      --pause-when-inactive    Pause when inactive\n\
       --no-pause-when-inactive Don't pause when inactive\n\
-      --no-rtc   Disable RTC support\n\
-      --no-show-speed     Don't show emulation speed\n\
-      --no-throttle   Disable throttle\n\
-      --pause-when-inactive Pause when inactive\n\
-      --rtc  Enable RTC support\n\
-      --show-speed-normal   Show emulation speed\n\
-      --show-speed-detailed Show detailed speed data\n\
-      --cheat 'CHEAT'     Add a cheat\n\
+      --rewind-timer=N         Keep a rewind state every N frames\n\
+                                 (0...600, 0 disables rewind)\n\
+      --rtc                    Enable RTC support\n\
+      --no-rtc                 Disable RTC support\n\
+      --rtc-enabled=N          RTC support on (non-zero) or off (0)\n\
+      --save-dir=DIR           Directory to keep save states in\n\
+      --screen-shot-dir=DIR    Directory to keep screenshots in\n\
+      --show-speed=N           Speed display (0 - off, 1 - normal,\n\
+                                 2 - detailed)\n\
+      --show-speed-normal      Show emulation speed\n\
+      --show-speed-detailed    Show detailed speed data\n\
+      --no-show-speed          Don't show emulation speed\n\
+      --show-speed-transparent=N  Draw the speed display transparent\n\
+                                 (0 or 1)\n\
+      --skip-save-game-battery   Leave the battery out of save states\n\
+      --skip-save-game-cheats    Leave cheats out of save states\n\
+      --sound-filtering=N      GBA sound filtering (0...100)\n\
+      --speedup-throttle=N     Throttle while speeding up, as a percentage\n\
+      --speedup-frame-skip=N   Frame skip while speeding up\n\
+      --no-speedup-throttle-frame-skip  Do not frame skip while speeding up\n\
+      --no-speedup-mute        Do not mute while speeding up\n\
 ");
 }
 
@@ -2048,8 +2172,8 @@ void SetHomeConfigDir()
 {
     snprintf(homeConfigDir, sizeof(homeConfigDir), "%s%s", get_xdg_user_config_home().c_str(), DOT_DIR);
     struct stat s;
-    if (stat(homeDataDir, &s) == -1 || !S_ISDIR(s.st_mode))
-        mkdir(homeDataDir, 0755);
+    if (stat(homeConfigDir, &s) == -1 || !S_ISDIR(s.st_mode))
+        mkdir(homeConfigDir, 0755);
 }
 
 void SetHomeDataDir()
@@ -2062,6 +2186,18 @@ void SetHomeDataDir()
 
 int main(int argc, char** argv)
 {
+#ifdef __DJGPP__
+    // DJGPP's stat() fills in inode numbers, execute bits, directory
+    // sizes and the root time stamp with extra DOS calls per file: an
+    // IOCTL probe (which DOSBox-X logs as an unhandled IOCTL 11:71), a
+    // walk of the directory through the DOS swappable data area and a
+    // read of the file header. Nothing here reads those fields, and the
+    // start-up path searches call stat() over a hundred times, so keep
+    // only the cheap ones (type, size, time).
+    _djstat_flags = _STAT_INODE | _STAT_EXEC_EXT | _STAT_EXEC_MAGIC
+                  | _STAT_DIRSIZE | _STAT_ROOT_TIME | _STAT_WRITEBIT;
+#endif
+
     fprintf(stdout, "%s\n", kVbamNameAndSubversion.c_str());
 
     home = argv[0];
@@ -2227,9 +2363,19 @@ int main(int argc, char** argv)
             if (!failed) {
                 gbGetHardwareType();
 
-                // used for the handling of the gb Boot Rom
-                if (gbHardware & 7)
+                // Load BIOS for the actual system being emulated
+                // gbHardware: 1=GB, 2=GBC, 4=SGB/SGB2, 8=GBA
+                // Only load BIOS for GB and GBC modes
+                if (gbHardware == 2) {
+                    // Game Boy Color
+                    gbCPUInit(biosFileNameGBC, coreOptions.useBios);
+                } else if (gbHardware == 1) {
+                    // Game Boy
                     gbCPUInit(biosFileNameGB, coreOptions.useBios);
+                } else {
+                    // SGB/SGB2 (4) or GBA (8) - no BIOS loaded
+                    gbCPUInit(NULL, false);
+                }
 
                 cartridgeType = IMAGE_GB;
                 emulator = GBSystem;
@@ -2249,6 +2395,16 @@ int main(int argc, char** argv)
                     coreOptions.saveType = coreOptions.cpuSaveType;
 
                 sdlApplyPerImagePreferences();
+
+                // eepromMask starts out zero, and eepromSetSize() is what
+                // gives it a value. Until then every ROM read passes the
+                // EEPROM address test and is answered by the EEPROM state
+                // machine instead of the cartridge, so an EEPROM game
+                // reads zeros and never gets past its first frame. The
+                // size is only a starting point: the first 14-bit
+                // address the game sends switches it to 8K.
+                if (coreOptions.saveType == GBA_SAVE_EEPROM)
+                    eepromSetSize(SIZE_EEPROM_512);
 
                 doMirroring(coreOptions.mirroringEnable);
 
@@ -2376,8 +2532,14 @@ int main(int argc, char** argv)
 
     fprintf(stdout, "Color depth: %d\n", systemColorDepth);
 
+#ifdef CONFIG_RGB565
+    // The RGB565 surface needs the shift-driven palette builders.
+    gbafilter_update_colors_native();
+    gbcfilter_update_colors_native();
+#else
     gbafilter_update_colors();
     gbcfilter_update_colors();
+#endif
 
     if (delta == NULL) {
         delta = (uint8_t*)malloc(delta_size);
@@ -2550,34 +2712,10 @@ void systemDrawScreen()
 
     filterFunction(g_pix + srcPitch, srcPitch, delta, screen, destPitch, sizeX, sizeY);
 
-#if !defined(CONFIG_IDF_TARGET) && !defined(NO_OPENGL)
-    if (openGL) {
-        int bytes = (systemColorDepth >> 3);
-        for (int i = 0; i < destWidth; i++)
-            for (int j = 0; j < destHeight; j++) {
-                uint8_t k = 0;
-                uint8_t l = 0;
-
-                if (systemColorDepth == 24)
-                {
-                    k = filterPix[i * bytes + j * destPitch + 2];
-                    filterPix[i * bytes + j * destPitch + 2] = filterPix[i * bytes + j * destPitch];
-                    filterPix[i * bytes + j * destPitch] = k;
-                } else if (systemColorDepth == 32) {
-                    k = filterPix[i * bytes + j * destPitch + 3];
-                    l = filterPix[i * bytes + j * destPitch + 2];
-                    filterPix[i * bytes + j * destPitch + 3] = 0;
-                    filterPix[i * bytes + j * destPitch + 2] = filterPix[i * bytes + j * destPitch + 1];
-                    filterPix[i * bytes + j * destPitch + 1] = l;
-                    filterPix[i * bytes + j * destPitch] = k;
-                } else {
-                    k = filterPix[i * bytes + j * destPitch + 3];
-                    filterPix[i * bytes + j * destPitch + 3] = filterPix[i * bytes + j * destPitch + 1];
-                    filterPix[i * bytes + j * destPitch + 1] = k;
-                }
-            }
-    }
-#endif
+    // No byte swizzling is needed for OpenGL: the 24/32-bit buffers are
+    // already R,G,B[,X] in memory, which is exactly what GL_RGB/GL_RGBA with
+    // GL_UNSIGNED_BYTE consume, and the 16-bit RGB555 upload uses
+    // GL_UNSIGNED_SHORT_1_5_5_5_REV which matches the packed word directly.
 
     drawScreenMessage(screen, destPitch, 10, destHeight - 20, 3000);
 
@@ -2886,7 +3024,10 @@ int systemGetSensorY()
 
 int systemGetSensorZ()
 {
-    return 0;
+    // /10 to match the systemGetSensorZ contract used elsewhere in
+    // the core (see gbaRtc.cpp / gbaInline.h reads); the inputSDL
+    // value is in raw GBA gyro units (±1800).
+    return inputGetSensorZ() / 10;
 }
 
 uint8_t systemGetSensorDarkness()
@@ -2896,6 +3037,9 @@ uint8_t systemGetSensorDarkness()
 
 std::unique_ptr<SoundDriver> systemSoundInit() {
     soundShutdown();
+
+    if (useNullSoundDriver)
+        return std::make_unique<NullSoundDriver>();
 
     return std::make_unique<SoundSDL>();
 }
